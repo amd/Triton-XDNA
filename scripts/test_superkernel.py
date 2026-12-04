@@ -922,6 +922,29 @@ def program_id_in_herd(
         air.herd(pid_kernel, (X, D, DP), 2, S)
 
 
+@triton.jit(noinline=True)
+def mark_helper(X):
+    air.bfp16(X, "rows")
+
+
+@triton.jit(noinline=True)
+def mark_leaf(X):
+    mark_helper(X)
+
+
+@triton.jit
+def mark_helper_kernel(X, D: tl.constexpr, DP: tl.constexpr):
+    mark_leaf(X)
+
+
+@triton.jit
+def mark_in_helper(
+    X, NW: tl.constexpr, D: tl.constexpr, DP: tl.constexpr, S: tl.constexpr
+):
+    for wave in range(NW):
+        air.herd(mark_helper_kernel, (X, D, DP), 1, S)
+
+
 @triton.jit
 def herd_id_outside(
     X, NW: tl.constexpr, D: tl.constexpr, DP: tl.constexpr, S: tl.constexpr
@@ -1427,6 +1450,14 @@ def error_checks(script, direct, proj):
             marked == (herds if size else 0) and herds > 0,
             f"stack_size {size}: {marked} of {herds} herds carry it",
         )
+    # A mark on an argument of a function a herd's kernel calls would be
+    # dropped as the superkernel inlines the call.
+    x8 = torch.empty(D, dtype=torch.uint8)
+    try:
+        module_text(mark_in_helper, (x8,), common, os.path.join(proj, "mark in helper"))
+        check(False, "mark in a helper: no error")
+    except ValueError as e:
+        check("a function the kernel calls" in str(e), f"mark in a helper: {e}")
     with open(script) as f:
         fixed = (
             f.read()

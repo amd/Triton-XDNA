@@ -263,6 +263,10 @@ runs:
         # stays. No NPU.
         python3 scripts/test_npu_licm.py
 
+        # tl.extra.air.bfp16 and the backend's rewrite of its loads into a
+        # copy of bfp16 blocks and a decode. No NPU.
+        python3 scripts/test_bfp16_storage.py
+
         # The host side of the NPU prefills, as Triton kernels on triton-cpu,
         # against numpy at Gemma4-E2B's shapes. No NPU, no weights.
         ( cd examples/llm_q4nx && python3 test_host_kernels.py )

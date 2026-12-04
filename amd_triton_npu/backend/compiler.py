@@ -17,6 +17,7 @@ import functools
 import sys
 from pathlib import Path
 
+from . import bfp16_rewrite
 from .config import npu_config
 
 IS_WINDOWS = sys.platform == "win32"
@@ -114,8 +115,7 @@ def _optimize_ttsharedir(ttsharedir: str, metadata):
     matches = re.findall(pattern, ttsharedir)
     assert len(matches) == 1
     metadata["name"] = matches[0]
-    # We don't apply any optimizations now, but we can add passes if needed.
-    return ttsharedir
+    return bfp16_rewrite.rewrite(ttsharedir)
 
 
 def _superkernel_ttir(mod, metadata):

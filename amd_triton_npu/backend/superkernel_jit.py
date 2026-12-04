@@ -48,6 +48,10 @@ def _generic(ttir):
         os.unlink(f.name)
 
 
+# air.bfp16's mark (language/air/bfp16.py), on an argument or an L1 buffer
+BFP16_MARK = "npu.bfp16"
+
+
 def _attr(op, name, default=None):
     from air.ir import IntegerAttr, StringAttr
 
@@ -245,8 +249,8 @@ def _channels_as_args(f):
 
 def _locals_as_args(f, funcs):
     """Replace kernel function `f`'s own L1 buffers by pointer arguments
-    appended to it. Returns each buffer's (symbol, elements, element type),
-    in the order of the new arguments."""
+    appended to it. Returns each buffer's (symbol, elements, element type,
+    bfp16 layout or None), in the order of the new arguments."""
     from air.ir import FunctionType, Location, TypeAttr
 
     block = f.regions[0].blocks[0]
@@ -266,6 +270,7 @@ def _locals_as_args(f, funcs):
                 _callee(o),
                 _attr(decl, "air.alloc_elements"),
                 str(t).split("<")[1].rstrip(">"),
+                _attr(o, BFP16_MARK) if BFP16_MARK in o.attributes else None,
             )
         )
         o.operation.erase()
@@ -313,9 +318,45 @@ def _leaf_module(module, symbol, name):
                 raise ValueError(
                     f"{name}: a function it calls reads a herd id or a channel"
                 )
+    # bfp16 marks of the kernel's arguments, which the arguments' attributes
+    # below are rebuilt with
+    block = funcs[symbol].regions[0].blocks[0]
+    marks = {}
+    for s in order:
+        for o in _walk(funcs[s]):
+            if BFP16_MARK in o.attributes and not (
+                s == symbol
+                and o.operation.name == "tt.call"
+                and _callee(o).startswith("air.local.")
+            ):
+                raise ValueError(
+                    f"{name}: air.bfp16 marks something other than a kernel "
+                    "argument or an L1 buffer the kernel allocates"
+                )
+    # (a function the kernel calls is inlined, which drops its arguments'
+    # attributes)
+    for s in order[1:]:
+        if "arg_attrs" in funcs[s].attributes and BFP16_MARK in str(
+            funcs[s].attributes["arg_attrs"]
+        ):
+            raise ValueError(
+                f"{name}: air.bfp16 marks an argument of {s}, a function the "
+                "kernel calls; mark the kernel's argument"
+            )
+    if "arg_attrs" in funcs[symbol].attributes:
+        from air.ir import ArrayAttr, DictAttr, IntegerAttr
+
+        for i, d in enumerate(ArrayAttr(funcs[symbol].attributes["arg_attrs"])):
+            d = DictAttr(d)
+            if BFP16_MARK in d:
+                marks[i] = IntegerAttr(d[BFP16_MARK]).value
     axes = _herd_ids_as_args(funcs[symbol])
     chans = _channels_as_args(funcs[symbol])
+    first = len(block.arguments)
     own = _locals_as_args(funcs[symbol], funcs)
+    for k, (_, _, _, mark) in enumerate(own):
+        if mark is not None:
+            marks[first + k] = mark
     texts = []
     for s in order:
         t = funcs[s].operation.get_asm(print_generic_op_form=True)
@@ -326,10 +367,16 @@ def _leaf_module(module, symbol, name):
             # Kernel pointers are 16-byte aligned, which a kernel compiled
             # alone is told through its arguments' attributes.
             block = funcs[s].regions[0].blocks[0]
-            attrs = ", ".join(
-                "{tt.divisibility = 16 : i32}" if "!tt.ptr" in str(a.type) else "{}"
-                for a in block.arguments
-            )
+
+            def arg_attr(i, a):
+                d = []
+                if "!tt.ptr" in str(a.type):
+                    d.append("tt.divisibility = 16 : i32")
+                if i in marks:
+                    d.append(f"{BFP16_MARK} = {marks[i]} : i32")
+                return "{" + ", ".join(d) + "}"
+
+            attrs = ", ".join(arg_attr(i, a) for i, a in enumerate(block.arguments))
             t = re.sub(
                 r"<\{(arg_attrs = \[[^\]]*\], )?", f"<{{arg_attrs = [{attrs}], ", t, 1
             )
@@ -345,7 +392,7 @@ def _leaf_module(module, symbol, name):
         os.unlink(f.name)
     mod.context = ctx  # make_ttir's pass manager needs it, as in Triton's compile
     NPUBackend.make_ttir(mod, {}, None)
-    return str(mod), axes, chans, [_Local(n, t, sym) for sym, n, t in own]
+    return str(mod), axes, chans, [_Local(n, t, sym) for sym, n, t, _ in own]
 
 
 def _walk(op):
