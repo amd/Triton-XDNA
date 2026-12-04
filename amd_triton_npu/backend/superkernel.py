@@ -349,8 +349,10 @@ class Superkernel:
                     )
         return list(groups.values())
 
-    def module_text(self):
-        """The AIR module of the whole dispatch, as text."""
+    def module_text(self, stack_size=None):
+        """The AIR module of the whole dispatch, as text. With `stack_size`,
+        each herd carries it, so that it keeps that stack when linked with
+        herds built for another."""
         from air.dialects import arith, memref
         from air.ir import (
             BoolAttr,
@@ -456,6 +458,9 @@ class Superkernel:
                 "builtin.module(func.func(air-renumber-dma{mode=segment}))"
             ).run(top.operation)
             _fold_constant_casts(top.operation, seg)
+            if stack_size:
+                for h in _ops_named(seg, "air.herd"):
+                    h.attributes["stack_size"] = IntegerAttr.get(i32, stack_size)
             return str(top)
 
     def _add_phase_group(self, top, g, end, value, wave, phased, loops):
@@ -649,7 +654,7 @@ module {{
         os.makedirs(os.path.join(self.proj, "air_project"), exist_ok=True)
         path = os.path.join(self.proj, f"{self.name}.air.mlir")
         with open(path, "w") as f:
-            f.write(self.module_text())
+            f.write(self.module_text(stack_size))
         cwd = os.getcwd()
         os.chdir(self.proj)
         try:
