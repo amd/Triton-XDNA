@@ -36,7 +36,7 @@ def _spec(v):
     """What Triton specializes an argument on: a pointer's 16-byte
     alignment; an int being 1, a multiple of 16, or past 32 bits."""
     if type(v) is Ptr:
-        return (v.dt, v.p % 16 == 0)
+        return (v.a.dtype, v.p % 16 == 0)
     if isinstance(v, (int, np.integer)):
         v = int(v)
         return (v == 1, v % 16 == 0, -(2**31) <= v < 2**31)

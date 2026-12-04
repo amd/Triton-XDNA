@@ -10,7 +10,8 @@ without an NPU or weights:
   takes in that parameter order: per round, as many A tiles and weight
   packets as the host sends, and one C tile out per chunk;
 - `host.launch` reuses a compiled kernel only for arguments Triton would
-  compile the same way.
+  compile the same way, and an argument converted for a launch lives
+  through it.
 
 The device and the weights are stand-ins: build compiles nothing, the
 prefill's ops run nothing, at a one-layer model with a short vocabulary.
@@ -23,6 +24,7 @@ import contextlib
 import json
 import sys
 import tempfile
+import weakref
 
 import numpy as np
 import triton
@@ -288,6 +290,13 @@ def launch_reuses():
         check(name, ok and len(H._compiled) == compiled, f"{len(H._compiled)} compiled")
     big = 2**33
     check("int past 32 bits keyed", H._spec(big) != H._spec(16))
+    # an argument converted for the call has no other owner than its Ptr
+    conv = H._f32(np.ones(64, bfloat16))
+    alive = weakref.ref(conv)
+    p = Ptr(conv)
+    del conv
+    check("a Ptr keeps its array alive", alive() is not None)
+    del p
 
 
 def main():

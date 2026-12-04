@@ -1095,6 +1095,15 @@ def main(spec, cfg, prefill_cls, doc=None, argv=None):
             raise SystemExit(
                 f"--prefill-engine triton-fused has no build for {cfg.MODEL_NAME}."
             )
+        if (
+            args.prefill_engine == "triton-fused"
+            and fused.dense
+            and os.environ.get("AMD_TRITON_NPU_RUNTIME") == "hsa"
+        ):
+            raise SystemExit(
+                f"--prefill-engine triton-fused runs {cfg.MODEL_NAME}'s device "
+                "through XRT; it cannot run with AMD_TRITON_NPU_RUNTIME=hsa."
+            )
         if getattr(args, "interactive", False):
             raise SystemExit(
                 f"--prefill-engine {args.prefill_engine} cannot be combined with "
