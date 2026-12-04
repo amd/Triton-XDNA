@@ -72,6 +72,7 @@ PR_CASES = {
         "dense-decode-vs-prefill",
         "elf",
         "superkernel",
+        "triton-fused",
     },
     "gemma4_e2b_q4nx": {
         "default",
@@ -204,6 +205,17 @@ def plan(ex, spec, fused):
             )
         )
     if ex == "llama32_1b_q4nx":
+        # mlir-air's fused prefill device with every op from Triton
+        # (fp_superkernel), then its NPU decode.
+        cases.append(
+            Case(
+                "triton-fused",
+                entry + ["--prefill-engine", "triton-fused"] + npu + gen,
+                d,
+                HIDE_IGPU,
+                npu_decode=True,
+            )
+        )
         # Each iGPU decode step against a prefill re-run over the growing
         # prefix, after both the host and the iGPU prefill.
         cases.append(

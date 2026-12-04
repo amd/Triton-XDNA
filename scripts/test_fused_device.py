@@ -284,10 +284,48 @@ def test_pin_l2_buffer_of_one_column():
         dev.module_text()
 
 
-def test_prebuilt_op_with_other_buffers_rejected():
+def _funcs(m):
+    return {
+        str(f.attributes["sym_name"]): f for f in _ops_named(m.operation, "func.func")
+    }
+
+
+def test_prebuilt_op_named_and_padded():
+    # A prebuilt op's func takes its name and the device's buffers; its herds
+    # keep their columns.
     dev = _dev(("a", "ka", _op(3)), ("p", None, _op(2, at=5)))
-    with _raises("other buffers"):
-        dev.module_text()
+    with Context():
+        m = Module.parse(dev.module_text())
+        funcs = _funcs(m)
+        assert set(funcs) == {'"a"', '"p"'}, set(funcs)
+        assert _signature(funcs['"p"'])[0] == ["memref<*xbf16>"] * 3
+        h = _ops_named(funcs['"p"'], "air.herd")[0]
+        assert int(str(h.attributes["x_loc"]).split(":")[0]) == 5
+
+
+def test_prebuilt_op_keeps_its_buffers_first():
+    # The device's buffers past the op's own come after them.
+    op = _op(2, at=5).replace(
+        "  %c1 = arith.constant 1 : index\n",
+        "  %c1 = arith.constant 1 : index\n"
+        "  %u = memref.cast %b1 : memref<*xbf16> to memref<*xbf16>\n",
+        1,
+    )
+    dev = _dev(("a", "ka", _op(3)), ("p", None, op))
+    with Context():
+        m = Module.parse(dev.module_text())
+        args = _funcs(m)['"p"'].regions[0].blocks[0].arguments
+        used = [len(list(a.uses)) > 0 for a in args]
+        assert used == [False, True, False], used
+
+
+def test_prebuilt_op_with_the_devices_buffers_renamed_only():
+    dev = _dev(("a", "ka", _op(2)), ("p", None, _op(2, at=5)))
+    with Context():
+        m = Module.parse(dev.module_text())
+        funcs = _funcs(m)
+        assert set(funcs) == {'"a"', '"p"'}, set(funcs)
+        assert _signature(funcs['"p"'])[0] == ["memref<*xbf16>"] * 2
 
 
 LINKED = """

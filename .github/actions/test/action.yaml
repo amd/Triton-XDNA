@@ -339,6 +339,15 @@ runs:
           else
             q_fail=0
 
+            # The Llama prefill's host side (fp_superkernel/host.py) against
+            # mlir-air's hostops.c, byte for byte. Needs gcc; no NPU, no
+            # weights.
+            ( cd examples/llm_q4nx && python3 test_fp_superkernel_host.py ) || q_fail=1
+
+            # What the Llama prefill's device build, its launches and its host
+            # launcher must agree on. No NPU, no weights.
+            ( cd examples/llm_q4nx && python3 test_fp_superkernel_prefill.py ) || q_fail=1
+
             # Every prefill/decode placement of each model; see the script for
             # which models and cases each scope runs.
             python3 scripts/run_llm_gates.py --scope "$LLM_SCOPE" || q_fail=1

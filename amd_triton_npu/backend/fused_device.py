@@ -85,7 +85,10 @@ class FusedDevice:
         self.ops.append((name, key, str(m)))
 
     def add_air(self, name, air_text):
-        """An op whose AIR is built elsewhere; its herds keep their columns."""
+        """An op whose AIR is built elsewhere (one public func, such as a
+        superkernel's): its herds keep their columns, its func is named
+        `name`, and it is passed the device's buffers, the ones past its own
+        unused."""
         self.ops.append((name, None, air_text))
 
     def _taken(self):
@@ -172,9 +175,10 @@ class FusedDevice:
             nbuf = self.nargs = max(_buffer_count(m) for m in mods)
             for (name, key, air), m in zip(self.ops, mods):
                 if key is None:
-                    if _buffer_count(m) != nbuf:
-                        raise ValueError(f"{name} takes other buffers than the device")
-                    texts.append(air)
+                    if _buffer_count(m) < nbuf:
+                        _shift_buffers(m, 0, after=nbuf - _buffer_count(m))
+                    _entry(m).attributes["sym_name"] = StringAttr.get(name)
+                    texts.append(str(m))
                     continue
                 if _buffer_count(m) < nbuf:
                     _shift_buffers(m, 0, after=nbuf - _buffer_count(m))
