@@ -1,0 +1,559 @@
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# SPDX-License-Identifier: MIT
+
+"""Loads from kernel arguments marked ``tl.extra.air.bfp16`` become a copy of
+their bfp16ebs8 blocks and a decode, after triton-shared.
+
+triton-shared lowers such a load of the tile [m0:m0+TM, k0:k0+TK] (row stride
+S elements) to a reinterpret_cast of the argument, a copy into a new buffer and
+a to_tensor of it. Here the reinterpret_cast instead views the tile's blocks
+(bytes), and the tensor is their decode: a linalg.generic {bfp16_decode} that
+writes D in the K-major tile order the matmul schedules pack A into, and an
+unpack of D, which those packs fold with:
+
+  D[kt, mt, r, c] = sitofp(man[r, c]) * bitcast<f32>((zext(exp[r]) - 6) << 23)
+  A = unpack D (outer_dims_perm [1, 0], tiles [8, 8])        [TM, TK]
+
+rounded to bf16 for bf16 loads. For "air_tiles" the blocks keep their order in
+memory, [TM/32][TK/128][2][16][2]; the decode writes D as
+[TK/128][16][TM/32][2][2][8][8] and a collapse makes it [TK/8][TM/8][8][8].
+"air_b_packets" has tiles of 64 rows, two 5120-byte packets of [4][8][2]
+blocks and padding each, copied whole; its decode writes [TM/64][4][2][8]
+rows by [TK/128][2][8][8] columns and a collapse makes that [TM, TK], with no
+unpack.
+"""
+
+import re
+
+# The argument attribute tl.extra.air.bfp16 sets, valued by layout: 1 "rows",
+# 2 "air_tiles", 3 "air_b_packets".
+MARK = "npu.bfp16"
+
+
+def rewrite(text):
+    if MARK not in text:
+        return text
+    from air.ir import Context, Location, Module
+
+    with Context() as ctx, Location.unknown():
+        ctx.allow_unregistered_dialects = True
+        m = Module.parse(text)
+        for f in m.body.operations:
+            if f.operation.name != "func.func":
+                continue
+            _rewrite_func(f.operation)
+        return str(m)
+
+
+def _check(ok, what):
+    if not ok:
+        raise ValueError(f"air.bfp16: {what}")
+
+
+def _users(v):
+    return [u.owner for u in v.uses]
+
+
+def _rewrite_func(f):
+    args = f.regions[0].blocks[0].arguments
+    attrs = f.attributes["arg_attrs"] if "arg_attrs" in f.attributes else None
+    for i, a in enumerate(args):
+        if attrs is None or MARK not in str(attrs[i]):
+            continue
+        layout = int(re.search(MARK + r" = (\d+)", str(attrs[i])).group(1))
+        for cast in _users(a):
+            # The buffer's bytes as they are, such as a channel's DMA
+            # filling a core's buffer
+            if cast.name == "memref.reinterpret_cast":
+                _check(
+                    re.match(r"memref<[0-9x?]*[iu]\d+", str(cast.results[0].type)),
+                    f"the argument is read as {cast.results[0].type} without a cast "
+                    "from its bytes",
+                )
+                continue
+            _check(
+                cast.name == "builtin.unrealized_conversion_cast",
+                f"the argument is used other than by tile loads ({cast.name})",
+            )
+            # (a view of the bytes as integers, such as a core reading a
+            # buffer that also holds packets of other formats: no blocks)
+            if re.match(r"memref<\*x[iu]\d+", str(cast.results[0].type)):
+                continue
+            for rc in list(_users(cast.results[0])):
+                _check(
+                    rc.name == "memref.reinterpret_cast",
+                    f"the argument is used other than by tile loads ({rc.name})",
+                )
+                _rewrite_load(a, rc, layout)
+            _check(
+                not list(cast.results[0].uses),
+                f"the argument is used other than by tile loads",
+            )
+            cast.erase()
+
+
+def _static(attr):
+    """The values of a DenseI64ArrayAttr (array<i64: ...>)."""
+    body = str(attr).split(":", 1)[1].rstrip(">")
+    return [int(x) for x in re.findall(r"-?\d+", body)]
+
+
+DYN = -9223372036854775808
+
+
+def _decode_body(et="bf16"):
+    tail = (
+        "    %t = arith.truncf %v : f32 to bf16\n    linalg.yield %t : bf16"
+        if et == "bf16"
+        else "    linalg.yield %v : f32"
+    )
+    return (
+        """  ^bb0(%x: i8, %q: i8, %o: """
+        + et
+        + """):
+    %c6 = arith.constant 6 : i32
+    %c23 = arith.constant 23 : i32
+    %xe = arith.extui %x : i8 to i32
+    %xs = arith.subi %xe, %c6 : i32
+    %xb = arith.shli %xs, %c23 : i32
+    %sc = arith.bitcast %xb : i32 to f32
+    %qf = arith.sitofp %q : i8 to f32
+    %v = arith.mulf %qf, %sc : f32
+"""
+        + tail
+        + """
+  }"""
+    )
+
+
+def _snippet_rows(tm, tk, s, et):
+    mb, kb = tm // 8, tk // 8
+    bt = f"tensor<{mb}x{kb}x8x9xi8>"
+    st = f"strided<[{s // 8 * 72}, 72, 9, 1], offset: ?>"
+    return f"""
+func.func @snip(%arg: memref<*xi8>, %off: index) -> tensor<{tm}x{tk}x{et}> {{
+  %rc = memref.reinterpret_cast %arg to offset: [%off], sizes: [{mb}, {kb}, 8, 9], strides: [{s // 8 * 72}, 72, 9, 1] : memref<*xi8> to memref<{mb}x{kb}x8x9xi8, {st}>
+  %buf = memref.alloc() : memref<{mb}x{kb}x8x9xi8>
+  memref.copy %rc, %buf : memref<{mb}x{kb}x8x9xi8, {st}> to memref<{mb}x{kb}x8x9xi8>
+  %bytes = bufferization.to_tensor %buf restrict writable : memref<{mb}x{kb}x8x9xi8> to {bt}
+  %exp = tensor.extract_slice %bytes[0, 0, 0, 0] [{mb}, {kb}, 8, 1] [1, 1, 1, 1] : {bt} to tensor<{mb}x{kb}x8x1xi8>
+  %man = tensor.extract_slice %bytes[0, 0, 0, 1] [{mb}, {kb}, 8, 8] [1, 1, 1, 1] : {bt} to tensor<{mb}x{kb}x8x8xi8>
+  %e = tensor.empty() : tensor<{kb}x{mb}x8x8x{et}>
+  %d = linalg.generic {{indexing_maps = [affine_map<(kt, mt, r, c) -> (mt, kt, r, 0)>, affine_map<(kt, mt, r, c) -> (mt, kt, r, c)>, affine_map<(kt, mt, r, c) -> (kt, mt, r, c)>], iterator_types = ["parallel", "parallel", "parallel", "parallel"]}} ins(%exp, %man : tensor<{mb}x{kb}x8x1xi8>, tensor<{mb}x{kb}x8x8xi8>) outs(%e : tensor<{kb}x{mb}x8x8x{et}>) attrs = {{bfp16_decode}} {{
+{_decode_body(et)} -> tensor<{kb}x{mb}x8x8x{et}>
+  %ue = tensor.empty() : tensor<{tm}x{tk}x{et}>
+  %a = linalg.unpack %d outer_dims_perm = [1, 0] inner_dims_pos = [0, 1] inner_tiles = [8, 8] into %ue : tensor<{kb}x{mb}x8x8x{et}> -> tensor<{tm}x{tk}x{et}>
+  return %a : tensor<{tm}x{tk}x{et}>
+}}"""
+
+
+def _tiles_snippet(
+    tm, tk, s, et, live, tile_rows, tile_bytes, blocks, dims, in_map, collapse, st=None
+):
+    """A load of `live` of the `tm` rows of a tiled layout: tiles of
+    `tile_rows` rows by 128 columns, `tile_bytes` bytes, row-major; in a
+    tile, blocks of shape `blocks` with the given byte strides. The rest of
+    the rows decode from zero bytes, to zeros. The decode iterates `dims` and
+    reads the blocks at `in_map`; `collapse` makes its result [TK/8][TM/8]
+    blocks, unpacked to [TM, TK]."""
+    ty, lt = tm // tile_rows, live // tile_rows
+    st = tk // 128 if st is None else st
+    sizes = [ty, st] + [b for b, _ in blocks] + [8, 9]
+    strides = [s // 128 * tile_bytes, tile_bytes] + [b for _, b in blocks] + [9, 1]
+    n = len(sizes)
+    shp = "x".join(map(str, sizes[:-1]))
+    mt = f"memref<{shp}x9xi8, strided<{strides}, offset: ?>>"
+    bt = f"tensor<{shp}x9xi8>"
+    dt = "tensor<" + "x".join(map(str, dims)) + f"x8x8x{et}>"
+    zeros, ones = ", ".join(["0"] * n), ", ".join(["1"] * n)
+    if live < tm:
+        contig, acc = [], 1
+        for d in reversed(sizes):
+            contig.insert(0, acc)
+            acc *= d
+        lsz = ", ".join(map(str, [lt] + sizes[1:]))
+        lshp = "x".join(map(str, [lt] + sizes[1:])) + "xi8"
+        copy = f"""  %z = arith.constant 0 : i8
+  linalg.fill ins(%z : i8) outs(%buf : memref<{shp}x9xi8>)
+  %rl = memref.subview %rc[{zeros}] [{lsz}] [{ones}] : {mt} to memref<{lshp}, strided<{strides}, offset: ?>>
+  %bl = memref.subview %buf[{zeros}] [{lsz}] [{ones}] : memref<{shp}x9xi8> to memref<{lshp}, strided<{contig}>>
+  memref.copy %rl, %bl : memref<{lshp}, strided<{strides}, offset: ?>> to memref<{lshp}, strided<{contig}>>"""
+    else:
+        copy = f"  memref.copy %rc, %buf : {mt} to memref<{shp}x9xi8>"
+    m = len(dims) + 2
+    it = ", ".join(['"parallel"'] * m)
+    vs = ", ".join(f"d{q}" for q in range(m))
+    ex_sizes = ", ".join(map(str, sizes[:-1] + [1]))
+    man_sizes = ", ".join(map(str, sizes[:-1] + [8]))
+    man_offs = ", ".join(["0"] * (n - 1) + ["1"])
+    reassoc = ", ".join("[" + ", ".join(map(str, g)) + "]" for g in collapse)
+    tail = f"""  %dc = tensor.collapse_shape %d [{reassoc}] : {dt} into tensor<{tk // 8}x{tm // 8}x8x8x{et}>
+  %ue = tensor.empty() : tensor<{tm}x{tk}x{et}>
+  %a = linalg.unpack %dc outer_dims_perm = [1, 0] inner_dims_pos = [0, 1] inner_tiles = [8, 8] into %ue : tensor<{tk // 8}x{tm // 8}x8x8x{et}> -> tensor<{tm}x{tk}x{et}>
+  return %a : tensor<{tm}x{tk}x{et}>"""
+    return f"""
+func.func @snip(%arg: memref<*xi8>, %bo: index) -> tensor<{tm}x{tk}x{et}> {{
+  %rc = memref.reinterpret_cast %arg to offset: [%bo], sizes: [{", ".join(map(str, sizes))}], strides: {strides} : memref<*xi8> to {mt}
+  %buf = memref.alloc() : memref<{shp}x9xi8>
+{copy}
+  %bytes = bufferization.to_tensor %buf restrict writable : memref<{shp}x9xi8> to {bt}
+  %exp = tensor.extract_slice %bytes[{zeros}] [{ex_sizes}] [{ones}] : {bt} to tensor<{shp}x1xi8>
+  %man = tensor.extract_slice %bytes[{man_offs}] [{man_sizes}] [{ones}] : {bt} to tensor<{shp}x8xi8>
+  %e = tensor.empty() : {dt}
+  %d = linalg.generic {{indexing_maps = [affine_map<({vs}) -> ({in_map}, 0)>, affine_map<({vs}) -> ({in_map}, d{m - 1})>, affine_map<({vs}) -> ({vs})>], iterator_types = [{it}]}} ins(%exp, %man : tensor<{shp}x1xi8>, tensor<{shp}x8xi8>) outs(%e : {dt}) attrs = {{bfp16_decode}} {{
+{_decode_body(et)} -> {dt}
+{tail}
+}}"""
+
+
+def _snippet_air_tiles(tm, tk, s, et, live):
+    _check(
+        tm % 32 == 0
+        and (tk % 128 == 0 or tk == 64)
+        and s % 128 == 0
+        and live % 32 == 0,
+        f'an "air_tiles" load takes whole 32x128 tiles or their K halves '
+        f"(tile {tm}x{tk}, row stride {s})",
+    )
+    # blocks [pair 2][column block 16][the pair's two]; the decode iterates
+    # (s, kb, t, p, w) and reads block (t, s, p, kb, w). A K half (64
+    # columns) is 8 of a tile's column blocks.
+    kb = 8 if tk == 64 else 16
+    return _tiles_snippet(
+        tm,
+        tk,
+        s,
+        et,
+        live,
+        32,
+        4608,
+        [(2, 2304), (kb, 144), (2, 72)],
+        [max(tk // 128, 1), kb, tm // 32, 2, 2],
+        "d2, d0, d3, d1, d4, d5",
+        [[0, 1], [2, 3, 4], [5], [6]],
+        st=max(tk // 128, 1),
+    )
+
+
+def _snippet_air_b_packets(tn, tk, s, et, live):
+    _check(
+        tn % 64 == 0
+        and (tk % 128 == 0 or tk == 64)
+        and s % 128 == 0
+        and live % 64 == 0,
+        f'an "air_b_packets" load takes whole 64x128 tiles or their K halves '
+        f"(tile {tn}x{tk}, row stride {s})",
+    )
+    # Whole packets (5120 bytes: the blocks, then padding) of the live tiles
+    # are copied; the decode reads the blocks, [pair
+    # 4][column block 8][the pair's two], from each packet's start, by byte.
+    # It writes rows, then columns: it iterates (t, p, i, r, s, h, kb, c) and
+    # reads row r of block (t, s, h, p, kb, i): the exponent, then mantissa
+    # c. (No unpack: what reads the weights transposes them, and slices of
+    # rows pass the collapse.) Masked rows are zeros around the decode. (A K
+    # half is one packet of each tile.)
+    ty, st, hp = live // 64, max(tk // 128, 1), 1 if tk == 64 else 2
+    rs = s // 128 * 10240
+    pk = f"{ty}x{st}x{hp}x5120xi8"
+    mt = f"memref<{pk}, strided<[{rs}, 10240, 5120, 1], offset: ?>>"
+    dt = f"tensor<{ty}x4x2x8x{st}x{hp}x8x8x{et}>"
+    it = ", ".join(['"parallel"'] * 8)
+    vs = "d0, d1, d2, d3, d4, d5, d6, d7"
+    # the byte of row r of block (p, kb, i) in packet (t, s, h)
+    row = "d0, d4, d5, d1 * 1152 + d6 * 144 + d2 * 72 + d3 * 9"
+    if live < tn:
+        tail = f"""  %z = arith.constant 0.0 : {et}
+  %ze = tensor.empty() : tensor<{tn}x{tk}x{et}>
+  %zf = linalg.fill ins(%z : {et}) outs(%ze : tensor<{tn}x{tk}x{et}>) -> tensor<{tn}x{tk}x{et}>
+  %a = tensor.insert_slice %l into %zf[0, 0] [{live}, {tk}] [1, 1] : tensor<{live}x{tk}x{et}> into tensor<{tn}x{tk}x{et}>"""
+    else:
+        tail = ""
+    return f"""
+func.func @snip(%arg: memref<*xi8>, %bo: index) -> tensor<{tn}x{tk}x{et}> {{
+  %rc = memref.reinterpret_cast %arg to offset: [%bo], sizes: [{ty}, {st}, {hp}, 5120], strides: [{rs}, 10240, 5120, 1] : memref<*xi8> to {mt}
+  %buf = memref.alloc() : memref<{pk}>
+  memref.copy %rc, %buf : {mt} to memref<{pk}>
+  %pkts = bufferization.to_tensor %buf restrict writable : memref<{pk}> to tensor<{pk}>
+  %e = tensor.empty() : {dt}
+  %d = linalg.generic {{indexing_maps = [affine_map<({vs}) -> ({row})>, affine_map<({vs}) -> ({row} + d7 + 1)>, affine_map<({vs}) -> ({vs})>], iterator_types = [{it}]}} ins(%pkts, %pkts : tensor<{pk}>, tensor<{pk}>) outs(%e : {dt}) attrs = {{bfp16_decode}} {{
+{_decode_body(et)} -> {dt}
+  %l = tensor.collapse_shape %d [[0, 1, 2, 3], [4, 5, 6, 7]] : {dt} into tensor<{live}x{tk}x{et}>
+{tail}
+  return {"%a" if live < tn else "%l"} : tensor<{tn}x{tk}x{et}>
+}}"""
+
+
+def _is_zero(v):
+    """Whether v is an arith.constant 0 (integer or float)."""
+    from air.ir import FloatAttr, IntegerAttr, OpResult
+
+    if not isinstance(v, OpResult) or v.owner.name != "arith.constant":
+        return False
+    a = v.owner.attributes["value"]
+    for kind in (FloatAttr, IntegerAttr):
+        try:
+            return kind(a).value == 0
+        except ValueError:
+            pass
+    return False
+
+
+def _term_max(v, k):
+    """The largest value of v * k (k > 0) when v is a loop's induction
+    variable (or its index cast) with constant bounds, else None."""
+    from air.ir import BlockArgument
+
+    while getattr(v.owner, "name", None) in ("arith.index_cast", "arith.index_castui"):
+        v = v.owner.operands[0]
+    if not isinstance(v, BlockArgument) or v.arg_number != 0:
+        return None
+    loop = v.owner.owner
+    if getattr(loop, "name", None) != "scf.for":
+        return None
+    (lt, lb), (ut, ub), (st, step) = (_linear(x) for x in loop.operands[:3])
+    if lt or ut or st or step <= 0 or ub <= lb or lb < 0:
+        return None
+    return (lb + (ub - 1 - lb) // step * step) * k
+
+
+def _in_row(col_terms, c0, width, s):
+    """Whether a load `width` columns wide at column c0 plus the column terms
+    [(v, k)] stays in its row (row stride s) for every value they take."""
+    most = [_term_max(v, k) for v, k in col_terms]
+    return None not in most and c0 + sum(most) + width <= s
+
+
+def _linear(v):
+    """v as sum(coeff * value) + const over index_cast, muli by a constant
+    and addi: ([(value, coeff)], const)."""
+    from air.ir import IntegerAttr
+
+    op = v.owner
+    name = getattr(op, "name", None)
+    if name == "arith.constant":
+        return [], IntegerAttr(op.attributes["value"]).value
+    if name in ("arith.index_cast", "arith.index_castui"):
+        return _linear(op.operands[0])
+    if name == "arith.addi":
+        (ta, ca), (tb, cb) = _linear(op.operands[0]), _linear(op.operands[1])
+        return ta + tb, ca + cb
+    if name == "arith.muli":
+        for x, y in (
+            (op.operands[0], op.operands[1]),
+            (op.operands[1], op.operands[0]),
+        ):
+            ty, cy = _linear(y)
+            if not ty:
+                tx, cx = _linear(x)
+                return [(t, c * cy) for t, c in tx], cx * cy
+    return [(v, 1)], 0
+
+
+def _rows_byte_offset(off, s, at, width):
+    """The byte offset of the 8x8 block at element offset `off` (row stride
+    s) of a "rows" buffer, blocks row-major and 72 bytes each: 9 s bytes a
+    block row, 72 a block along it. A dynamic offset must be linear, each
+    term moving whole block rows (a multiple of 8 s) or whole blocks along a
+    row (a multiple of 8 below s), and the load (`width` columns) must stay in
+    its row."""
+    from air.dialects import arith
+    from air.ir import IndexType, InsertionPoint
+
+    idx = IndexType.get()
+    terms, c = _linear(off) if not isinstance(off, int) else ([], off)
+    m0, k0 = divmod(c, s)
+    _check(m0 % 8 == 0 and k0 % 8 == 0, f"tile at ({m0}, {k0}) is not on 8x8 blocks")
+
+    def nbytes(k):
+        return k * 9 // 8 if k % (8 * s) == 0 else k * 9
+
+    for _, k in terms:
+        _check(
+            k % (8 * s) == 0 or (k % 8 == 0 and k < s),
+            'a "rows" load\'s offset must move by whole 8x8 blocks',
+        )
+    _check(
+        _in_row([(v, k) for v, k in terms if k % (8 * s)], k0, width, s),
+        'a "rows" load\'s columns must stay in its rows',
+    )
+    with InsertionPoint(at):
+        total = arith.ConstantOp(idx, nbytes(m0 * s) + nbytes(k0)).result
+        for v, k in terms:
+            v = v if v.type == idx else arith.IndexCastOp(idx, v).result
+            k = arith.ConstantOp(idx, nbytes(k)).result
+            total = arith.AddIOp(total, arith.MulIOp(v, k).result).result
+        return total
+
+
+def _tiles_byte_offset(off, s, at, rows, tile_bytes, width, half_bytes=None):
+    """The byte offset of the tile (`rows` x 128 elements, `tile_bytes`
+    bytes, tiles row-major) at element offset `off` (row stride s), which
+    must be on a tile: rows and columns taken apart term by term,
+    so that it stays linear in what `off` is computed from (a term whose
+    coefficient is a multiple of 128 but less than s moves along the row,
+    which it must stay in). With
+    `half_bytes`, the load is a K half (64 columns), which may start 64
+    columns into a tile, `half_bytes` bytes into it."""
+    from air.dialects import arith
+    from air.ir import IndexType, InsertionPoint
+
+    rs = s // 128 * tile_bytes
+    idx = IndexType.get()
+    with InsertionPoint(at):
+
+        def cst(c):
+            return arith.ConstantOp(idx, c).result
+
+        def as_index(v):
+            return v if v.type == idx else arith.IndexCastOp(idx, v).result
+
+        step = 64 if half_bytes else 128
+        if isinstance(off, int):
+            m0, k0 = divmod(off, s)
+            _check(
+                m0 % rows == 0 and k0 % step == 0,
+                f"tile at ({m0}, {k0}) is not on {rows}x{step} tiles",
+            )
+        terms, c = _linear(off) if not isinstance(off, int) else ([], off)
+        byte_terms = []
+        ok = True
+        for v, k in terms:
+            if k % (rows * s) == 0:
+                byte_terms.append((v, k // (rows * s) * rs))
+            elif k % 128 == 0 and k < s:
+                byte_terms.append((v, k // 128 * tile_bytes))
+            else:
+                ok = False
+        m0, k0 = divmod(c, s)
+        ok &= m0 % rows == 0 and k0 % step == 0
+        ok = ok and _in_row([(v, k) for v, k in terms if k % (rows * s)], k0, width, s)
+        if ok:
+            half = (k0 % 128) // 64 * half_bytes if half_bytes else 0
+            total = cst(m0 // rows * rs + k0 // 128 * tile_bytes + half)
+            for v, k in byte_terms:
+                total = arith.AddIOp(
+                    total, arith.MulIOp(as_index(v), cst(k)).result
+                ).result
+            return total
+        _check(
+            False,
+            f"the load's offset must move by whole {rows}x{step} tiles "
+            "within their rows",
+        )
+
+
+def _rewrite_load(arg, rc, layout):
+    """Rewrites the loads through view `rc`: each copy of it (a tile loaded
+    more than once shares one view) becomes its own decode."""
+    copies = [u for u in _users(rc.results[0]) if u.name == "memref.copy"]
+    for cp in copies[1:]:
+        _rewrite_copy(arg, rc, layout, cp)
+    _rewrite_copy(arg, rc, layout, copies[0] if copies else None)
+
+
+def _rewrite_copy(arg, rc, layout, cp):
+    from air.ir import InsertionPoint, Module
+
+    offs = _static(rc.attributes["static_offsets"])
+    sizes = _static(rc.attributes["static_sizes"])
+    _check(
+        len(sizes) == 2,
+        f"the argument is used other than by tile loads (a {len(sizes)}-D access)",
+    )
+    tm, tk = sizes
+    s, one = _static(rc.attributes["static_strides"])
+    _check(DYN not in (tm, tk, s, one), "loads need static sizes and strides")
+    _check(
+        one == 1 and tm % 8 == 0 and tk % 8 == 0 and s % 8 == 0,
+        f"load of {tm}x{tk} (strides {s}, {one}) is not of whole 8x8 blocks",
+    )
+    dyn_off = None
+    if offs[0] == DYN:
+        dyn_off = rc.operands[1]
+        off = None
+    else:
+        off = offs[0]
+    # The tile is copied whole, or (a load masked to its first rows) only
+    # those rows, into a buffer filled with the masked lanes' value first.
+    extra, live = [], tm
+    copies = [cp] if cp is not None else []
+    if not copies:
+        svs = [u for u in _users(rc.results[0]) if u.name == "memref.subview"]
+        _check(
+            len(svs) == 1,
+            "the argument is used other than by tile loads (no copy of the tile)",
+        )
+        sv = svs[0]
+        copies = [u for u in _users(sv.results[0]) if u.name == "memref.copy"]
+        _check(
+            len(copies) == 1,
+            "the argument is used other than by tile loads (no copy of the tile)",
+        )
+        dst = copies[0].operands[1].owner
+        _check(
+            dst.name == "memref.subview"
+            and _static(sv.attributes["static_offsets"]) == [0, 0]
+            and _static(dst.attributes["static_offsets"]) == [0, 0],
+            "a masked load must keep the first rows of the tile",
+        )
+        live, cols = _static(sv.attributes["static_sizes"])
+        _check(
+            cols == tk and _static(dst.attributes["static_sizes"]) == [live, tk],
+            "a masked load must keep whole rows of the tile",
+        )
+        alloc = dst.operands[0].owner
+        fills = [u for u in _users(alloc.results[0]) if u.name == "linalg.fill"]
+        _check(
+            len(fills) == 1 and _is_zero(fills[0].operands[0]),
+            "masked lanes of a bfp16 load must be 0",
+        )
+        extra = [fills[0], dst, sv]
+    cp = copies[0]
+    if not extra:
+        alloc = cp.operands[1].owner
+    tensors = [
+        u for u in _users(alloc.results[0]) if u.name == "bufferization.to_tensor"
+    ]
+    _check(
+        len(tensors) == 1,
+        "the argument is used other than by tile loads (no tensor of the tile)",
+    )
+    old = tensors[0]
+    et = str(rc.results[0].type).split("x")[-1].split(",")[0].rstrip(">")
+    _check(et in ("bf16", "f32"), f"loads give bf16 or f32, not {et}")
+    if layout == 1:
+        _check(live == tm, 'a "rows" load cannot be masked')
+        snippet = _snippet_rows(tm, tk, s, et)
+    elif layout == 2:
+        snippet = _snippet_air_tiles(tm, tk, s, et, live)
+    elif layout == 3:
+        snippet = _snippet_air_b_packets(tm, tk, s, et, live)
+    else:
+        raise ValueError(f"air.bfp16: unknown layout {layout}")
+    sm = Module.parse(snippet)
+    body = sm.body.operations[0].operation.regions[0].blocks[0]
+    sarg, soff = body.arguments[0], body.arguments[1]
+    ops = list(body.operations)
+    ret = ops[-1]
+    if layout == 1:
+        dyn_off = _rows_byte_offset(dyn_off if dyn_off is not None else off, s, old, tk)
+    elif layout in (2, 3):
+        rows, tile_bytes, half = (32, 4608, 1152) if layout == 2 else (64, 10240, 5120)
+        dyn_off = _tiles_byte_offset(
+            dyn_off if dyn_off is not None else off,
+            s,
+            old,
+            rows,
+            tile_bytes,
+            tk,
+            half if tk == 64 else None,
+        )
+    for o in ops[:-1]:
+        o.operation.move_before(old)
+    sarg.replace_all_uses_with(arg)
+    soff.replace_all_uses_with(dyn_off)
+    old.results[0].replace_all_uses_with(ret.operands[0])
+    for o in [old, cp] + extra + [alloc]:
+        o.erase()
+    if not list(rc.results[0].uses):
+        rc.erase()

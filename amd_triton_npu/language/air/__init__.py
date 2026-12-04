@@ -5,9 +5,11 @@
 
 Installed like ``tl.extra.npu``, from this backend's ``language/`` directory.
 These ops lower to AIR (herds, channels, L2 buffers), which is not specific
-to one device; see ``superkernel.py``.
+to one device; see ``superkernel.py``. ``bfp16`` marks a kernel argument, or an
+L1 buffer a herd's kernel allocates, as stored in bfp16 blocks; see ``bfp16.py``.
 """
 
+from .bfp16 import bfp16
 from .superkernel import (
     L1,
     L2,
@@ -29,6 +31,7 @@ __all__ = [
     "L2",
     "alloc",
     "backend",
+    "bfp16",
     "herd",
     "herd_id",
     "table",
