@@ -340,7 +340,7 @@ class Gemma4Prefill(LlamaPrefill):
         """
         shape = kv_layout.slab_shape(self._kv_slabs, self.kv_attn_maxl)
         try:
-            import kernels
+            import npu_kernels as kernels
             from triton.backends.amd_triton_npu import shared
 
             # Under the HSA runtime the slab is pages that runtime maps; a
@@ -589,7 +589,7 @@ class Gemma4Prefill(LlamaPrefill):
         """
         with self.timer.track("geglu"):
             if self._device(op, backend) == "npu":
-                import kernels
+                import npu_kernels as kernels
 
                 return kernels.triton_geglu(gate, up, whole=whole)
             return torch.nn.functional.gelu(gate, approximate="tanh") * up
@@ -1989,7 +1989,7 @@ def make_npu_decoder_class(air, prefiller):
 
         def _bind_slab(self):
             """Point `kvc`/`KV` at the prefill's slab, zero-copy where possible."""
-            import kernels
+            import npu_kernels as kernels
 
             bo = kernels.xrt_bo(self._pf._kv_slab)
             # One slab, one BO: a cache the decoder splits over several

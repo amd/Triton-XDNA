@@ -124,7 +124,7 @@ Autoregressive generation uses pre-allocated KV caches with in-place writes
 ```
 gpt2_inference.py                  # Entry point: load, run, compare
 model.py                           # GPT2Model: forward pass, weight placement, KV cache
-kernels/
+gpt2_kernels/
     __init__.py                    # Re-exports all kernel wrappers
     matmul.py                      # Linear layers (GPU + NPU)
     softmax.py                     # Row-wise softmax (GPU + NPU)

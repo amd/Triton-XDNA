@@ -47,7 +47,7 @@ def launch(kernel, grid, *args, transform_script=None, **constexprs):
     Triton's own JIT cache does the caching. This used to go through a
     hand-rolled dict keyed on (kernel, grid, constexprs) that called the
     compiled C extension directly, inherited from
-    examples/gpt2/kernels/backend_utils.py on its claim of "0.1ms vs ~27ms per
+    examples/gpt2/gpt2_kernels/backend_utils.py on its claim of "0.1ms vs ~27ms per
     dispatch". Measured on this backend the two warm paths are 1.36 ms vs
     1.45 ms for a GEMM and indistinguishable for an elementwise kernel -- about
     1.3% of a prefill. The 27 ms it was really describing was the launcher

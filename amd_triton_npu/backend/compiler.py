@@ -229,7 +229,10 @@ class NPUBackend(BaseBackend):
         passes.ttir.add_combine(pm)
         passes.ttir.add_reorder_broadcast(pm)
         passes.common.add_cse(pm)
-        passes.ttir.add_triton_licm(pm)
+        # triton-licm with one more rule; see NpuLoopInvariantCodeMotion.cpp
+        from triton._C.libtriton import amd_triton_npu as _plugin
+
+        _plugin.add_npu_licm(pm)
         passes.common.add_symbol_dce(pm)
         passes.ttir.add_loop_unroll(pm)
         passes.common.add_cse(pm)

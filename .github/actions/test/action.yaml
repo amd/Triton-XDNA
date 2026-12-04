@@ -259,6 +259,10 @@ runs:
         # fused device's calls sync back. No NPU.
         python3 scripts/test_arg_access.py
 
+        # The TTIR loop-invariant code motion: what leaves a loop and what
+        # stays. No NPU.
+        python3 scripts/test_npu_licm.py
+
         # tl.extra.air.bfp16 and the backend's rewrite of its loads into a
         # copy of bfp16 blocks and a decode. No NPU.
         python3 scripts/test_bfp16_storage.py

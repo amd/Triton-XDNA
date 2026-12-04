@@ -37,7 +37,7 @@ import torch
 import math
 import numpy as np
 
-from kernels import (
+from gpt2_kernels import (
     triton_linear,
     triton_bmm,
     triton_softmax,
