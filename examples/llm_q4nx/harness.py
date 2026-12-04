@@ -630,7 +630,7 @@ def _install_shared_kv(air, prefiller):
     air.FusedDecoder = make(air, prefiller)
     p = prefiller.current_context_length
     ks, vs = prefiller.kv_placeholders(p)
-    import kernels
+    import npu_kernels as kernels
 
     shared = kernels.xrt_bo(prefiller._kv_slab) is not None
     print(

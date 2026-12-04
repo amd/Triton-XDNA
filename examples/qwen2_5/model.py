@@ -34,7 +34,7 @@ from contextlib import contextmanager
 import torch
 import numpy as np
 
-from kernels import (
+from qwen2_5_kernels import (
     triton_linear,
     triton_softmax,
     triton_rmsnorm,
@@ -369,7 +369,7 @@ class _FusedMLP:
         ):
             # Bare RMSNorm (no gamma; gamma is folded into the gate/up weights)
             # for the fused chain. Reads f32, stores bf16 so the output feeds the
-            # gate/up matmuls directly. Mirrors kernels/rmsnorm.rmsnorm_kernel_npu
+            # gate/up matmuls directly. Mirrors qwen2_5_kernels/rmsnorm.rmsnorm_kernel_npu
             # so it reuses transform_rmsnorm_aie2p.mlir. Padded cols (>=N_real)
             # are zero, so summing over N_pad and dividing by N_real is correct.
             pid_row = tl.program_id(0)

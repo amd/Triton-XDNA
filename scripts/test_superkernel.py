@@ -1330,7 +1330,7 @@ def run_explicit(name, script, has_npu, proj):
     check(ok, f"{name}: NPU result matches numpy to one ulp")
 
 
-def module_text(kernel, args, kwargs, proj):
+def module_text(kernel, args, kwargs, proj, stack_size=None):
     """The AIR module the superkernel `kernel` lowers to, as text."""
     from triton.backends.amd_triton_npu.config import config_context
     from triton.backends.amd_triton_npu.driver_scope import driver_scope
@@ -1340,7 +1340,7 @@ def module_text(kernel, args, kwargs, proj):
         c = kernel.warmup(*args, grid=(1,), **kwargs)
     ttir = c.asm["ttsharedir"]
     ttir = ttir.decode() if isinstance(ttir, bytes) else ttir
-    return read(ttir, proj, c.metadata.enable_fp_fusion)[0].module_text()
+    return read(ttir, proj, c.metadata.enable_fp_fusion)[0].module_text(stack_size)
 
 
 def ir_checks(name, text):
@@ -1415,6 +1415,18 @@ def error_checks(script, direct, proj):
             check(False, f"{what}: no error")
         except ValueError as e:
             check(want in str(e), f"{what}: {e}")
+    # Each herd carries the stack the superkernel is compiled with, and only
+    # then.
+    for size in (None, 4096):
+        text = module_text(
+            chain, (x, x), common, os.path.join(proj, f"stack{size}"), size
+        )
+        herds = text.count("air.herd @")
+        marked = len(re.findall(r"air\.herd @[^\n]*stack_size = 4096", text))
+        check(
+            marked == (herds if size else 0) and herds > 0,
+            f"stack_size {size}: {marked} of {herds} herds carry it",
+        )
     with open(script) as f:
         fixed = (
             f.read()
