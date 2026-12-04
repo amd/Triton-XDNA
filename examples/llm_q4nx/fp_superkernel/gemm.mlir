@@ -3,54 +3,6 @@
 // packet written as packed tiles, the accumulator carried packed ([N/8][M/8]
 // [8][8], the fused prefill's acc) across the K loops.
 module attributes {transform.with_named_sequence} {
-  transform.named_sequence @pack_matmul(%mm: !transform.any_op {transform.consumed}) {
-    %packed = transform.structured.pack %mm packed_sizes = [8, 8, 8] : (!transform.any_op) -> (!transform.any_op)
-    %pa = transform.get_producer_of_operand %packed[0] : (!transform.any_op) -> (!transform.any_op)
-    %packed_a, %pack_a, %ua = transform.structured.pack_transpose %pa with_compute_op(%packed)
-      outer_perm = [1, 0] : (!transform.any_op, !transform.any_op) -> (!transform.any_op, !transform.any_op, !transform.any_op)
-    %pb = transform.get_producer_of_operand %packed_a[1] : (!transform.any_op) -> (!transform.any_op)
-    %packed_b, %pack_b, %ub = transform.structured.pack_transpose %pb with_compute_op(%packed_a)
-      outer_perm = [1, 0] : (!transform.any_op, !transform.any_op) -> (!transform.any_op, !transform.any_op, !transform.any_op)
-    %unpack = transform.get_consumers_of_result %packed_b[0] : (!transform.any_op) -> (!transform.any_op)
-    %packed_c, %pack_c, %unpack_c = transform.structured.pack_transpose %unpack with_compute_op(%packed_b)
-      outer_perm = [1, 0] : (!transform.any_op, !transform.any_op) -> (!transform.any_op, !transform.any_op, !transform.any_op)
-    transform.annotate %packed_c "packed_matmul" : !transform.any_op
-    transform.annotate %pack_a "a_pack" : !transform.any_op
-    transform.annotate %pack_b "b_pack" : !transform.any_op
-    transform.annotate %pack_c "acc_pack" : !transform.any_op
-    transform.yield
-  }
-  // A matmul of a transposed operand (the bf16 loops' B^T, packets of
-  // N rows): it reads the operand transposed, the transpose this adds
-  // cancelling the kernel's (as the attention cores' schedule)
-  transform.named_sequence @match_mm_trans_rhs(%op: !transform.any_op {transform.readonly}) -> !transform.any_op {
-    transform.match.operation_name %op ["linalg.matmul"] : !transform.any_op
-    %p = transform.get_producer_of_operand %op[1] : (!transform.any_op) -> !transform.any_op
-    transform.match.operation_name %p ["linalg.transpose"] : !transform.any_op
-    transform.yield %op : !transform.any_op
-  }
-  transform.named_sequence @read_rhs_transposed(%op: !transform.any_op {transform.consumed}) {
-    %t = transform.structured.transpose_matmul %op <rhs> : (!transform.any_op) -> !transform.any_op
-    transform.annotate %t "rhs_nk" : !transform.any_op
-    transform.yield
-  }
-  // As @pack_matmul for a matmul that reads B as [N, K]: its packed B is
-  // [N/8][K/8] already.
-  transform.named_sequence @pack_matmul_nk(%mm: !transform.any_op {transform.consumed}) {
-    %packed = transform.structured.pack %mm packed_sizes = [8, 8, 8] : (!transform.any_op) -> (!transform.any_op)
-    %pa = transform.get_producer_of_operand %packed[0] : (!transform.any_op) -> (!transform.any_op)
-    %packed_a, %pack_a, %ua = transform.structured.pack_transpose %pa with_compute_op(%packed)
-      outer_perm = [1, 0] : (!transform.any_op, !transform.any_op) -> (!transform.any_op, !transform.any_op, !transform.any_op)
-    %unpack = transform.get_consumers_of_result %packed_a[0] : (!transform.any_op) -> (!transform.any_op)
-    %packed_c, %pack_c, %unpack_c = transform.structured.pack_transpose %unpack with_compute_op(%packed_a)
-      outer_perm = [1, 0] : (!transform.any_op, !transform.any_op) -> (!transform.any_op, !transform.any_op, !transform.any_op)
-    %pb = transform.get_producer_of_operand %packed_c[1] : (!transform.any_op) -> (!transform.any_op)
-    transform.annotate %packed_c "packed_matmul" : !transform.any_op
-    transform.annotate %pack_a "a_pack" : !transform.any_op
-    transform.annotate %pb "b_pack" : !transform.any_op
-    transform.annotate %pack_c "acc_pack" : !transform.any_op
-    transform.yield
-  }
   // A packed matmul: a 6-D multiply-accumulate (named by its structure:
   // fusing a transpose into it rebuilds it)
   transform.named_sequence @match_packed_mm(%op: !transform.any_op {transform.readonly}) -> !transform.any_op {

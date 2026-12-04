@@ -1,56 +1,6 @@
 // An attention core (attention.attn_core): attn_bfp16.cc's loops, each
 // matmul in 8x8x8 blocks reading its bfp16 operands, the softmax in vectors.
 module attributes {transform.with_named_sequence} {
-  transform.named_sequence @pack_matmul(%mm: !transform.any_op {transform.consumed}) {
-    %packed = transform.structured.pack %mm packed_sizes = [8, 8, 8] : (!transform.any_op) -> (!transform.any_op)
-    %pa = transform.get_producer_of_operand %packed[0] : (!transform.any_op) -> (!transform.any_op)
-    %packed_a, %pack_a, %ua = transform.structured.pack_transpose %pa with_compute_op(%packed)
-      outer_perm = [1, 0] : (!transform.any_op, !transform.any_op) -> (!transform.any_op, !transform.any_op, !transform.any_op)
-    %pb = transform.get_producer_of_operand %packed_a[1] : (!transform.any_op) -> (!transform.any_op)
-    %packed_b, %pack_b, %ub = transform.structured.pack_transpose %pb with_compute_op(%packed_a)
-      outer_perm = [1, 0] : (!transform.any_op, !transform.any_op) -> (!transform.any_op, !transform.any_op, !transform.any_op)
-    %unpack = transform.get_consumers_of_result %packed_b[0] : (!transform.any_op) -> (!transform.any_op)
-    %packed_c, %pack_c, %unpack_c = transform.structured.pack_transpose %unpack with_compute_op(%packed_b)
-      outer_perm = [1, 0] : (!transform.any_op, !transform.any_op) -> (!transform.any_op, !transform.any_op, !transform.any_op)
-    transform.annotate %packed_c "packed_matmul" : !transform.any_op
-    transform.annotate %pack_a "a_pack" : !transform.any_op
-    transform.annotate %pack_b "b_pack" : !transform.any_op
-    transform.annotate %pack_c "acc_pack" : !transform.any_op
-    transform.yield
-  }
-  // A matmul of a transposed operand (S = q K^T, o += P V with V^T
-  // stored): it reads the operand transposed, the transpose this adds
-  // cancelling the kernel's
-  transform.named_sequence @match_mm_trans_rhs(%op: !transform.any_op {transform.readonly}) -> !transform.any_op {
-    transform.match.operation_name %op ["linalg.matmul"] : !transform.any_op
-    %p = transform.get_producer_of_operand %op[1] : (!transform.any_op) -> !transform.any_op
-    transform.match.operation_name %p ["linalg.transpose"] : !transform.any_op
-    transform.yield %op : !transform.any_op
-  }
-  transform.named_sequence @read_rhs_transposed(%op: !transform.any_op {transform.consumed}) {
-    %t = transform.structured.transpose_matmul %op <rhs> : (!transform.any_op) -> !transform.any_op
-    transform.annotate %t "rhs_nk" : !transform.any_op
-    transform.yield
-  }
-  // As @pack_matmul for a matmul that reads B as [N, K]: its packed B is
-  // [N/8][K/8] already.
-  transform.named_sequence @pack_matmul_nk(%mm: !transform.any_op {transform.consumed}) {
-    %packed = transform.structured.pack %mm packed_sizes = [8, 8, 8] : (!transform.any_op) -> (!transform.any_op)
-    %pa = transform.get_producer_of_operand %packed[0] : (!transform.any_op) -> (!transform.any_op)
-    %packed_a, %pack_a, %ua = transform.structured.pack_transpose %pa with_compute_op(%packed)
-      outer_perm = [1, 0] : (!transform.any_op, !transform.any_op) -> (!transform.any_op, !transform.any_op, !transform.any_op)
-    %unpack = transform.get_consumers_of_result %packed_a[0] : (!transform.any_op) -> (!transform.any_op)
-    %packed_c, %pack_c, %unpack_c = transform.structured.pack_transpose %unpack with_compute_op(%packed_a)
-      outer_perm = [1, 0] : (!transform.any_op, !transform.any_op) -> (!transform.any_op, !transform.any_op, !transform.any_op)
-    %pb = transform.get_producer_of_operand %packed_c[1] : (!transform.any_op) -> (!transform.any_op)
-    %packed_b, %pack_b, %ub = transform.structured.pack_transpose %pb with_compute_op(%packed_c)
-      outer_perm = [1, 0] : (!transform.any_op, !transform.any_op) -> (!transform.any_op, !transform.any_op, !transform.any_op)
-    transform.annotate %packed_b "packed_matmul" : !transform.any_op
-    transform.annotate %pack_a "a_pack" : !transform.any_op
-    transform.annotate %pack_b "b_pack" : !transform.any_op
-    transform.annotate %pack_c "acc_pack" : !transform.any_op
-    transform.yield
-  }
   // o's pairs of 8x8 blocks as [8 rows][2][8] (rank 3, read or written
   // whole): a block a trip, whose 64 values are contiguous
   transform.named_sequence @match_rank3(%op: !transform.any_op {transform.readonly}) -> !transform.any_op {
@@ -162,7 +112,13 @@ module attributes {transform.with_named_sequence} {
     %mms_nk = transform.structured.match ops{["linalg.matmul"]} attributes{rhs_nk} in %arg1 : (!transform.any_op) -> !transform.any_op
     transform.foreach %mms_nk : !transform.any_op {
     ^bb0(%mm: !transform.any_op):
-      transform.include @pack_matmul_nk failures(propagate) (%mm) : (!transform.any_op) -> ()
+      %pc = transform.include @pack_matmul_nk failures(propagate) (%mm) : (!transform.any_op) -> !transform.any_op
+      // B's outer block dims swapped too (the GEMM's stay as they are)
+      %pb = transform.get_producer_of_operand %pc[1] : (!transform.any_op) -> (!transform.any_op)
+      %packed_b, %pack_b, %ub = transform.structured.pack_transpose %pb with_compute_op(%pc)
+        outer_perm = [1, 0] : (!transform.any_op, !transform.any_op) -> (!transform.any_op, !transform.any_op, !transform.any_op)
+      transform.annotate %packed_b "packed_matmul" : !transform.any_op
+      transform.annotate %pack_b "b_pack" : !transform.any_op
     }
     %mms = transform.structured.match ops{["linalg.matmul"]} in %arg1 : (!transform.any_op) -> !transform.any_op
     transform.foreach %mms : !transform.any_op {
