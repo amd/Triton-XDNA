@@ -23,6 +23,10 @@ Layouts (``blocks``):
                  (row block pair, column block, the pair's two) and then
                  padding. Read transposed, as weights: rows are output
                  columns.
+
+A block's shared exponent is 0 (all its mantissas 0) or at least 8, as a
+bf16 block packs: the decode, the form the cores' compiler recognizes, scales
+by 2^(exponent - 133) and is not defined for exponents 1 to 5.
 """
 
 from triton.language import core
@@ -51,13 +55,20 @@ def bfp16(ptr, blocks="rows", dtype=core.bfloat16, _semantic=None, _generator=No
         raise ValueError(
             f"air.bfp16: takes a pointer to the blocks' bytes (int8 or uint8), not {ptr.type}"
         )
+    from .superkernel import _in_herd
+
     fn = _generator.fn
     idx = [i for i in range(fn.get_num_args()) if fn.args(i).id() == ptr.handle.id()]
     if idx:
+        # (a function the kernel calls is inlined, which drops its arguments'
+        # attributes; in a herd the superkernel reports it)
+        if not _generator.is_kernel and not _in_herd():
+            raise ValueError(
+                "air.bfp16: marks an argument of a function the kernel calls; "
+                "mark the kernel's argument"
+            )
         fn.set_arg_attr(idx[0], MARK, LAYOUTS[blocks])
     else:
-        from .superkernel import _in_herd
-
         if not _in_herd():
             raise ValueError("air.bfp16: takes a pointer argument of the kernel")
         # In a herd's kernel, a buffer of the core's own (air.alloc): its

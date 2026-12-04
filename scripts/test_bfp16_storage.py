@@ -168,6 +168,18 @@ def mark_not_argument(A, C, BM: tl.constexpr):
     tl.store(C + o, tl.load(P + o))
 
 
+@triton.jit
+def _mark(A):
+    return bfp16(A, "rows")
+
+
+@triton.jit
+def mark_in_helper(A, C, BM: tl.constexpr):
+    P = _mark(A)
+    o = tl.arange(0, BM)
+    tl.store(C + o, tl.load(P + o))
+
+
 def _asm(kernel, *args, **kw):
     with driver_scope("npu"):
         ck = kernel.warmup(*args, grid=(1,), **kw)
@@ -213,7 +225,11 @@ def _expect_error(kernel, what):
     try:
         _asm(kernel, a, c, 8)
     except Exception as e:  # noqa: BLE001 -- compile errors wrap the cause
-        if what not in str(e):
+        x, said = e, ""
+        while x is not None:
+            said += str(x)
+            x = x.__cause__
+        if what not in said:
             raise AssertionError(f"error does not say {what!r}: {e}") from e
         return
     raise AssertionError(f"{kernel.fn.__name__} compiled")
@@ -223,6 +239,7 @@ def test_mark_validates():
     _expect_error(mark_bad_dtype, "dtype must be bf16 or f32")
     _expect_error(mark_bad_layout, "blocks must be one of")
     _expect_error(mark_not_argument, "takes a pointer argument of the kernel")
+    _expect_error(mark_in_helper, "an argument of a function the kernel calls")
 
 
 def test_rows_rewrite():
@@ -432,7 +449,11 @@ def _raises(what, kernel, *args):
     try:
         _asm(kernel, *args)
     except Exception as e:  # noqa: BLE001 -- compile errors wrap the cause
-        if what not in str(e):
+        x, said = e, ""
+        while x is not None:
+            said += str(x)
+            x = x.__cause__
+        if what not in said:
             raise AssertionError(f"error does not say {what!r}: {e}") from e
         return
     raise AssertionError(f"{kernel.fn.__name__} compiled")
@@ -597,6 +618,15 @@ def rows_wrap(A, C):
         tl.store(C + om[:, None] * 16 + ok[None, :], a.to(tl.float32))
 
 
+@triton.jit
+def rows_back(A, C):
+    A = bfp16(A, "rows")
+    om, ok = tl.arange(0, 8), tl.arange(0, 8)
+    for j in range(2):
+        a = tl.load(A + 512 + j * -8 + om[:, None] * 64 + ok[None, :])
+        tl.store(C + om[:, None] * 8 + ok[None, :], a.to(tl.float32))
+
+
 def test_rejects_offsets_off_layout():
     """A run-time offset must be shown to move by whole tiles and keep the
     load in its rows; it is never rounded to a tile."""
@@ -609,6 +639,12 @@ def test_rejects_offsets_off_layout():
         rows_wrap,
         torch.zeros(64 * 64 * 9 // 8, dtype=torch.uint8),
         torch.zeros(8, 16),
+    )
+    _raises(
+        "stay in its rows",
+        rows_back,
+        torch.zeros(64 * 64 * 9 // 8, dtype=torch.uint8),
+        torch.zeros(8, 8),
     )
 
 

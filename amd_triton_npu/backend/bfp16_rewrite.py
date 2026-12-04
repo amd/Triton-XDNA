@@ -299,10 +299,12 @@ def _is_zero(v):
 
 
 def _term_max(v, k):
-    """The largest value of v * k (k > 0) when v is a loop's induction
+    """The largest value of v * k when k > 0 and v is a loop's induction
     variable (or its index cast) with constant bounds, else None."""
     from air.ir import BlockArgument
 
+    if k <= 0:
+        return None
     while getattr(v.owner, "name", None) in ("arith.index_cast", "arith.index_castui"):
         v = v.owner.operands[0]
     if not isinstance(v, BlockArgument) or v.arg_number != 0:
