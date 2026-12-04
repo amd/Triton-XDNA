@@ -6,7 +6,7 @@
     python qwen3_8b_q4nx_inference.py --prefill-only     # no decode build needed
 
 The prefill is this repo's -- Triton kernels on XDNA (prefill.py, and
-../llm_q4nx/kernels.py). The decode is mlir-air's fused Q4NX decode, run
+../llm_q4nx/npu_kernels.py). The decode is mlir-air's fused Q4NX decode, run
 unmodified: 36 layers plus the untied LM head in one dispatch.
 
 Qwen3-8B is Qwen3-4B's block at 4096 and reuses its forward

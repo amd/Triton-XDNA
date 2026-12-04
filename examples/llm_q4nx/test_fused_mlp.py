@@ -27,7 +27,7 @@ import torch
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from fused_mlp import FusedMLP  # noqa: E402
-from kernels import row_tier  # noqa: E402
+from npu_kernels import row_tier  # noqa: E402
 
 D = 1536  # Gemma4's model dim
 

@@ -259,7 +259,7 @@ Shared with the other Q4NX model families, in `../llm_q4nx/`:
 
 ```
 harness.py                    # the driver: args, KV handoff, gate, chat session
-kernels.py                    # the Triton kernels + NPU dispatch plumbing
+npu_kernels.py                # the Triton kernels + NPU dispatch plumbing
 registry.py                   # per-model build facts, verbatim from mlir-air
 airsrc.py                     # finding mlir-air's sources; the decode-shape choice
 decode_kernels.py             # the six AIE kernels, compiled with Peano
