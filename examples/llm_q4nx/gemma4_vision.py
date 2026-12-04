@@ -438,7 +438,7 @@ class Gemma4VisionTower:
         """
         if self._resident:
             return
-        import kernels
+        import npu_kernels as kernels
 
         for w in self._w["layers"]:
             for nm in RESIDENT_PROJS:

@@ -6,7 +6,7 @@
     python gemma4_e2b_q4nx_inference.py --prefill-only     # no decode build needed
 
 The prefill is this repo's -- Triton kernels on XDNA (prefill.py, and
-../llm_q4nx/kernels.py). The decode is mlir-air's fused Q4NX decode, run
+../llm_q4nx/npu_kernels.py). The decode is mlir-air's fused Q4NX decode, run
 unmodified: 35 layers plus its own untied LM head in one dispatch.
 
 Gemma4-E2B takes over from Gemma3-4B as the furthest from the Llama block of
