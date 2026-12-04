@@ -1722,7 +1722,7 @@ def _ttshared_to_air(mod, gridX, gridY, gridZ, actual_sizes=None, matmul_info=No
             "builtin.module("
             + ",".join(
                 [
-                    f"func.func(air-wrap-func-with-parallel{{{wrap_params}}})",
+                    f"air-wrap-func-with-parallel{{{wrap_params}}}",
                     "air-par-to-launch{depth=0 has-air-segment=true}",
                     "canonicalize",
                     "cse",
