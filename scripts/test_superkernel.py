@@ -112,7 +112,7 @@ DIRECT = """
 // A kernel whole on one core: its body in a 1x1 herd, every buffer it
 // allocates in the core's L1, every copy a DMA of the core.
 module attributes {transform.with_named_sequence} {
-  transform.named_sequence @__transform_main(%arg1: !transform.any_op {transform.readonly},
+  transform.named_sequence @__transform_main(%arg1: !transform.any_op {transform.consumed},
       %cores_x: !transform.param<i64>, %cores_y: !transform.param<i64>) {
     // A masked load's fill and box copy as tensor ops: the box gets a buffer
     // of its own, so no DMA writes a buffer the core also fills.
@@ -145,9 +145,8 @@ module attributes {transform.with_named_sequence} {
     %fb2 = transform.air.remove_uninitialized_copy %fb : (!transform.any_op) -> !transform.any_op
     // (a one-trip parallel canonicalizes away: made only now, and taken to
     // a herd at once)
-    %f2 = transform.structured.match ops{["func.func"]} in %arg1 : (!transform.any_op) -> !transform.any_op
     %f3 = transform.apply_registered_pass "air-wrap-func-with-parallel"
-        with options = { "loop-bounds" = "1,1" } to %f2
+        with options = { "loop-bounds" = "1,1" } to %arg1
         : (!transform.any_op) -> !transform.any_op
     %p = transform.structured.match ops{["scf.parallel"]} in %f3 : (!transform.any_op) -> !transform.any_op
     %h = transform.air.par_to_herd %p : (!transform.any_op) -> !transform.any_op
@@ -210,7 +209,7 @@ module attributes {transform.with_named_sequence} {
     %t, %l = transform.structured.tile_using_for %op tile_sizes [1, 0] : (!transform.any_op) -> (!transform.any_op, !transform.any_op)
     transform.yield
   }
-  transform.named_sequence @__transform_main(%arg1: !transform.any_op {transform.readonly},
+  transform.named_sequence @__transform_main(%arg1: !transform.any_op {transform.consumed},
       %cores_x: !transform.param<i64>, %cores_y: !transform.param<i64>) {
     // A masked load's fill and box copy as tensor ops: the box gets a buffer
     // of its own, so no DMA writes a buffer the core also fills.
@@ -249,9 +248,8 @@ module attributes {transform.with_named_sequence} {
     %fb2 = transform.air.remove_uninitialized_copy %fb : (!transform.any_op) -> !transform.any_op
     // (a one-trip parallel canonicalizes away: made only now, and taken to
     // a herd at once)
-    %f2 = transform.structured.match ops{["func.func"]} in %arg1 : (!transform.any_op) -> !transform.any_op
     %f3 = transform.apply_registered_pass "air-wrap-func-with-parallel"
-        with options = { "loop-bounds" = "1,1" } to %f2
+        with options = { "loop-bounds" = "1,1" } to %arg1
         : (!transform.any_op) -> !transform.any_op
     %p = transform.structured.match ops{["scf.parallel"]} in %f3 : (!transform.any_op) -> !transform.any_op
     %h = transform.air.par_to_herd %p : (!transform.any_op) -> !transform.any_op
@@ -266,7 +264,7 @@ module attributes {transform.with_named_sequence} {
       %dm = transform.air.copy_to_dma %c : (!transform.any_op) -> !transform.any_op
     }
     %h1q = transform.foreach_match in %h1 @match_rank2 -> @tile_rows, @match_rank1 -> @tile_32 : (!transform.any_op) -> !transform.any_op
-    %h1r = transform.structured.match ops{["air.herd"]} in %arg1 : (!transform.any_op) -> !transform.any_op
+    %h1r = transform.structured.match ops{["air.herd"]} in %f3 : (!transform.any_op) -> !transform.any_op
     transform.apply_patterns to %h1r {
       transform.apply_patterns.linalg.tiling_canonicalization
       transform.apply_patterns.scf.for_loop_canonicalization
@@ -277,15 +275,15 @@ module attributes {transform.with_named_sequence} {
     ^bb0(%v: !transform.any_op):
       transform.include @vectorize_one failures(suppress) (%v) : (!transform.any_op) -> ()
     }
-    %hc = transform.structured.match ops{["air.herd"]} in %arg1 : (!transform.any_op) -> !transform.any_op
+    %hc = transform.structured.match ops{["air.herd"]} in %f3 : (!transform.any_op) -> !transform.any_op
     transform.include @post_vectorize_reduce_cleanup failures(propagate) (%hc) : (!transform.any_op) -> ()
     // a reduction to a scalar as a vector.reduction
-    %hm = transform.structured.match ops{["air.herd"]} in %arg1 : (!transform.any_op) -> !transform.any_op
+    %hm = transform.structured.match ops{["air.herd"]} in %f3 : (!transform.any_op) -> !transform.any_op
     transform.apply_patterns to %hm {
       transform.apply_patterns.vector.multi_reduction_flattening lowering_strategy = "innerreduction"
       transform.apply_patterns.vector.multi_reduction_unrolling lowering_strategy = "innerreduction"
     } : !transform.any_op
-    %hx = transform.structured.match ops{["air.herd"]} in %arg1 : (!transform.any_op) -> !transform.any_op
+    %hx = transform.structured.match ops{["air.herd"]} in %f3 : (!transform.any_op) -> !transform.any_op
     %hx1 = transform.foreach_match in %hx @match_transcendental -> @action_cast_to_bf16, @match_cmpf -> @action_cast_cmpf_to_bf16 : (!transform.any_op) -> !transform.any_op
     transform.yield
   }
