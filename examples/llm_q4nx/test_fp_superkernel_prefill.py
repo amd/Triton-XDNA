@@ -118,17 +118,18 @@ class _Bo:
 
 
 class _Run:
-    def __init__(self, log, name, rt):
+    def __init__(self, log, name, bos, rt):
         self.log, self.name, self.rt = log, name, tuple(rt)
+        self.bos = dict(bos)
 
     def set_bo(self, i, bo):
-        pass
+        self.bos[i] = bo
 
     def set_rt(self, *rt):
         self.rt = tuple(rt)
 
     def start(self):
-        self.log.append((self.name, self.rt))
+        self.log.append((self.name, self.rt, dict(self.bos)))
 
     def wait(self):
         pass
@@ -144,7 +145,14 @@ class _Device:
         return _Bo(nbytes)
 
     def launch(self, name, bos, rt):
-        return _Run(self.log, name, rt)
+        return _Run(self.log, name, bos, rt)
+
+
+class _Sub:
+    """npu_runner.sub_bo's buffer: bo from byte offset on."""
+
+    def __init__(self, bo, offset):
+        self.bo, self.offset = bo, offset
 
 
 class _Bundle:
@@ -168,12 +176,13 @@ class _Bundle:
 
 
 def launched_ops(e, n):
-    """(op name, run-time ints) of every op an n-token prefill starts."""
+    """(op name, run-time ints, bound buffers) of every op an n-token prefill
+    starts, and the prefill."""
     rot = e.dh
     inv = 1.0 / 500000.0 ** (np.arange(0, rot, 2) / rot)
     ops = D.attn_ops(AM.spec(e).CFG)
-    saved = PF.Device, AD.resolve, AD.config, P.codec, P.open_weights
-    PF.Device = _Device
+    saved = PF.Device, PF.sub_bo, AD.resolve, AD.config, P.codec, P.open_weights
+    PF.Device, PF.sub_bo = _Device, _Sub
     AD.resolve = lambda desc, model=None: "weights"
     AD.config = lambda desc, path, context=None: (
         1e-5,
@@ -192,9 +201,9 @@ def launched_ops(e, n):
             del _Device.log[:]
             logits = pf.prefill(np.arange(n) % e.vocab)
     finally:
-        PF.Device, AD.resolve, AD.config, P.codec, P.open_weights = saved
+        PF.Device, PF.sub_bo, AD.resolve, AD.config, P.codec, P.open_weights = saved
     assert logits.shape == (e.vocab,), logits.shape
-    return list(_Device.log)
+    return list(_Device.log), pf
 
 
 def ops_agree(e, tag):
@@ -203,8 +212,8 @@ def ops_agree(e, tag):
     built = built_ops(e)
     attn = set(D.attn_ops(cfg))
     # three chunks: the first two run paired, the last unpaired
-    launched = launched_ops(e, 2 * D.M + 44)
-    names = {name for name, _ in launched}
+    launched, _ = launched_ops(e, 2 * D.M + 44)
+    names = {name for name, _, _ in launched}
     check("launched ops are built", names <= set(built), str(names - set(built)))
     check("every attention op launched", names & attn == attn, str(attn - names))
     shapes = {
@@ -217,7 +226,7 @@ def ops_agree(e, tag):
         {n[-1] for n in names - attn} == {"0", "1"},
     )
     # a GEMM op's rounds are its compiled R, its drain the model's activation
-    for name, rt in launched:
+    for name, rt, _ in launched:
         if name not in attn:
             kernel, kw = built[name]
             if kernel is not G.gemm or rt[0] != kw["R"]:
@@ -230,7 +239,7 @@ def ops_agree(e, tag):
     # attention: attn()'s ints, in order; the window its op's, in K blocks
     ints = [p.name for p in A.attn.params if not p.is_constexpr][6:]
     check("attn()'s ints", ints == ["nk2", "kvn", "q0", "k0", "wb"], str(ints))
-    for name, rt in launched:
+    for name, rt, _ in launched:
         if name in attn:
             g = cfg.attn[D.attn_ops(cfg)[name][0]]
             win = (cfg.windows or {}).get(name) or D.NO_WINDOW
@@ -331,11 +340,53 @@ def launch_reuses():
     del p
 
 
+def window_agrees():
+    print("Gemma3 past its sliding window: each attention launch's KV origin")
+    e = GEMMA3
+    cfg = AM.spec(e).CFG
+    g = cfg.attn[D.attn_ops(cfg)["s"][0]]
+    wblk = cfg.windows["s"] // g.lkp
+    n = cfg.windows["s"] + 3 * D.M + 20  # chunks past the window, one partial
+    launched, pf = launched_ops(e, n)
+    rec = D.kv_rec(g) * 2
+    ints = [p.name for p in A.attn.params if not p.is_constexpr][6:]
+    # attention launches in order: per layer, per chunk
+    layers = [AM.layer_op(e, L) for L in range(e.layers)]
+    chunks = [(r0, min(D.M, n - r0)) for r0 in range(0, n, D.M)]
+    want = [(L, op, r0, t) for L, op in enumerate(layers) for r0, t in chunks]
+    got = [(name, dict(zip(ints, rt)), bos) for name, rt, bos in launched]
+    got = [x for x in got if x[0] in ("f", "s")]
+    check("one attention launch per layer and chunk", len(got) == len(want))
+    bad, shifted = [], 0
+    for (L, op, r0, t), (name, rt, bos) in zip(want, got):
+        q0, nend = r0 // g.lkp, -(-(r0 + t) // g.lkp)
+        k0 = max(0, q0 - wblk) if op == "s" else 0
+        nkv = (nend - k0) + (nend - k0) % 2
+        for i in (0, 1):
+            kv = bos[3 * i + 1]
+            off = kv.offset if isinstance(kv, _Sub) else 0
+            base = kv.bo if isinstance(kv, _Sub) else kv
+            ok = (
+                name == op
+                and (rt["q0"], rt["k0"], rt["nk2"], rt["kvn"])
+                == (q0, k0, nkv // 2, nkv * rec)
+                and off == k0 * rec
+                and base is pf.kvb[L][i]["bo"]
+            )
+            if not ok:
+                bad.append((op, r0, name, rt, off))
+        shifted += k0 > 0
+    check("sliding op's KV from the window's first block, the full op's from 0",
+          not bad, str(bad[:2]))  # fmt: skip
+    check("a launch starts past block 0", shifted > 0)
+
+
 def main():
     gemm_rt_agrees()
     launch_reuses()
     ops_agree(DESC, "Llama-3.2-1B")
     ops_agree(GEMMA3, "Gemma3-4B")
+    window_agrees()
     if fails:
         print(f"FAIL: {len(fails)}: {', '.join(fails)}")
         return 1

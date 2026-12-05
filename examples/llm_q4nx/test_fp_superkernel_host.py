@@ -129,6 +129,35 @@ def f32_ops():
             T.head_post(qkv, t, c0, nh, DH, None, None, EPS, rope, 1.0, dg, hs, rs)
             check(f"head_post {nm} t={t}", dr, dg)
 
+    head_post_dims("")
+
+    a = A(DQ)
+    for t in ts:
+        for h0 in (0, 16):
+            o = bf16(16, M, DH)
+            AH.o_tile(o, t, h0, DQ, a.views()[0], TM, TK, 32)
+            T.o_tile(o, t, h0, DQ, a.views()[1], TM, TK, 32)
+            check(f"o_tile t={t} h0={h0}", a.ref, a.got)
+        # head dim 256 (Gemma3): 4 heads a group
+        for h0 in (0, 4):
+            o = bf16(4, M, 256)
+            AH.o_tile(o, t, h0, DQ, a.views()[0], TM, TK, 32)
+            T.o_tile(o, t, h0, DQ, a.views()[1], TM, TK, 32)
+            check(f"o_tile dh=256 t={t} h0={h0}", a.ref, a.got)
+
+    for t in ts:
+        c = bf16(M, 12288)
+        check(
+            f"bf16_to_f32 t={t}",
+            AH.bf16_to_f32(c, t, 12000),
+            T.bf16_to_f32(c, t, 12000),
+        )
+        x = f32(t, D, s=3.0)
+        check(f"rms t={t}", AH.rms(x, w_d, EPS), T.rms(x, w_d, EPS))
+
+
+def head_post_dims(tag):
+    """head_post at head dims 128 and 256, q / k normed or not."""
     # head dim 128: Qwen3's q / k norm before full rope, and Phi-4-mini's
     # partial rope (96 of 128 columns, its half in pieces of 32 and 16); head
     # dim 256: Gemma3's (8 q heads, 4 KV heads, normed, full rope)
@@ -159,31 +188,7 @@ def f32_ops():
                     args = (qkv, t, c0, nh, dh, None, norm, 1e-6, rope, 1.0)
                     AH.head_post(*args, dr, hs, rs)
                     T.head_post(*args, dg, hs, rs)
-                    check(f"head_post dh={dh} rot={rot} {nm} t={t}", dr, dg)
-
-    a = A(DQ)
-    for t in ts:
-        for h0 in (0, 16):
-            o = bf16(16, M, DH)
-            AH.o_tile(o, t, h0, DQ, a.views()[0], TM, TK, 32)
-            T.o_tile(o, t, h0, DQ, a.views()[1], TM, TK, 32)
-            check(f"o_tile t={t} h0={h0}", a.ref, a.got)
-        # head dim 256 (Gemma3): 4 heads a group
-        for h0 in (0, 4):
-            o = bf16(4, M, 256)
-            AH.o_tile(o, t, h0, DQ, a.views()[0], TM, TK, 32)
-            T.o_tile(o, t, h0, DQ, a.views()[1], TM, TK, 32)
-            check(f"o_tile dh=256 t={t} h0={h0}", a.ref, a.got)
-
-    for t in ts:
-        c = bf16(M, 12288)
-        check(
-            f"bf16_to_f32 t={t}",
-            AH.bf16_to_f32(c, t, 12000),
-            T.bf16_to_f32(c, t, 12000),
-        )
-        x = f32(t, D, s=3.0)
-        check(f"rms t={t}", AH.rms(x, w_d, EPS), T.rms(x, w_d, EPS))
+                    check(f"head_post{tag} dh={dh} rot={rot} {nm} t={t}", dr, dg)
 
 
 def bits(shape):
@@ -258,12 +263,35 @@ def bfp_ops():
         check(f"bfp_rows groups={n // 8}", AH.bfp_rows(src), T.bfp_rows(src))
 
 
+def scalar_hostops(d):
+    """hostops.c built without AVX-512 into d: the scalar head_post, whose
+    q / k norm sums its lanes in turn."""
+    import subprocess
+
+    flags = ["-O3", "-march=native", "-mno-avx512f", "-ffp-contract=off"]
+    flags += ["-fopenmp", "-fno-trapping-math", "-shared", "-fPIC", "-DNT=4"]
+    so = f"{d}/libhostops.so"
+    subprocess.run(["gcc", *flags, AH._SRC, "-o", so, "-lm"], check=True)
+    with open(f"{d}/libhostops.flags", "w") as f:
+        f.write(" ".join(flags))
+
+
 def main():
     with tempfile.TemporaryDirectory() as d:
         AH.build(d, 4)
         AH.load(d)
         f32_ops()
         bfp_ops()
+    # head_post against the build of a CPU without AVX-512 (what host.py
+    # matches on one)
+    with tempfile.TemporaryDirectory() as d:
+        scalar_hostops(d)
+        AH.load(d)
+        avx512, T.AVX512 = T.AVX512, False
+        try:
+            head_post_dims(" (no AVX-512)")
+        finally:
+            T.AVX512 = avx512
     if fails:
         print(f"{len(fails)} check(s) failed")
         sys.exit(1)
