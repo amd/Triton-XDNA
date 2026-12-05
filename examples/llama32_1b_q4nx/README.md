@@ -141,8 +141,9 @@ pip install transformers ml_dtypes           # transformers only for --text
 
 `make preflight` checks all of the above and says which piece is missing.
 
-One-time, and only needed for `chat` and `make run DECODE=npu`: `make run`
-uses the superkernel decode, which Triton builds on its first token:
+One-time, and only needed for `DECODE=npu`: `make run` and `make chat` use
+the triton-fused prefill and the superkernel decode, which Triton builds on
+first use:
 
 ```bash
 make compile-decode      # ~22 s; the decode's AIE kernels, then its xclbins
@@ -183,7 +184,8 @@ Underneath:
 python llama32_1b_q4nx_inference.py --prefill-only
 
 # End to end
-python llama32_1b_q4nx_inference.py --max-tokens 20 --greedy   # mlir-air's fused prefill
+python llama32_1b_q4nx_inference.py --max-tokens 20 --greedy   # triton-fused prefill, superkernel decode
+python llama32_1b_q4nx_inference.py --prefill-engine air-fused --decode npu --max-tokens 20 --greedy   # mlir-air's
 python llama32_1b_q4nx_inference.py --prefill-engine triton --backend npu --max-tokens 20 --greedy
 python llama32_1b_q4nx_inference.py --text "The theory of relativity was developed by"
 

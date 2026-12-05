@@ -50,6 +50,10 @@ TRITON_FUSED_DENSE = (
     "qwen25_7b_q4nx",
 )
 
+#: The Gemma4 models whose triton-fused prefill is gated. Its device is
+#: E2B's (`gemma4_triton_fused`), so E4B keeps mlir-air's by default.
+TRITON_FUSED_GEMMA4 = ("gemma4-e2b",)
+
 
 class ExampleUnavailable(Exception):
     """The example cannot run here (weights, tokenizer or decode build)."""
@@ -937,9 +941,9 @@ def build_parser(doc, backends=("cpu", "npu", "hetero")):
         "with its host math as Triton kernels on the CPU. igpu: the "
         "whole prefill in Triton on the iGPU, writing the KV cache in the "
         "layout both decodes read. auto "
-        "(default): air-fused where mlir-air has one for the model, except "
-        "with --interactive, which only hosts the Triton prefill; triton "
-        "otherwise.",
+        "(default): triton-fused where the model has it, air-fused where "
+        "only mlir-air's runs it (Gemma4-E4B), triton otherwise and with "
+        "--interactive, which only hosts the Triton prefill.",
     )
     ap.add_argument(
         "--backend",
@@ -1063,12 +1067,15 @@ def main(spec, cfg, prefill_cls, doc=None, argv=None):
     asked = args.prefill_engine
     if asked == "auto":
         # Depends only on the model, and on --interactive: the interactive
-        # session builds its own prefiller and cannot host the fused one.
-        args.prefill_engine = (
-            "air-fused"
-            if fused is not None and not getattr(args, "interactive", False)
-            else "triton"
-        )
+        # session builds its own prefiller and cannot host a fused one.
+        if fused is None or getattr(args, "interactive", False):
+            args.prefill_engine = "triton"
+        elif fused.dense in TRITON_FUSED_DENSE or (
+            fused.dense is None and cfg.MODEL_NAME in TRITON_FUSED_GEMMA4
+        ):
+            args.prefill_engine = "triton-fused"
+        else:
+            args.prefill_engine = "air-fused"
     one_device = args.prefill_engine in ("air-fused", "triton-fused")
     if one_device:
         # These only apply to the Triton prefill. Reject them instead of

@@ -26,10 +26,11 @@ export AMD_TRITON_NPU_RUNTIME = $(RUNTIME)
 # of the xclbin templates.
 DECODE_FORMAT = $(if $(filter hsa,$(RUNTIME)),elf,$(if $(filter 1,$(DECODE_ELF)),elf,xclbin))
 
-# Prefill engine. triton: this repository's prefill, placed by BACKEND and
-# OPS. auto: mlir-air's fused prefill where the model has one (BACKEND and OPS
-# are then not passed).
-ENGINE   ?= triton
+# Prefill engine. auto: the harness's default, the triton-fused prefill where
+# the model has one (BACKEND and OPS are then not passed). triton: this
+# repository's layer-by-layer prefill, placed by BACKEND and OPS. air-fused:
+# mlir-air's fused prefill.
+ENGINE   ?= auto
 BACKEND  ?= npu
 # Operators to run on the NPU: 'all', or a comma list of the model's NPU_OPS.
 # Empty uses the model's DEFAULT_OPS.
@@ -44,7 +45,7 @@ SYSTEM   ?=
 
 MODEL_ARG  := $(if $(MODEL),--model "$(MODEL)",)
 SYSTEM_ARG := $(if $(SYSTEM),--system "$(SYSTEM)",)
-COMMON     := --prefill-engine $(ENGINE) --decode $(DECODE) \
+COMMON      = --prefill-engine $(ENGINE) --decode $(DECODE) \
 	$(if $(filter triton,$(ENGINE)),--backend $(BACKEND) $(if $(OPS),--ops $(OPS))) \
 	$(MODEL_ARG)
 DECODE_L_ARG := $(if $(DECODE_L),--max-context-length $(DECODE_L))
@@ -88,7 +89,7 @@ help:
 	@echo ""
 	@echo "  RUNTIME=xrt|hsa       Dispatch runtime (default: xrt)"
 	@echo "  DECODE_ELF=1          (xrt) mlir-air's full-ELF decode instead of the xclbin"
-	@echo "  ENGINE=triton|auto    Prefill engine (default: triton; auto = fused where available)"
+	@echo "  ENGINE=auto|triton|triton-fused|air-fused Prefill engine (default: auto, triton-fused where available)"
 	@echo "  DECODE=auto|superkernel|npu|gpu Decode (default: auto, the superkernel)"
 	@echo "  BACKEND=npu|hetero|cpu Where the Triton prefill's operators run (default: npu)"
 	@echo "  OPS=all|matmul,...    Which operators go to the NPU (default: the model's)"
@@ -112,7 +113,8 @@ run: preflight air-src
 prefill: preflight
 	@cd $(srcdir) && $(PYTHON) $(DRIVER) --prefill-only $(COMMON)
 
-## Per-operator timing for one prefill.
+## Per-operator timing for one prefill: the Triton prefill's operators.
+profile: ENGINE = triton
 profile: preflight
 	@cd $(srcdir) && $(PYTHON) $(DRIVER) --prefill-only --profile $(COMMON)
 
