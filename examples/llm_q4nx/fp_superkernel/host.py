@@ -324,33 +324,84 @@ def _glu_tile(G, ldg, U, ldu, D, N: tl.constexpr, TM: tl.constexpr, TK: tl.const
 
 
 @triton.jit
-def _head_post(
-    S, ld, col0, nh, CS, SN, scale, D, hs, rs,
-    DH: tl.constexpr, ROT: tl.constexpr,
-):  # fmt: skip
-    # one program per row (hostops.c head_post's item), its heads in turn;
-    # no bias, no norm; rope on the first ROT columns
-    r = tl.program_id(0)
-    for h in range(nh):
-        _head_post_one(
-            S + r * ld + col0 + h * DH, D + h * hs + r * rs, CS, SN, r, scale, DH, ROT
-        )
+def _reduce_add16(acc):
+    """_mm512_reduce_add_ps's order: lanes l + 8, l + 4, l + 2, l + 1 added
+    in halves."""
+    ln = tl.arange(0, 16)
+    t0 = tl.sum(tl.where(ln == 8, acc, 0.0)) + tl.sum(tl.where(ln == 0, acc, 0.0))
+    t1 = tl.sum(tl.where(ln == 9, acc, 0.0)) + tl.sum(tl.where(ln == 1, acc, 0.0))
+    t2 = tl.sum(tl.where(ln == 10, acc, 0.0)) + tl.sum(tl.where(ln == 2, acc, 0.0))
+    t3 = tl.sum(tl.where(ln == 11, acc, 0.0)) + tl.sum(tl.where(ln == 3, acc, 0.0))
+    t4 = tl.sum(tl.where(ln == 12, acc, 0.0)) + tl.sum(tl.where(ln == 4, acc, 0.0))
+    t5 = tl.sum(tl.where(ln == 13, acc, 0.0)) + tl.sum(tl.where(ln == 5, acc, 0.0))
+    t6 = tl.sum(tl.where(ln == 14, acc, 0.0)) + tl.sum(tl.where(ln == 6, acc, 0.0))
+    t7 = tl.sum(tl.where(ln == 15, acc, 0.0)) + tl.sum(tl.where(ln == 7, acc, 0.0))
+    u0 = t4 + t0
+    u1 = t5 + t1
+    u2 = t6 + t2
+    u3 = t7 + t3
+    return (u0 + u2) + (u1 + u3)
 
 
 @triton.jit
-def _head_post_one(src, dst, CS, SN, r, scale, DH: tl.constexpr, ROT: tl.constexpr):
+def _head_post(
+    S, ld, col0, nh, CS, SN, W, eps, scale, D, hs, rs,
+    DH: tl.constexpr, ROT: tl.constexpr, R1: tl.constexpr, NORM: tl.constexpr,
+):  # fmt: skip
+    # one program per row (hostops.c head_post's item), its heads in turn;
+    # no bias; with NORM each head RMS-normed by weight W first; rope on the
+    # first ROT columns, its half ROT / 2 in pieces of R1 and the rest
+    r = tl.program_id(0)
+    for h in range(nh):
+        _head_post_one(
+            S + r * ld + col0 + h * DH, D + h * hs + r * rs, CS, SN, W, eps, r,
+            scale, DH, ROT, R1, NORM,
+        )  # fmt: skip
+
+
+@triton.jit
+def _head_in(src, i, W, inv, NORM: tl.constexpr):
+    """Columns i of a head, normed as head_post's (v * inv) * w if NORM."""
+    v = _bf2f(tl.load(src + i))
+    if NORM:
+        v = v * inv * tl.load(W + i)
+    return v
+
+
+@triton.jit
+def _rope_part(src, dst, CS, SN, W, inv, r, scale, HR: tl.constexpr,
+               O: tl.constexpr, N: tl.constexpr, NORM: tl.constexpr):  # fmt: skip
+    i = O + tl.arange(0, N)
+    a = _head_in(src, i, W, inv, NORM)
+    b = _head_in(src, HR + i, W, inv, NORM)
+    c = tl.load(CS + r * HR + i)
+    s = tl.load(SN + r * HR + i)
+    tl.store(dst + i, _f2bf((a * c - b * s) * scale))
+    tl.store(dst + HR + i, _f2bf((b * c + a * s) * scale))
+
+
+@triton.jit
+def _head_post_one(
+    src, dst, CS, SN, W, eps, r, scale,
+    DH: tl.constexpr, ROT: tl.constexpr, R1: tl.constexpr, NORM: tl.constexpr,
+):  # fmt: skip
+    inv = 1.0
+    if NORM:
+        # head_post's sum of squares: 16 lanes, then _mm512_reduce_add_ps
+        ln = tl.arange(0, 16)
+        acc = tl.zeros((16,), tl.float32)
+        for j in range(0, DH, 16):
+            v = _bf2f(tl.load(src + j + ln))
+            acc += v * v
+        inv = _inv_rms(_reduce_add16(acc), eps, DH)
     if ROT > 0:
         HR: tl.constexpr = ROT // 2
-        i = tl.arange(0, HR)
-        a = _bf2f(tl.load(src + i))
-        b = _bf2f(tl.load(src + HR + i))
-        c = tl.load(CS + r * HR + i)
-        s = tl.load(SN + r * HR + i)
-        tl.store(dst + i, _f2bf((a * c - b * s) * scale))
-        tl.store(dst + HR + i, _f2bf((b * c + a * s) * scale))
+        _rope_part(src, dst, CS, SN, W, inv, r, scale, HR, 0, R1, NORM)
+        if R1 < HR:
+            _rope_part(src, dst, CS, SN, W, inv, r, scale, HR, R1, HR - R1, NORM)
     if ROT < DH:
         i = ROT + tl.arange(0, DH - ROT)
-        v = _bf2f(tl.load(src + i))
+        v = _head_in(src, i, W, inv, NORM)
         tl.store(dst + i, _f2bf(v * scale))
 
 
@@ -464,17 +515,26 @@ def glu_tile(g, u, t, n, dst, tm, tk):
 
 
 def head_post(src, t, col0, nh, dh, bias, norm, eps, rope, scale, dst, hs, rs):
-    """hostops.head_post without bias or norm (Llama): heads [col0, col0 +
-    nh * dh) of src bf16 [R, ld], rotary (rope = (cos, sin, rot) or None),
-    * scale, into bf16 dst[h * hs + r * rs + i]."""
-    assert bias is None and norm is None
+    """hostops.head_post without bias: heads [col0, col0 + nh * dh) of src
+    bf16 [R, ld], each RMS-normed by `norm` (per head, Qwen3's q / k norm) if
+    given, rotary (rope = (cos, sin, rot) or None), * scale, into bf16
+    dst[h * hs + r * rs + i]."""
+    assert bias is None
     cs, sn, rot = rope or (None, None, 0)
     if rot:
         cs, sn = _f32(cs), _f32(sn)
+    # rope's half in power-of-two pieces (Phi-4's partial rotary: 48 = 32 + 16)
+    hr = rot // 2
+    r1 = 1 << (hr.bit_length() - 1) if hr else 0
+    if hr and (hr - r1) & (hr - r1 - 1):
+        raise ValueError(f"rotary half {hr} is not two powers of two")
+    w = _f32(norm) if norm is not None else None
     if t:
         launch(_head_post, (t,), Ptr(src.view(np.uint16)), src.shape[1], col0, nh,
-            Ptr(cs if rot else src), Ptr(sn if rot else src), scale,
-            Ptr(dst.view(np.uint16)), hs, rs, DH=dh, ROT=rot)  # fmt: skip
+            Ptr(cs if rot else src), Ptr(sn if rot else src),
+            Ptr(w if w is not None else src), float(eps), scale,
+            Ptr(dst.view(np.uint16)), hs, rs, DH=dh, ROT=rot, R1=r1,
+            NORM=w is not None)  # fmt: skip
 
 
 def o_tile(o, t, h0, k, dst, tm, tk, tq):

@@ -38,7 +38,14 @@ import decode_build  # noqa: E402
 SKIP_EXIT_CODE = 77
 #: The dense models (mlir-air's model table keys) that `--prefill-engine
 #: triton-fused` builds a device for (`fp_superkernel`).
-TRITON_FUSED_DENSE = ("llama32_1b_q4nx", "llama32_3b_q4nx", "llama31_8b_q4nx")
+TRITON_FUSED_DENSE = (
+    "llama32_1b_q4nx",
+    "llama32_3b_q4nx",
+    "llama31_8b_q4nx",
+    "phi4_mini_q4nx",
+    "qwen3_4b_q4nx",
+    "qwen3_8b_q4nx",
+)
 
 
 class ExampleUnavailable(Exception):

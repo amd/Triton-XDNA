@@ -123,6 +123,35 @@ def f32_ops():
             T.head_post(qkv, t, c0, nh, DH, None, None, EPS, rope, 1.0, dg, hs, rs)
             check(f"head_post {nm} t={t}", dr, dg)
 
+    # head dim 128: Qwen3's q / k norm before full rope, and Phi-4-mini's
+    # partial rope (96 of 128 columns, its half in pieces of 32 and 16)
+    dh, dq, dk = 128, 3072, 1024
+    for t in ts:
+        qkv = bf16(M, dq + 2 * dk, s=2.0)
+        for rot in (128, 96):
+            ang = (
+                np.arange(300, 300 + t)[:, None]
+                * (1.0 / 10000 ** (np.arange(0, rot, 2) / rot))[None]
+            )
+            cs, sn = (
+                f(ang).astype(bfloat16).astype(np.float32) for f in (np.cos, np.sin)
+            )
+            for nm, c0, nh, rope, norm, hs, rs, shape in (
+                ("q", 0, 24, (cs, sn, rot), None, M * dh, dh, (24, M, dh)),
+                ("k", dq, 8, (cs, sn, rot), None, dh, dk, (t, dk)),
+                ("v", dq + dk, 8, None, None, dh, dk, (t, dk)),
+                ("q normed", 0, 24, (cs, sn, rot), f32(dh), M * dh, dh, (24, M, dh)),
+                ("k normed", dq, 8, (cs, sn, rot), f32(dh), dh, dk, (t, dk)),
+            ):
+                if norm is not None and rot != dh:
+                    continue  # no model norms q / k under a partial rope
+                fill = rng.integers(0, 1 << 16, shape, dtype=np.uint16)
+                dr, dg = fill.copy(), fill.copy()
+                args = (qkv, t, c0, nh, dh, None, norm, 1e-6, rope, 1.0)
+                AH.head_post(*args, dr, hs, rs)
+                T.head_post(*args, dg, hs, rs)
+                check(f"head_post dh={dh} rot={rot} {nm} t={t}", dr, dg)
+
     a = A(DQ)
     for t in ts:
         for h0 in (0, 16):
