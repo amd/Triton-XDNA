@@ -29,17 +29,6 @@ module attributes {transform.with_named_sequence} {
     transform.match.param.cmpi gt %d, %c8 : !transform.param<i64>
     transform.yield %op : !transform.any_op
   }
-  // A matrix product of a transpose.
-  transform.named_sequence @match_mm_trans_rhs(%op: !transform.any_op {transform.readonly}) -> !transform.any_op {
-    transform.match.operation_name %op ["linalg.matmul"] : !transform.any_op
-    %p = transform.get_producer_of_operand %op[1] : (!transform.any_op) -> !transform.any_op
-    transform.match.operation_name %p ["linalg.transpose"] : !transform.any_op
-    transform.yield %op : !transform.any_op
-  }
-  transform.named_sequence @read_rhs_transposed(%op: !transform.any_op {transform.consumed}) {
-    %t = transform.structured.transpose_matmul %op <rhs> : (!transform.any_op) -> !transform.any_op
-    transform.yield
-  }
   // A 1-D linalg op, to be computed 32 elements at a time.
   transform.named_sequence @match_rank1(%op: !transform.any_op {transform.readonly}) -> !transform.any_op {
     transform.match.operation_name %op ["linalg.generic", "linalg.fill", "linalg.copy"] : !transform.any_op

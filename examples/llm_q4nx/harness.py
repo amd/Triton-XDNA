@@ -36,6 +36,9 @@ import decode_build  # noqa: E402
 # weight bundle from the Hub, so a runner with no network declines the test
 # rather than reporting a defect it has not found.
 SKIP_EXIT_CODE = 77
+#: The dense models (mlir-air's model table keys) that `--prefill-engine
+#: triton-fused` builds a device for (`fp_superkernel`).
+TRITON_FUSED_DENSE = ("llama32_1b_q4nx",)
 
 
 class ExampleUnavailable(Exception):
@@ -766,7 +769,8 @@ def attach_gpu_decoder(cfg, prefiller):
 
 def fused_prefill_config(cfg, max_seq=None):
     """The `PrefillConfig` of this model's mlir-air fused NPU prefill
-    (`--prefill-engine air-fused`), or None if mlir-air has none.
+    (`--prefill-engine air-fused`, and the device `triton-fused` builds for
+    a dense model), or None if mlir-air has none.
 
     A dense model's build holds prompts up to mlir-air's default length for
     it; a longer `max_seq` asks for a build that holds that many, rounded up
@@ -791,9 +795,10 @@ def fused_prefill_config(cfg, max_seq=None):
 
 def fused_prefill_cls(cfg, prefill_cls, config, triton=False):
     """A `prefill_cls` that runs a fused NPU prefill: mlir-air's, built through
-    `tl.extra.npu.fused_prefill` and run by its runtime, or with `triton`
-    Gemma4's from Triton, built by `gemma4_triton_fused` (a cache hit after
-    the first build) and run by `gemma4_npu_prefill`. Returns a factory with
+    `tl.extra.npu.fused_prefill` and run by its runtime, or with `triton` one
+    whose every op comes from Triton (a cache hit after the first build):
+    Gemma4's, built by `gemma4_triton_fused` and run by `gemma4_npu_prefill`,
+    or a dense model's, built and run by `fp_superkernel`. Returns a factory with
     `run_prefill`'s calling convention. The prefiller's
     own host path runs on the CPU backend, so no Triton NPU chain is built.
     Gemma4-E2B's keeps the embedding, norms and head its decoders read; a dense
@@ -801,7 +806,18 @@ def fused_prefill_cls(cfg, prefill_cls, config, triton=False):
     """
     import triton.language as tl
 
-    if triton:
+    if triton and config.dense:
+        # mlir-air's dense device, every op compiled from Triton.
+        from dense_fused_prefill import _dense, fused_prefill_class
+        from fp_superkernel.build import fused_prefill
+
+        desc = _dense()[1].MODELS[config.dense]
+        if config.max_len:
+            desc = desc._replace(max_len=config.max_len)
+        built = fused_prefill(config.dense, desc)
+        tag = "triton-fused-prefill"
+        cls = fused_prefill_class(prefill_cls, config.dense, triton=True)
+    elif triton:
         # The same device with its GEMMs and LM head compiled from Triton.
         from gemma4_fused_prefill import Gemma4TritonFusedPrefill as cls
         from gemma4_triton_fused import triton_fused_prefill
@@ -903,8 +919,9 @@ def build_parser(doc, backends=("cpu", "npu", "hetero")):
         "one-device chunked NPU prefill (tl.extra.npu.fused_prefill), handing "
         "its KV to the decode the way the Triton prefill does; --backend, "
         "--ops and --profile do not apply to it and are refused. "
-        "triton-fused (Gemma4): a one-device chunked prefill whose ops "
-        "all come from Triton (gemma4_triton_fused), run by Triton-XDNA "
+        "triton-fused (Gemma4, Llama-3.2-1B): a one-device chunked prefill "
+        "whose ops all come from Triton (gemma4_triton_fused, "
+        "fp_superkernel), run by Triton-XDNA "
         "with its host math as Triton kernels on the CPU. igpu: the "
         "whole prefill in Triton on the iGPU, writing the KV cache in the "
         "layout both decodes read. auto "
@@ -1071,9 +1088,21 @@ def main(spec, cfg, prefill_cls, doc=None, argv=None):
                 f"--prefill-engine {args.prefill_engine}: mlir-air has no fused "
                 f"prefill for {cfg.MODEL_NAME}."
             )
-        if args.prefill_engine == "triton-fused" and fused.dense:
+        if args.prefill_engine == "triton-fused" and fused.dense not in (
+            None,
+            *TRITON_FUSED_DENSE,
+        ):
             raise SystemExit(
-                "--prefill-engine triton-fused is built for Gemma4 models only."
+                f"--prefill-engine triton-fused has no build for {cfg.MODEL_NAME}."
+            )
+        if (
+            args.prefill_engine == "triton-fused"
+            and fused.dense
+            and os.environ.get("AMD_TRITON_NPU_RUNTIME") == "hsa"
+        ):
+            raise SystemExit(
+                f"--prefill-engine triton-fused runs {cfg.MODEL_NAME}'s device "
+                "through XRT; it cannot run with AMD_TRITON_NPU_RUNTIME=hsa."
             )
         if getattr(args, "interactive", False):
             raise SystemExit(

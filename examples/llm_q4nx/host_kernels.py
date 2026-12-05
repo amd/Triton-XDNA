@@ -29,16 +29,24 @@ from triton.backends.amd_triton_npu.driver_scope import driver_scope
 
 class Ptr:
     """A numpy array (or a view of one) as a Triton pointer argument. An
-    argument that is one already (a `FusedProgram` buffer) is passed as is."""
+    argument that is one already (a `FusedProgram` buffer) is passed as is.
+    It holds the array, so that one made for the call (a converted copy)
+    lives until the launch is done. The dtype's name is read only when asked
+    for: a launcher that calls the compiled kernel directly asks only to
+    compile."""
 
-    __slots__ = ("p", "dtype")
+    __slots__ = ("p", "a")
 
     def __new__(cls, a):
         return a if hasattr(a, "data_ptr") else super().__new__(cls)
 
     def __init__(self, a):
         if self is not a:
-            self.p, self.dtype = a.ctypes.data, a.dtype.name
+            self.p, self.a = a.ctypes.data, a
+
+    @property
+    def dtype(self):
+        return self.a.dtype.name
 
     def data_ptr(self):
         return self.p
