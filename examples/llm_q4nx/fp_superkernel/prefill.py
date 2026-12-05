@@ -45,9 +45,9 @@ class Prefill:
 
     def __init__(self, dev_dir, desc=DESC):
         # what this prefill runs of DensePrefill's: the dense family, without
-        # q / k / v bias, OLMo's norms or a padded head dim
-        if (desc.family, desc.qkv_bias, desc.post_norm, desc.qk_norm_rows,
-                desc.attn_dh) != ("dense", False, False, False, 0):  # fmt: skip
+        # OLMo's norms or a padded head dim
+        if (desc.family, desc.post_norm, desc.qk_norm_rows,
+                desc.attn_dh) != ("dense", False, False, 0):  # fmt: skip
             raise ValueError(f"fp_superkernel does not run {desc}")
         self.desc = desc
         self.cfg = AM.spec(desc).CFG
@@ -74,7 +74,7 @@ class Prefill:
         b = P.open_weights(P.codec(e, path), path)
         self.bundle = b
         dq, dk = e.heads * e.dh, e.kv_heads * e.dh
-        self.norms = []
+        self.norms, self.bias = [], []
         for L in range(e.layers):
             # (DensePrefill's reader: it reads nothing of self but desc)
             w = AD.DensePrefill.layer_tensors(self, b, L)
@@ -88,6 +88,8 @@ class Prefill:
             ):
                 self.gemm_site(f"{L}.{name}", k, rows, P.pack_q4(*w[name]), 1)
             self.norms.append(w["norms"])
+            if e.qkv_bias:
+                self.bias.append(w["bias"])
         self.final_norm = b.bf16("model.norm.weight")
         self.lm = D.n_split(e.vocab)
         if e.tied:
@@ -381,8 +383,10 @@ class Prefill:
 
     def _qkv_post(self, L, kvb, c, r0, t, qkv, op):
         e, eps = self.desc, self.eps
-        # per-head RMSNorm of q and k before rope (qk_norm), else None
+        # per-head RMSNorm of q and k before rope (qk_norm), else None; the q |
+        # k | v bias (qkv_bias), else None
         qn, kn = self.norms[L].get("q_norm"), self.norms[L].get("k_norm")
+        bias = self.bias[L] if e.qkv_bias else None
         dq, dk, dh = e.heads * e.dh, e.kv_heads * e.dh, e.dh
         cs, sn = self._rope(op, r0, t)
         rope = (cs, sn, self.rot)
@@ -394,7 +398,7 @@ class Prefill:
                 self.q16 = np.zeros((hg, M, dh), bfloat16)
             qm = self.q16
             H.head_post(
-                qkv, t, h0 * dh, hg, dh, None, qn, eps, rope, 1.0, qm, M * dh, dh
+                qkv, t, h0 * dh, hg, dh, bias, qn, eps, rope, 1.0, qm, M * dh, dh
             )
             if t < M:
                 qm[:, t:] = 0
@@ -402,9 +406,9 @@ class Prefill:
             h0 += hg
         kb = np.empty((t, dk), bfloat16)
         vb = np.empty((t, dk), bfloat16)
-        H.head_post(qkv, t, dq, e.kv_heads, dh, None, kn, eps, rope, 1.0, kb, dh, dk)
+        H.head_post(qkv, t, dq, e.kv_heads, dh, bias, kn, eps, rope, 1.0, kb, dh, dk)
         H.head_post(
-            qkv, t, dq + dk, e.kv_heads, dh, None, None, eps, None, 1.0, vb, dh, dk
+            qkv, t, dq + dk, e.kv_heads, dh, bias, None, eps, None, 1.0, vb, dh, dk
         )
         self.kv[L][0].append(kb)
         self.kv[L][1].append(vb)

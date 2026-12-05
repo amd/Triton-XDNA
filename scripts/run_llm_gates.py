@@ -58,8 +58,9 @@ MODELS = {
     "gemma4_e4b_q4nx": "gemma4-e4b",
 }
 
-# The dense models `--prefill-engine triton-fused` runs (fp_superkernel), as
-# examples/llm_q4nx/harness.py's TRITON_FUSED_DENSE.
+# The dense models `--prefill-engine triton-fused` runs (fp_superkernel), by
+# example directory (examples/llm_q4nx/harness.py's TRITON_FUSED_DENSE lists
+# them by mlir-air's model keys).
 TRITON_FUSED_DENSE = (
     "llama32_1b_q4nx",
     "llama32_3b_q4nx",
@@ -68,6 +69,8 @@ TRITON_FUSED_DENSE = (
     "qwen3_4b_q4nx",
     "qwen3_8b_q4nx",
     "gemma3_4b_q4nx",
+    "qwen25_3b_q4nx",
+    "qwen25_7b_q4nx",
 )
 
 # On PRs: Llama-3.2-1B takes the KV handoffs and the full-ELF decode, Gemma4-E2B
