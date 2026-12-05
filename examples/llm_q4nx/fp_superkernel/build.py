@@ -5,8 +5,9 @@ shape, unpaired and paired) and attention (`attention.py`), each lowered to
 AIR as a superkernel, linked into one device and compiled once.
 
 An op is named as `prefill.Prefill` launches it: `g_{k}_{n}_{act}_{wq}_{p}`
-for a GEMM of K = k, N = n (padded), activation act, int4 (wq 1) or bf16 weights,
-paired p; "a" (or a sliding-window model's "f" and "s") for attention.
+for a GEMM of K = k, N = n (padded), activation act, int4 (wq 1) or bf16
+weights, paired p; "a" (or a sliding-window model's "f" and "s") for
+attention.
 
 `fused_prefill` builds it once per digest of what it is made from (the
 model, these sources, the toolchain) into the prefill cache.
@@ -43,10 +44,18 @@ AIRCC_ARGS = (
 STACK = 4096
 
 
+def compile_device(dev):
+    """Compile `dev`, a FusedDevice of these superkernels."""
+    with TB.toolchain_env():
+        dev.compile(
+            runtime_loop_tiling_sizes=(), extra_args=AIRCC_ARGS, stack_size=STACK
+        )
+
+
 def gemm_shapes(desc):
     """(k, n, act, wq) of every GEMM the model runs: per layer qkv, o, gate
-    (the activation), up and down with int4 weights; the LM head in slices, bf16 (the
-    embedding) if tied, else int4."""
+    (the activation), up and down with int4 weights; the LM head in slices,
+    bf16 (the embedding) if tied, else int4."""
     from air_examples.llms.shared.fused_prefill import device as D
 
     e = desc
@@ -62,11 +71,48 @@ def gemm_shapes(desc):
     return list(dict.fromkeys(shapes))
 
 
+def attn_kinds(desc, g):
+    """The attention op's one kind (`attention.Kind`) and its rounds, a head
+    each."""
+    from . import attention as A
+
+    return [A.Kind(g.dh, g.lkp)], [desc.heads // 2]
+
+
+def attn_windows(cfg, op):
+    """The windows, in tokens, of attention op `op`'s kinds: its own, if the
+    model has one for it."""
+    win = (cfg.windows or {}).get(op)
+    return (win,) if win else ()
+
+
 def op_name(k, npd, act, wq, p):
     return f"g_{k}_{npd}_{act}_{wq}_{p}"
 
 
-def _air(kernel, args, kw, proj):
+def gemm_rt(k, npd, act, wq, p):
+    """The run-time ints of a GEMM op: its rounds, then one K loop's trip count
+    and the drain of its mode (int4 or bf16 weights, paired or not, with the
+    activation or not), the other loops none."""
+    from air_examples.llms.shared.fused_prefill import device as D
+
+    ks, i4, pr = D.k_pad(k) // D.TK, wq == 1, p == 1
+    return tuple(int(v) for v in (
+        npd // D.NR, ks // 4 * (i4 and not pr), ks // 2 * (i4 and pr),
+        ks // 4 * (not i4 and not pr), ks // 2 * (not i4 and pr),
+        act, 1 - act, act * pr, (1 - act) * pr,
+    ))  # fmt: skip
+
+
+def gemm_constexprs(k, npd, wq, p, act):
+    """A GEMM op's constexprs: rounds, K steps, schedule, chunks, weight
+    format and the activation of its drain ("silu" or "gelu")."""
+    from air_examples.llms.shared.fused_prefill import device as D
+
+    return dict(R=npd // D.NR, KS=D.k_pad(k) // D.TK, S=GEMM_S, P=p + 1, WQ=wq, ACT=act)
+
+
+def superkernel_air(kernel, args, kw, proj):
     """`kernel`'s superkernel at these arguments, as AIR text."""
     from triton.backends.amd_triton_npu.config import config_context
     from triton.backends.amd_triton_npu.driver_scope import driver_scope
@@ -103,22 +149,19 @@ def build(out, desc):
     # the window, a run-time value (prefill.py's attn_start passes it)
     for op, groups in D.attn_ops(cfg).items():
         g = cfg.attn[groups[0]]
-        # what attention.py is written for: two groups of heads of one of
-        # its head dims, blocks of LK keys
-        if len(groups) != 2 or g.dh not in A.DHS or g.lkp != A.LK.value:
-            raise ValueError(f"attention.py does not fit {len(groups)} groups of {g}")
-        args = (*[torch.empty(1, dtype=t) for t in (u8, u8, bf) * 2], 1, 1, 1, 1, 1)
+        kinds, rounds = attn_kinds(desc, g)
+        args = (
+            *[torch.empty(1, dtype=t) for t in (u8, u8, bf) * 2],
+            *([1] * 4),
+            *A.runtime(kinds, rounds, attn_windows(cfg, op)),
+        )
         kw = dict(
-            ROUNDS=desc.heads // len(groups),
-            KVH=g.kv_heads,
-            MAXB=g.max_blocks,
-            S=ATTN_S,
-            DH=g.dh,
+            A.constexprs(groups, kinds, rounds, g.kv_heads, g.max_blocks, ATTN_S),
             enable_fp_fusion=False,
         )
-        dev.add_air(op, _air(A.attn, args, kw, os.path.join(proj, op)))
+        dev.add_air(op, superkernel_air(A.attn, args, kw, os.path.join(proj, op)))
     for k, n, act, wq in gemm_shapes(desc):
-        npd, ks = P.n_pad(n), D.k_pad(k) // D.TK
+        npd = P.n_pad(n)
         for p in (0, 1):
             name = op_name(k, npd, act, wq, p)
             args = (
@@ -127,21 +170,11 @@ def build(out, desc):
                 torch.empty(1, dtype=bf),
                 *([1] * 9),
             )
-            kw = dict(
-                R=npd // D.NR,
-                KS=ks,
-                S=GEMM_S,
-                P=p + 1,
-                WQ=wq,
-                GELU=int(cfg.act == "gelu"),
+            kw = gemm_constexprs(k, npd, wq, p, cfg.act)
+            dev.add_air(
+                name, superkernel_air(G.gemm, args, kw, os.path.join(proj, name))
             )
-            dev.add_air(name, _air(G.gemm, args, kw, os.path.join(proj, name)))
-    with TB.toolchain_env():
-        dev.compile(
-            runtime_loop_tiling_sizes=(),
-            extra_args=AIRCC_ARGS,
-            stack_size=STACK,
-        )
+    compile_device(dev)
     dev.save(out)
     with open(os.path.join(out, "manifest.json"), "w") as f:
         json.dump(dict(max_len=desc.max_len), f)

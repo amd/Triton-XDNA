@@ -254,6 +254,22 @@ def bfp_rows(src):
     return out
 
 
+def pack_bf16(w):
+    """packing.pack_bf16: bf16 weights [out, in] as the GEMM's bfp16
+    packets. Its conversion is hostops' bfp_rows, a C library the prefills
+    here do not load, so it runs as bfp_rows above for the call."""
+    import airsrc
+
+    airsrc.register_air_examples()
+    from air_examples.llms.shared.fused_prefill import packing as P
+
+    saved, P.H.bfp_rows = P.H.bfp_rows, bfp_rows
+    try:
+        return P.pack_bf16(w)
+    finally:
+        P.H.bfp_rows = saved
+
+
 @triton.jit
 def _f2bf(x):
     u = x.to(tl.uint32, bitcast=True)

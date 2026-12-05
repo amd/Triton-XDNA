@@ -8,8 +8,7 @@ run-time values, so one compiled op serves each shape's modes.
 
 The cores' compute is plain Triton: A's tile read from its bfp16 L1 buffer
 (`air.bfp16`), an int4 packet dequantized in f32, `tl.dot`, the accumulator
-stored as bf16 in 8x8 block order, through the model's activation (SiLU, or
-Gemma's GELU) where the op asks for it."""
+stored as bf16 in 8x8 block order."""
 
 import triton
 import triton.language as tl
@@ -55,36 +54,33 @@ def _silu(acc):
     return g * sig
 
 
-# the fused prefill's GELU drain constants (f32_to_bf16_gelu_mn), as bf16
-GELU_C = tl.constexpr(_c(0.7978845608))
-GELU_B = tl.constexpr(_c(0.044715))
+# the fused prefill's GELU drain constants, as bf16
+GC = tl.constexpr(_c(0.7978845608))
+GBETA = tl.constexpr(_c(0.044715))
 
 
 @triton.jit
 def _gelu(acc):
-    # GELU (tanh form) as the fused prefill's drain computes it: every step
-    # a bf16 vector op, rounding to bf16, the tanh on the bf16 argument in f32
+    # GELU-tanh as the fused prefill's drain computes it: every product on
+    # bf16 values, rounding to bf16, only the tanh's argument widened to f32.
+    # Two selects that pass the value through (a NaN stays NaN) keep the
+    # kernel's roundings: beta g^3 is rounded before the add (else the GEMM's
+    # fp fusion, which its dequant needs, fuses the two), and the f32 of the
+    # bf16 product C * poly is that product rounded (else it folds to the
+    # unrounded product, which the cores' tanh then truncates)
     bf = tl.bfloat16
     g = acc.to(bf)
-    g2 = g * g
-    g3 = g2 * g
-    # beta g^3 rounded to bf16 before the add, as the kernel's: the select
-    # (the same value either way: a NaN g3 makes the product NaN too) keeps
-    # the GEMM's fp fusion, which its dequant needs, from fusing the two
-    bg3 = tl.where(g3 != g3, g3, GELU_B * g3)
+    g3 = g * g * g
+    bg3 = tl.where(g3 != g3, g3, g3 * GBETA)
     poly = g + bg3
-    # tanh of inner rounded to bf16, as the kernel's: an f32 of a bf16
-    # product folds to the unrounded product (which the cores' tanh then
-    # truncates), so the product goes through a select first (the same value
-    # either way)
-    inner = tl.where(poly != poly, poly, GELU_C * poly)
+    inner = tl.where(poly != poly, poly, poly * GC)
     tv = tl.extra.cuda.libdevice.tanh(inner.to(tl.float32)).to(bf)
-    return (0.5 * g) * (tv + 1.0)
+    return (g * 0.5) * (tv + 1.0)
 
 
 @triton.jit
-def _act(acc, GELU: tl.constexpr):
-    if GELU:
+def _act(acc, ACT: tl.constexpr):
+    if ACT == "gelu":
         return _gelu(acc)
     else:
         return _silu(acc)
@@ -159,12 +155,11 @@ def _blocks(cb, x):
 
 
 @triton.jit
-def gemm_core(nr, kq, kp, kb, kbp, actp, plain, actp2, plain2, GELU: tl.constexpr):
+def _gemm_core(nr, kq, kp, kb, kbp, actp, plain, actp2, plain2, ACT: tl.constexpr):
     """A core of every GEMM the device runs: per round, the K loop of the
     op's mode (the others run no trip: int4 kq or paired kp, bf16 weights kb
     or paired kbp), then its C tile (and the second chunk's when paired) out
-    as bf16, through the model's activation (SiLU, or GELU with GELU) when
-    actp or actp2."""
+    as bf16, through the activation ACT when actp or actp2."""
     col = air.herd_id(0)
     row = air.herd_id(1)
     a0 = air.alloc([4608], tl.int8, memory_space=air.L1)
@@ -252,17 +247,27 @@ def gemm_core(nr, kq, kp, kb, kbp, actp, plain, actp2, plain2, GELU: tl.constexp
             acc = tl.dot(_half(A2, 1), tl.trans(_packet(B1)), acc)
             acc2 = tl.dot(_half(A3, 1), tl.trans(_packet(B1)), acc2)
         for t in range(actp):
-            _blocks(cb, _act(acc, GELU))
+            _blocks(cb, _act(acc, ACT))
             air.ChannelPut("gC2L2", cb, indices=[col, row], sizes=[2048])
         for t in range(plain):
             _blocks(cb, acc.to(tl.bfloat16))
             air.ChannelPut("gC2L2", cb, indices=[col, row], sizes=[2048])
         for t in range(actp2):
-            _blocks(cb, _act(acc2, GELU))
+            _blocks(cb, _act(acc2, ACT))
             air.ChannelPut("gC2L2", cb, indices=[col, row], sizes=[2048])
         for t in range(plain2):
             _blocks(cb, acc2.to(tl.bfloat16))
             air.ChannelPut("gC2L2", cb, indices=[col, row], sizes=[2048])
+
+
+@triton.jit
+def gemm_core(nr, kq, kp, kb, kbp, actp, plain, actp2, plain2):
+    _gemm_core(nr, kq, kp, kb, kbp, actp, plain, actp2, plain2, "silu")
+
+
+@triton.jit
+def gemm_core_gelu(nr, kq, kp, kb, kbp, actp, plain, actp2, plain2):
+    _gemm_core(nr, kq, kp, kb, kbp, actp, plain, actp2, plain2, "gelu")
 
 
 @triton.jit(
@@ -296,12 +301,13 @@ def gemm(
     S: tl.constexpr,
     P: tl.constexpr = 1,
     WQ: tl.constexpr = 1,
-    GELU: tl.constexpr = 0,
+    ACT: tl.constexpr = "silu",
 ):
     """C [P 128, R 384] bf16 = A [P 128, KS 128] (bfp16 tiles [4][KS][P][4608])
     times the packets W [R 6][KS][5120] (int4, WQ = 1) or [R 6][KS 2][5120]
     (bf16 weights as bfp16, a packet per K half, WQ = 0), for P chunks of 128
-    rows (P = 2: two chunks against one pass over the weights)."""
+    rows (P = 2: two chunks against one pass over the weights). ACT ("silu"
+    or "gelu") is the activation of the drains that apply one."""
     air.backend(stack_size=4096)
     air.Channel("gAIn", size=[4])
     air.Channel("gBIn", size=[6])
@@ -346,14 +352,24 @@ def gemm(
             air.ChannelGet("gBIn", tb1, indices=[c], offsets=[0], sizes=[5120])
             air.ChannelPut("gB2L1", tb0, indices=[c, 0], offsets=[0], sizes=[5120])
             air.ChannelPut("gB2L1", tb1, indices=[c, 0], offsets=[0], sizes=[5120])
-        air.herd(
-            gemm_core,
-            (nr, kq, kp, kb, kbp, actp, plain, actp2, plain2, GELU),
-            (6, 4),
-            S,
-            name="gemm",
-            at=(1, 2),
-        )
+        if ACT == "gelu":
+            air.herd(
+                gemm_core_gelu,
+                (nr, kq, kp, kb, kbp, actp, plain, actp2, plain2),
+                (6, 4),
+                S,
+                name="gemm",
+                at=(1, 2),
+            )
+        else:
+            air.herd(
+                gemm_core,
+                (nr, kq, kp, kb, kbp, actp, plain, actp2, plain2),
+                (6, 4),
+                S,
+                name="gemm",
+                at=(1, 2),
+            )
         for c in tl.static_range(6):
             tc = air.alloc([8192], tl.bfloat16, memory_space=air.L2, memtile_col=c + 1)
             # a core's blocks [8 nb][4 mb][8][8] to its rows [32][64]

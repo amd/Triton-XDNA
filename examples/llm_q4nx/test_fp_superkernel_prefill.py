@@ -9,7 +9,7 @@ window's two attention ops, GELU):
   and every GEMM shape and attention op the device holds is launched;
 - an attention op's run-time ints are `attention.attn`'s, in its parameter
   order, its window in K blocks among them;
-- the run-time ints `prefill.gemm_rt` gives a GEMM op are what `gemm.gemm`
+- the run-time ints `build.gemm_rt` gives a GEMM op are what `gemm.gemm`
   takes in that parameter order: per round, as many A tiles and weight
   packets as the host sends, and one C tile out per chunk;
 - `host.launch` reuses a compiled kernel only for arguments Triton would
@@ -91,15 +91,15 @@ def built_ops(desc):
         dev["d"] = _Built(name, proj)
         return dev["d"]
 
-    saved = fused_device.FusedDevice, B._air, B.TB.toolchain_env
+    saved = fused_device.FusedDevice, B.superkernel_air, B.TB.toolchain_env
     fused_device.FusedDevice = fake
-    B._air = lambda kernel, args, kw, proj: (kernel, kw)
+    B.superkernel_air = lambda kernel, args, kw, proj: (kernel, kw)
     B.TB.toolchain_env = contextlib.nullcontext
     try:
         with tempfile.TemporaryDirectory() as out:
             B.build(out, desc)
     finally:
-        fused_device.FusedDevice, B._air, B.TB.toolchain_env = saved
+        fused_device.FusedDevice, B.superkernel_air, B.TB.toolchain_env = saved
     return dev["d"].ops
 
 
@@ -232,26 +232,33 @@ def ops_agree(e, tag):
             if kernel is not G.gemm or rt[0] != kw["R"]:
                 check(f"{name} rounds", False, f"{rt[0]} != R {kw['R']}")
                 return
-            if kw["GELU"] != (cfg.act == "gelu"):
-                check(f"{name} activation", False, f"GELU {kw['GELU']}, {cfg.act}")
+            if kw["ACT"] != cfg.act:
+                check(f"{name} activation", False, f"ACT {kw['ACT']}, {cfg.act}")
                 return
     check("GEMM rounds == R, drain the model's activation", True)
     # attention: attn()'s ints, in order; the window its op's, in K blocks
     ints = [p.name for p in A.attn.params if not p.is_constexpr][6:]
-    check("attn()'s ints", ints == ["nk2", "kvn", "q0", "k0", "wb"], str(ints))
+    want_ints = ["nk2", "kvn", "q0", "k0", "nr0", "wb0", "nr1", "wb1"]
+    check("attn()'s ints", ints == want_ints, str(ints))
     for name, rt, _ in launched:
         if name in attn:
             g = cfg.attn[D.attn_ops(cfg)[name][0]]
             win = (cfg.windows or {}).get(name) or D.NO_WINDOW
             rt = dict(zip(ints, rt))
-            ok = (
-                rt["wb"] == win // g.lkp
-                and rt["kvn"] == 2 * rt["nk2"] * D.kv_rec(g) * 2
-            )
+            # one kind: a head a round, the op's window, no second kind
+            ok = (rt["nr0"], rt["wb0"], rt["nr1"], rt["wb1"]) == (
+                e.heads // 2,
+                win // g.lkp,
+                0,
+                0,
+            ) and rt["kvn"] == 2 * rt["nk2"] * D.kv_rec(g) * 2
             if not ok:
                 check(f"{name} ints", False, str(rt))
                 return
-    check("attention ints: window in K blocks, kvn the K block pairs' records", True)
+    check(
+        "attention ints: rounds, window in K blocks, kvn the K block pairs' records",
+        True,
+    )
 
 
 # ---- gemm_rt against gemm's parameters ----
@@ -275,7 +282,7 @@ def gemm_rt_agrees():
         npd = P.n_pad(n)
         ks = D.k_pad(k) // D.TK
         for p in (0, 1):
-            rt = dict(zip(ints, PF.gemm_rt(k, npd, act, wq, p)))
+            rt = dict(zip(ints, B.gemm_rt(k, npd, act, wq, p)))
             tag = B.op_name(k, npd, act, wq, p)
             a = sum(rt[x] * TRIP[x][0] for x in TRIP)
             b = sum(rt[x] * TRIP[x][1] for x in TRIP)
@@ -381,12 +388,71 @@ def window_agrees():
     check("a launch starts past block 0", shifted > 0)
 
 
+# ---- attention's kinds against mlir-air's device and kernel ----
+
+
+def attention_kinds_agree():
+    import math
+    from pathlib import Path
+
+    sys.path.insert(1, str(Path(__file__).resolve().parent.parent / "gemma4_e2b_q4nx"))
+    import gemma4_triton_fused as GT
+    from fp_superkernel import attention as SA
+
+    print("attention kinds against mlir-air's")
+    # attn_bfp16.cc's SCALE, log2(e) / sqrt(dh) cast to bf16
+    for dh in (64, 128, 256, 512):
+        want = float(bfloat16(math.log2(math.e) / math.sqrt(dh)))
+        check(f"scale dh {dh}", SA.scale(dh) == want, f"{SA.scale(dh)} != {want}")
+    llama = PF.AM.spec(PF.DESC).CFG.attn
+    gemma = {k: D.Attn(col=0, dh=a.dh, lkp=a.lk) for k, a in GT.KINDS.items()}
+    for name, g in [*llama.items(), *gemma.items()]:
+        k = SA.Kind(g.dh, g.lkp)
+        check(
+            f"{name}: q tile, K block and sum lanes",
+            (k.qt(), k.sum_lanes()) == (D.q_tile(g) * 2, D.sum_lanes(g.dh))
+            and 2 * k.qt() == D.kv_rec(g) * 2,
+        )
+    # Gemma4's cores as mlir-air's hold them: five 9216-byte tiles, an
+    # 8192-element output and 48 floats of maxima and sums; the stack gets the
+    # rest of the data memory
+    kinds = list(GT.KINDS.values())
+    qt, ot, mlb = SA.sizes(kinds)
+    check("Gemma4 core buffers", (qt, ot, mlb) == (9216, 8192, 192), str((qt, ot, mlb)))
+    kw = SA.constexprs(GT.GROUPS, kinds, GT.attn_rounds("f"), 1, 0, "s")
+    used = 5 * qt + 2 * ot + mlb + kw["STACK"]
+    check("Gemma4 core fits its data memory", used <= SA.DM - SA.DM_OTHER, str(used))
+    # the run-time rounds and windows mlir-air's device passes each op
+    window = GT.WINDOWS["s"] // GT.KINDS["s"].lk
+    for op, want in (("f", (8, 65536, 0, 32768)), ("s", (0, 65536, 4, window))):
+        got = GT.attn_call(op, [None] * 6, 2, 0, 0)[0][-4:]
+        check(f"Gemma4 op {op} rounds and windows", got == want, str(got))
+
+
+def q_blocks_are_q_tiles():
+    """Gemma4's q heads in 8x8 blocks, converted group by group, are the bfp16
+    q tiles of the heads' rows (host.q_bfp)."""
+    from fp_superkernel import host as FH
+
+    print("q in 8x8 blocks against q_bfp")
+    rng = np.random.default_rng(2)
+    for dh, tq in ((256, 32), (512, 16)):
+        q = rng.standard_normal((2, D.M, dh)).astype(bfloat16)
+        blocks = q.reshape(2, D.M // 8, 8, dh // 8, 8).swapaxes(2, 3)
+        tiles = np.empty(q.size * 9 // 8, np.uint8)
+        FH.q_bfp(q, tq, tiles)
+        got = FH.bfp_rows(np.ascontiguousarray(blocks).reshape(-1, 8)).reshape(-1)
+        check(f"dh {dh}, tq {tq}", np.array_equal(got, tiles))
+
+
 def main():
     gemm_rt_agrees()
     launch_reuses()
     ops_agree(DESC, "Llama-3.2-1B")
     ops_agree(GEMMA3, "Gemma3-4B")
     window_agrees()
+    attention_kinds_agree()
+    q_blocks_are_q_tiles()
     if fails:
         print(f"FAIL: {len(fails)}: {', '.join(fails)}")
         return 1

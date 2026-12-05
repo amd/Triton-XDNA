@@ -24,8 +24,9 @@ from triton.backends.amd_triton_npu.npu_runner import (
     view,
 )
 
+from . import attention as A
 from . import host as H
-from .build import op_name
+from .build import attn_kinds, attn_windows, gemm_rt, op_name
 
 airsrc.register_air_examples()
 from air_examples.llms.shared.fused_prefill import dense as AD  # noqa: E402
@@ -35,18 +36,6 @@ from air_examples.llms.shared.fused_prefill import packing as P  # noqa: E402
 
 DESC = AM.MODELS["llama32_1b_q4nx"]
 TM, TK, M = D.TM, D.TK, D.M
-
-
-def gemm_rt(k, npd, act, wq, p):
-    """The run-time ints of a GEMM op: its rounds, then one K loop's trip count
-    and the drain of its mode (int4 or bf16 weights, paired or not, the
-    activation or not), the other loops none."""
-    ks, i4, pr = D.k_pad(k) // TK, wq == 1, p == 1
-    return tuple(int(v) for v in (
-        npd // D.NR, ks // 4 * (i4 and not pr), ks // 2 * (i4 and pr),
-        ks // 4 * (not i4 and not pr), ks // 2 * (not i4 and pr),
-        act, 1 - act, act * pr, (1 - act) * pr,
-    ))  # fmt: skip
 
 
 class Prefill:
@@ -103,14 +92,8 @@ class Prefill:
         self.lm = D.n_split(e.vocab)
         if e.tied:
             emb = b.bf16(self.EMBED)
-            # pack_bf16 converts with hostops' bfp_rows, a C library this
-            # prefill does not load: with host.bfp_rows instead
-            bfp_rows, P.H.bfp_rows = P.H.bfp_rows, H.bfp_rows
-            try:
-                for i, (n0, n1) in enumerate(self.lm):
-                    self.gemm_site(f"lm.{i}", e.d, n1 - n0, P.pack_bf16(emb[n0:n1]), 0)
-            finally:
-                P.H.bfp_rows = bfp_rows
+            for i, (n0, n1) in enumerate(self.lm):
+                self.gemm_site(f"lm.{i}", e.d, n1 - n0, H.pack_bf16(emb[n0:n1]), 0)
         else:
             raw = b.q4nx("lm_head.weight", e.vocab, e.d)
             for i, (n0, n1) in enumerate(self.lm):
@@ -239,6 +222,9 @@ class Prefill:
         self.g = self.cfg.attn[self.groups[0]]
         self.hg = self.desc.heads // len(self.groups)
         self.rec = D.kv_rec(self.g) * 2  # bytes of one K block's record
+        # each op's rounds and window, after (nk2, kvn, q0, k0)
+        kinds = attn_kinds(self.desc, self.g)
+        self.attn_rt = {op: A.runtime(*kinds, attn_windows(self.cfg, op)) for op in ops}
 
     def attn_chunk(self, op, c):
         if (op, c) not in self.chunk_attn:
@@ -253,14 +239,9 @@ class Prefill:
                 parts.append(
                     dict(q=q, qm=qm, o=o, om=view(o, bfloat16, (hg, M, g.dh)), hg=hg)
                 )
-            la = self.dev.launch(op, bos, (1, 2 * self.rec, 0, 0, self._wb(op)))
+            la = self.dev.launch(op, bos, (1, 2 * self.rec, 0, 0, *self.attn_rt[op]))
             self.chunk_attn[(op, c)] = dict(parts=parts, run=la)
         return self.chunk_attn[(op, c)]
-
-    def _wb(self, op):
-        """The op's window in K blocks, as mlir-air's attention RTP."""
-        win = (self.cfg.windows or {}).get(op) or D.NO_WINDOW
-        return win // self.g.lkp
 
     def attn_start(self, op, kv, c, r0, t):
         ch, g = self.attn_chunk(op, c), self.g
@@ -278,7 +259,7 @@ class Prefill:
             ch["run"].set_bo(3 * i + 1, kp["subs"][k0])
             sync_to(p["o"], 64, 0)
         # the K block pairs and the bytes of their records
-        ch["run"].set_rt(nkv // 2, nkv * self.rec, q0, k0, self._wb(op))
+        ch["run"].set_rt(nkv // 2, nkv * self.rec, q0, k0, *self.attn_rt[op])
         ch["run"].start()
         return ch
 
