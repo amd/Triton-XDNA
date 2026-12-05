@@ -353,17 +353,41 @@ def run_prefill(
     return first, len(ids), m
 
 
-def make_session_class(air, prefill_cls, cfg, backend, ops, model):
-    """mlir-air's Session with OUR prefill in place of theirs.
+class _SessionDecoder:
+    """A superkernel decoder as mlir-air's `Session.run_turn` uses its decoder:
+    `seed_kv`, `dispatch` and `ATTN_MAXL` as `FusedDecoder`'s, and `KV`,
+    which run_turn zeroes before seed_kv -- the superkernel's seed_kv zeroes
+    its cache itself."""
+
+    class _Cache:
+        def __setitem__(self, key, value):
+            if value != 0:
+                raise ValueError("the session only zeroes the KV cache")
+
+    def __init__(self, dec):
+        self._dec = dec
+        self.KV = self._Cache()
+
+    def __getattr__(self, name):
+        return getattr(self._dec, name)
+
+
+def make_session_class(air, prefill_cls, cfg, backend, ops, model, decoder):
+    """mlir-air's Session with OUR prefill in place of theirs, and
+    `decoder(seq_len)`'s decoder (mlir-air's `FusedDecoder` or a superkernel
+    decoder, `_SessionDecoder`) in place of its own.
 
     `Session.run_turn` only ever calls `prefill`, `kv_view` and
     `clear_context` on its prefiller, and the prefill class provides all three
-    with the same semantics, so nothing below run_turn needs to change. The
-    decode stays exactly as mlir-air builds it.
+    with the same semantics, so nothing below run_turn needs to change.
     """
 
     class TritonSession(air.Session):
-        def __init__(self, seq_len=2048):
+        def __init__(self, seq_len=2048, fused=None):
+            # `fused`: mlir-air's own choice of its prefill, which
+            # --prefill-engine makes here
+            if fused is not None:
+                raise ValueError("the prefill is --prefill-engine's, not `fused`")
             import time
 
             import numpy as np
@@ -384,7 +408,7 @@ def make_session_class(air, prefill_cls, cfg, backend, ops, model):
             # `(max_L=None)` and has no `_staircase_on` -- that name is from a
             # different revision of its driver, and calling it made `--interactive`
             # fail at construction on every model that supports it.
-            self.dec = air.FusedDecoder(seq_len)
+            self.dec = decoder(seq_len)
             self.attn_maxl = self.dec.ATTN_MAXL
             # One throwaway prefill so the first real turn is warm: it compiles
             # and caches every kernel and opens the XRT session the launcher
@@ -401,7 +425,7 @@ def make_session_class(air, prefill_cls, cfg, backend, ops, model):
             # turn's seed_kv overwrites it before it is read.
             self.dec.dispatch(cfg.BOS, 0)
             print(
-                f"[session] ready: Triton prefill + AIR decode resident "
+                f"[session] ready: prefill + decode resident "
                 f"(ATTN_MAXL={self.attn_maxl}, warmup {time.perf_counter() - t_w:.2f}s).",
                 flush=True,
             )
@@ -916,8 +940,8 @@ def build_parser(doc, backends=("cpu", "npu", "hetero")):
         "whichever engine prefilled it. superkernel: this repo's decode in "
         "Triton, all layers in one superkernel dispatch, where the model has "
         "one (registry.ModelSpec.superkernel_decoder). auto (default): "
-        "superkernel where the model has it, except with --interactive or "
-        "AMD_TRITON_NPU_RUNTIME=hsa, which only drive mlir-air's decode; npu "
+        "superkernel where the model has it, except with "
+        "AMD_TRITON_NPU_RUNTIME=hsa, which only drives mlir-air's decode; npu "
         "otherwise.",
     )
     ap.add_argument(
@@ -937,8 +961,7 @@ def build_parser(doc, backends=("cpu", "npu", "hetero")):
         "with its host math as Triton kernels on the CPU. igpu: the "
         "whole prefill in Triton on the iGPU, writing the KV cache in the "
         "layout both decodes read. auto "
-        "(default): air-fused where mlir-air has one for the model, except "
-        "with --interactive, which only hosts the Triton prefill; triton "
+        "(default): air-fused where mlir-air has one for the model; triton "
         "otherwise.",
     )
     ap.add_argument(
@@ -1017,15 +1040,13 @@ def main(spec, cfg, prefill_cls, doc=None, argv=None):
     if igpu and getattr(args, "interactive", False):
         raise SystemExit(
             "--prefill-engine igpu cannot be combined with --interactive: the "
-            "interactive session is mlir-air's and hosts the Triton prefill only."
+            "interactive session decodes on the NPU from the NPU prefills' KV."
         )
     if args.decode == "auto":
-        # Depends only on the model, the runtime and --interactive, as the
-        # prefill engine's auto does.
+        # Depends only on the model and the runtime.
         args.decode = (
             "superkernel"
             if spec.superkernel_decoder
-            and not getattr(args, "interactive", False)
             and os.environ.get("AMD_TRITON_NPU_RUNTIME") != "hsa"
             else "npu"
         )
@@ -1034,11 +1055,6 @@ def main(spec, cfg, prefill_cls, doc=None, argv=None):
             raise SystemExit(
                 f"{cfg.MODEL_NAME} has no superkernel decode (registry.ModelSpec."
                 f"superkernel_decoder); use --decode npu."
-            )
-        if getattr(args, "interactive", False):
-            raise SystemExit(
-                "--decode superkernel cannot be combined with --interactive: "
-                "the interactive session is mlir-air's, with its own decoder."
             )
         if os.environ.get("AMD_TRITON_NPU_RUNTIME") == "hsa":
             raise SystemExit(
@@ -1062,13 +1078,8 @@ def main(spec, cfg, prefill_cls, doc=None, argv=None):
     fused = fused_prefill_config(cfg)
     asked = args.prefill_engine
     if asked == "auto":
-        # Depends only on the model, and on --interactive: the interactive
-        # session builds its own prefiller and cannot host the fused one.
-        args.prefill_engine = (
-            "air-fused"
-            if fused is not None and not getattr(args, "interactive", False)
-            else "triton"
-        )
+        # Depends only on the model.
+        args.prefill_engine = "air-fused" if fused is not None else "triton"
     one_device = args.prefill_engine in ("air-fused", "triton-fused")
     if one_device:
         # These only apply to the Triton prefill. Reject them instead of
@@ -1116,12 +1127,6 @@ def main(spec, cfg, prefill_cls, doc=None, argv=None):
                 f"--prefill-engine triton-fused runs {cfg.MODEL_NAME}'s device "
                 "through XRT; it cannot run with AMD_TRITON_NPU_RUNTIME=hsa."
             )
-        if getattr(args, "interactive", False):
-            raise SystemExit(
-                f"--prefill-engine {args.prefill_engine} cannot be combined with "
-                f"--interactive yet: the interactive session constructs its own "
-                f"prefiller."
-            )
         # Sized here, not above: sizing loads mlir-air's fused runtime, which
         # the other prefill engines must not need.
         fused = fused_prefill_config(cfg, args.max_seq)
@@ -1131,14 +1136,14 @@ def main(spec, cfg, prefill_cls, doc=None, argv=None):
     if igpu:
         prefill_cls = igpu_prefill_cls(cfg, prefill_cls)
 
-    # The interactive session comes from mlir-air and always drives its own
-    # fused NPU decoder; it never consults `--decode`. Accepting the pair would
-    # run a different decode than the one asked for and say nothing.
+    # The interactive session decodes on the NPU (the superkernel or
+    # mlir-air's fused decode). Accepting the iGPU decode would run a different
+    # decode than the one asked for and say nothing.
     if args.decode == "gpu" and getattr(args, "interactive", False):
         raise SystemExit(
             "--decode gpu cannot be combined with --interactive: the "
-            "interactive session is mlir-air's and always uses its fused NPU "
-            "decode. Use --decode npu for a chat, or drop --interactive."
+            "interactive session decodes on the NPU. Use --decode superkernel "
+            "or npu for a chat, or drop --interactive."
         )
 
     if os.environ.get("AMD_TRITON_NPU_RUNTIME") == "hsa" and not spec.supports_hsa:
@@ -1213,9 +1218,24 @@ def main(spec, cfg, prefill_cls, doc=None, argv=None):
         install_superkernel_decoder(air, spec)
 
     if args.interactive:
-        # Swap our prefill into mlir-air's Session, then hand off to its REPL.
+        # Swap our prefill, and the superkernel decode if it runs, into
+        # mlir-air's Session, then hand off to its REPL.
+        if args.decode == "superkernel":
+            mod, cls = spec.superkernel_decoder.split(":")
+            sk = getattr(importlib.import_module(mod), cls)
+
+            def decoder(seq_len):
+                # constructed as the session constructs the driver's own
+                # decoder (the superkernel classes take the same arguments)
+                return _SessionDecoder(sk(seq_len))
+
+        else:
+
+            def decoder(seq_len):
+                return air.FusedDecoder(seq_len)
+
         air.Session = make_session_class(
-            air, prefill_cls, cfg, args.backend, args.ops, args.model
+            air, prefill_cls, cfg, args.backend, args.ops, args.model, decoder
         )
         air.interactive_chat(
             system=args.system,
