@@ -72,9 +72,11 @@ class FusedDevice:
         # every shape of a kernel has the same segment body.
         _bind_ints(m, kernel, args, keep=runtime)
         kept = _drop_unused_scalars(_entry(m))
+        plain = [p.name for p in kernel.params if not p.is_constexpr]
         self.signatures[name] = _signature(
-            kernel, g, args, constexprs, slot, runtime, kept, c
-        )
+            kernel, g, args, constexprs, slot, runtime, kept,
+            written_args(c.asm["ttir"], plain),
+        )  # fmt: skip
         if slot:
             _shift_buffers(m, slot)
         if multiplex:
@@ -84,12 +86,25 @@ class FusedDevice:
             self.pinned.add(key)
         self.ops.append((name, key, str(m)))
 
-    def add_air(self, name, air_text):
+    def add_air(self, name, air_text, call=None):
         """An op whose AIR is built elsewhere (one public func, such as a
         superkernel's): its herds keep their columns, its func is named
         `name`, and it is passed the device's buffers, the ones past its own
-        unused."""
+        unused.
+
+        call: (kernel, args, constexprs, written), the call of `kernel` that
+            runs the op from a `FusedProgram`. Its pointers are the op's
+            buffers in order, its ints the op's run-time arguments, and
+            `written` names the pointers it writes."""
         self.ops.append((name, None, air_text))
+        if call:
+            kernel, args, constexprs, written = call
+            plain = [p.name for p in kernel.params if not p.is_constexpr]
+            ints = [n for n, a in zip(plain, args) if not hasattr(a, "data_ptr")]
+            self.signatures[name] = _signature(
+                kernel, (1, 1, 1), args, constexprs, 0, ints, [True] * len(plain),
+                sorted(written),
+            )  # fmt: skip
 
     def _taken(self):
         """Columns the prebuilt ops' herds occupy."""
@@ -335,7 +350,7 @@ def canonical(v):
     return v if isinstance(v, (bool, int, float, str)) else str(v)
 
 
-def _signature(kernel, grid, args, constexprs, slot, runtime, kept, compiled):
+def _signature(kernel, grid, args, constexprs, slot, runtime, kept, written):
     """How a call of `kernel` reaches the op: its grid, its pointer
     parameters' element types and device buffers, the values bound into the
     op, its run-time parameters in the sequence's order, and the pointers the
@@ -348,7 +363,6 @@ def _signature(kernel, grid, args, constexprs, slot, runtime, kept, compiled):
     # then Triton's grid ints; `kept` says which survived
     named = plain + [None] * (len(kept) - len(plain))
     rt = [n for n, k in zip(named, kept) if k and n in runtime]
-    written = written_args(compiled.asm["ttir"], plain)
     return dict(
         kernel=kernel_id(kernel),
         grid=list(grid),

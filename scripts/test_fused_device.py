@@ -328,6 +328,36 @@ def test_prebuilt_op_with_the_devices_buffers_renamed_only():
         assert _signature(funcs['"p"'])[0] == ["memref<*xbf16>"] * 2
 
 
+def test_prebuilt_op_called_as_its_kernel():
+    # With `call`, a FusedProgram call of the kernel reaches the prebuilt op:
+    # its pointers are the op's buffers in order, its ints run-time
+    # arguments in order, its constexprs bound.
+    from triton.backends.amd_triton_npu.fused_program import FusedProgram, _Op
+
+    def gemm():
+        pass
+
+    kern = _kernel("A", "W", "C", "nr", "kq", "R", constexpr=("R",))
+    kern.fn = gemm
+    buf = lambda dt: SimpleNamespace(data_ptr=lambda: 0, dtype=dt)  # noqa: E731
+    args = (buf("uint8"), buf("uint8"), buf("bfloat16"), 8, 4)
+    dev = FusedDevice("dev", "/tmp/unused")
+    dev.add_air("g", _op(3), call=(kern, args, {"R": 8}, ("C",)))
+    sig = dev.signatures["g"]
+    assert sig["slots"] == {"A": 0, "W": 1, "C": 2}, sig
+    assert sig["runtime"] == ["nr", "kq"], sig
+    assert sig["bound"] == {"R": 8}, sig
+    assert sig["written"] == ["C"], sig
+    assert sig["types"] == {"A": "uint8", "W": "uint8", "C": "bfloat16"}, sig
+    prog = object.__new__(FusedProgram)
+    prog.ops = {sig["kernel"]: [(_Op("g", sig), sig)]}
+    values = dict(zip(("A", "W", "C", "nr", "kq", "R"), (*args, 8)))
+    assert prog.find(kern, values, (1, 1, 1)).name == "g"
+    with contextlib.suppress(KeyError):
+        prog.find(kern, dict(values, R=4), (1, 1, 1))
+        raise AssertionError("an op built for R 8 ran for R 4")
+
+
 LINKED = """
 func.func private @kern(memref<4xf32>)
 func.func @%NAME%(%a: memref<4xf32>) {

@@ -234,6 +234,13 @@ def test_kv_post():
         vr = rms(np.asarray(v[:t, c0 : c0 + dh], np.float32), None)
         close(kf[:t], kr, f"kv_post k t={t} dh={dh} col0={c0}")
         close(vf[:t], vr, f"kv_post v t={t} dh={dh} col0={c0}")
+        # without records: the same k and v
+        kf2, vf2 = np.zeros_like(kf), np.zeros_like(vf)
+        H.kv_post(k, v, w, rp, kf2, vf2, None, t, lkp, dvt, EPS, col0=c0)
+        check(
+            np.array_equal(kf2, kf) and np.array_equal(vf2, vf),
+            f"kv_post without records t={t}",
+        )
         close(
             rec[:nb],
             records(kr, vr, lkp, dvt),
