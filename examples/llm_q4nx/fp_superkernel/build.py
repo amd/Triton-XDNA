@@ -5,13 +5,14 @@ shape, unpaired and paired) and attention (`attention.py`), each lowered to
 AIR as a superkernel, linked into one device and compiled once.
 
 An op is named as `prefill.Prefill` launches it: `g_{k}_{n}_{act}_{wq}_{p}`
-for a GEMM of K = k, N = n (padded), SiLU act, int4 (wq 1) or bf16 weights,
-paired p; "a" for attention.
+for a GEMM of K = k, N = n (padded), activation act, int4 (wq 1) or bf16
+weights, paired p; "a" (or a sliding-window model's "f" and "s") for
+attention.
 
 `fused_prefill` builds it once per digest of what it is made from (the
 model, these sources, the toolchain) into the prefill cache.
 
-    python -m fp_superkernel.build OUT
+    python -m fp_superkernel.build OUT [MODEL_KEY]
 """
 
 import json
@@ -53,7 +54,8 @@ def compile_device(dev):
 
 def gemm_shapes(desc):
     """(k, n, act, wq) of every GEMM the model runs: per layer qkv, o, gate
-    (SiLU), up and down with int4 weights; the LM head in bf16 slices."""
+    (the activation), up and down with int4 weights; the LM head in slices,
+    bf16 (the embedding) if tied, else int4."""
     from air_examples.llms.shared.fused_prefill import device as D
 
     e = desc
@@ -65,7 +67,7 @@ def gemm_shapes(desc):
         (e.d, e.inter, 0, 1),
         (e.inter, e.d, 0, 1),
     ]
-    shapes += [(e.d, n1 - n0, 0, 0) for n0, n1 in D.n_split(e.vocab)]
+    shapes += [(e.d, n1 - n0, 0, int(not e.tied)) for n0, n1 in D.n_split(e.vocab)]
     return list(dict.fromkeys(shapes))
 
 
@@ -75,6 +77,13 @@ def attn_kinds(desc, g):
     from . import attention as A
 
     return [A.Kind(g.dh, g.lkp)], [desc.heads // 2]
+
+
+def attn_windows(cfg, op):
+    """The windows, in tokens, of attention op `op`'s kinds: its own, if the
+    model has one for it."""
+    win = (cfg.windows or {}).get(op)
+    return (win,) if win else ()
 
 
 def op_name(k, npd, act, wq, p):
@@ -133,19 +142,24 @@ def build(out, desc):
     dev = FusedDevice("dev", proj)
     u8, bf = torch.uint8, torch.bfloat16
     cfg = AM.spec(desc).CFG
-    groups = D.attn_ops(cfg)["a"]
-    g = cfg.attn[groups[0]]
-    kinds, rounds = attn_kinds(desc, g)
-    args = (
-        *[torch.empty(1, dtype=t) for t in (u8, u8, bf) * 2],
-        *([1] * 4),
-        *A.runtime(kinds, rounds),
-    )
-    kw = dict(
-        A.constexprs(groups, kinds, rounds, g.kv_heads, g.max_blocks, ATTN_S),
-        enable_fp_fusion=False,
-    )
-    dev.add_air("a", superkernel_air(A.attn, args, kw, os.path.join(proj, "a")))
+    if cfg.act not in ("silu", "gelu"):
+        raise ValueError(f"gemm.py has no {cfg.act} drain")
+    # an attention op per entry of mlir-air's op table: "a", or a sliding
+    # window model's full ("f") and sliding ("s") ops, which differ only in
+    # the window, a run-time value (prefill.py's attn_start passes it)
+    for op, groups in D.attn_ops(cfg).items():
+        g = cfg.attn[groups[0]]
+        kinds, rounds = attn_kinds(desc, g)
+        args = (
+            *[torch.empty(1, dtype=t) for t in (u8, u8, bf) * 2],
+            *([1] * 4),
+            *A.runtime(kinds, rounds, attn_windows(cfg, op)),
+        )
+        kw = dict(
+            A.constexprs(groups, kinds, rounds, g.kv_heads, g.max_blocks, ATTN_S),
+            enable_fp_fusion=False,
+        )
+        dev.add_air(op, superkernel_air(A.attn, args, kw, os.path.join(proj, op)))
     for k, n, act, wq in gemm_shapes(desc):
         npd = P.n_pad(n)
         for p in (0, 1):
@@ -156,7 +170,7 @@ def build(out, desc):
                 torch.empty(1, dtype=bf),
                 *([1] * 9),
             )
-            kw = gemm_constexprs(k, npd, wq, p, "silu")
+            kw = gemm_constexprs(k, npd, wq, p, cfg.act)
             dev.add_air(
                 name, superkernel_air(G.gemm, args, kw, os.path.join(proj, name))
             )
@@ -200,7 +214,8 @@ def main():
     from air_examples.llms.shared.fused_prefill import models as AM
 
     os.environ.setdefault("AMD_TRITON_NPU_TARGET", "npu2")
-    build(sys.argv[1], AM.MODELS["llama32_1b_q4nx"])
+    key = sys.argv[2] if len(sys.argv) > 2 else "llama32_1b_q4nx"
+    build(sys.argv[1], AM.MODELS[key])
 
 
 if __name__ == "__main__":

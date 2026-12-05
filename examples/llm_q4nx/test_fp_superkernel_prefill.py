@@ -1,11 +1,14 @@
 #!/usr/bin/env python3
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # SPDX-License-Identifier: MIT
-"""What the Llama prefill's pieces (`fp_superkernel`) must agree on, checked
-without an NPU or weights:
+"""What the dense prefill's pieces (`fp_superkernel`) must agree on, checked
+without an NPU or weights, for Llama-3.2-1B and for Gemma3-4B (a sliding
+window's two attention ops, GELU):
 
 - the ops `prefill.Prefill` launches are ops `build.build` puts on the device,
-  and every GEMM shape the device holds is launched;
+  and every GEMM shape and attention op the device holds is launched;
+- an attention op's run-time ints are `attention.attn`'s, in its parameter
+  order, its window in K blocks among them;
 - the run-time ints `build.gemm_rt` gives a GEMM op are what `gemm.gemm`
   takes in that parameter order: per round, as many A tiles and weight
   packets as the host sends, and one C tile out per chunk;
@@ -36,7 +39,9 @@ import airsrc
 airsrc.register_air_examples()
 from air_examples.llms.shared.fused_prefill import dense as AD  # noqa: E402
 from air_examples.llms.shared.fused_prefill import device as D  # noqa: E402
+from air_examples.llms.shared.fused_prefill import models as AM  # noqa: E402
 from air_examples.llms.shared.fused_prefill import packing as P  # noqa: E402
+from fp_superkernel import attention as A  # noqa: E402
 from fp_superkernel import build as B  # noqa: E402
 from fp_superkernel import gemm as G  # noqa: E402
 from fp_superkernel import host as H  # noqa: E402
@@ -55,8 +60,10 @@ def check(name, ok, detail=""):
         fails.append(name)
 
 
-# one layer, and a vocabulary of one widest LM-head slice and a narrower one
+# one layer, and a vocabulary of one widest LM-head slice and a narrower one;
+# Gemma3 with six layers, so that both its attention ops run
 DESC = PF.DESC._replace(layers=1, vocab=D.MAX_N + 500)
+GEMMA3 = AM.MODELS["gemma3_4b_q4nx"]._replace(layers=6, vocab=D.MAX_N + 500)
 
 
 # ---- the device build puts together, compiling nothing ----
@@ -76,7 +83,7 @@ class _Built:
         pass
 
 
-def built_ops():
+def built_ops(desc):
     """{op name: the kernel and constexprs build lowers it from}."""
     dev = {}
 
@@ -90,7 +97,7 @@ def built_ops():
     B.TB.toolchain_env = contextlib.nullcontext
     try:
         with tempfile.TemporaryDirectory() as out:
-            B.build(out, DESC)
+            B.build(out, desc)
     finally:
         fused_device.FusedDevice, B.superkernel_air, B.TB.toolchain_env = saved
     return dev["d"].ops
@@ -111,17 +118,18 @@ class _Bo:
 
 
 class _Run:
-    def __init__(self, log, name, rt):
+    def __init__(self, log, name, bos, rt):
         self.log, self.name, self.rt = log, name, tuple(rt)
+        self.bos = dict(bos)
 
     def set_bo(self, i, bo):
-        pass
+        self.bos[i] = bo
 
     def set_rt(self, *rt):
         self.rt = tuple(rt)
 
     def start(self):
-        self.log.append((self.name, self.rt))
+        self.log.append((self.name, self.rt, dict(self.bos)))
 
     def wait(self):
         pass
@@ -137,7 +145,14 @@ class _Device:
         return _Bo(nbytes)
 
     def launch(self, name, bos, rt):
-        return _Run(self.log, name, rt)
+        return _Run(self.log, name, bos, rt)
+
+
+class _Sub:
+    """npu_runner.sub_bo's buffer: bo from byte offset on."""
+
+    def __init__(self, bo, offset):
+        self.bo, self.offset = bo, offset
 
 
 class _Bundle:
@@ -160,57 +175,90 @@ class _Bundle:
         return self.emb[ids].astype(np.float32)
 
 
-def launched_ops(n):
-    """(op name, run-time ints) of every op an n-token prefill starts."""
-    e = DESC
+def launched_ops(e, n):
+    """(op name, run-time ints, bound buffers) of every op an n-token prefill
+    starts, and the prefill."""
     rot = e.dh
     inv = 1.0 / 500000.0 ** (np.arange(0, rot, 2) / rot)
-    saved = PF.Device, AD.resolve, AD.config, P.codec, P.open_weights
-    PF.Device = _Device
+    ops = D.attn_ops(AM.spec(e).CFG)
+    saved = PF.Device, PF.sub_bo, AD.resolve, AD.config, P.codec, P.open_weights
+    PF.Device, PF.sub_bo = _Device, _Sub
     AD.resolve = lambda desc, model=None: "weights"
-    AD.config = lambda desc, path, context=None: (1e-5, {"a": inv}, rot, 1.0)
+    AD.config = lambda desc, path, context=None: (
+        1e-5,
+        {op: inv for op in ops},
+        rot,
+        1.0,
+    )
     P.codec = lambda desc, path: "q4nx"
     P.open_weights = lambda codec, path: _Bundle(e)
     try:
         with tempfile.TemporaryDirectory() as d:
             with open(f"{d}/dev.ops.json", "w") as f:
                 json.dump(dict(nargs={}), f)
-            pf = PF.Prefill(d, DESC)
+            pf = PF.Prefill(d, e)
             pf.load_weights()
             del _Device.log[:]
             logits = pf.prefill(np.arange(n) % e.vocab)
     finally:
-        PF.Device, AD.resolve, AD.config, P.codec, P.open_weights = saved
+        PF.Device, PF.sub_bo, AD.resolve, AD.config, P.codec, P.open_weights = saved
     assert logits.shape == (e.vocab,), logits.shape
-    return list(_Device.log)
+    return list(_Device.log), pf
 
 
-def ops_agree():
-    print("ops the prefill launches against the ops build makes")
-    built = built_ops()
+def ops_agree(e, tag):
+    print(f"ops the prefill launches against the ops build makes ({tag})")
+    cfg = AM.spec(e).CFG
+    built = built_ops(e)
+    attn = set(D.attn_ops(cfg))
     # three chunks: the first two run paired, the last unpaired
-    launched = launched_ops(2 * D.M + 44)
-    names = {name for name, _ in launched}
+    launched, _ = launched_ops(e, 2 * D.M + 44)
+    names = {name for name, _, _ in launched}
     check("launched ops are built", names <= set(built), str(names - set(built)))
-    check("attention launched", "a" in names)
+    check("every attention op launched", names & attn == attn, str(attn - names))
     shapes = {
-        B.op_name(k, P.n_pad(n), act, wq, 0)[:-2]
-        for k, n, act, wq in B.gemm_shapes(DESC)
+        B.op_name(k, P.n_pad(n), act, wq, 0)[:-2] for k, n, act, wq in B.gemm_shapes(e)
     }
-    gemms = {n[:-2] for n in names if n != "a"}
+    gemms = {n[:-2] for n in names - attn}
     check("every GEMM shape launched", shapes == gemms, str(shapes ^ gemms))
     check(
         "paired and unpaired GEMMs launched",
-        {n[-1] for n in names if n != "a"} == {"0", "1"},
+        {n[-1] for n in names - attn} == {"0", "1"},
     )
-    # a GEMM op's rounds are its compiled R
-    for name, rt in launched:
-        if name != "a":
+    # a GEMM op's rounds are its compiled R, its drain the model's activation
+    for name, rt, _ in launched:
+        if name not in attn:
             kernel, kw = built[name]
             if kernel is not G.gemm or rt[0] != kw["R"]:
                 check(f"{name} rounds", False, f"{rt[0]} != R {kw['R']}")
                 return
-    check("GEMM rounds == R", True)
+            if kw["ACT"] != cfg.act:
+                check(f"{name} activation", False, f"ACT {kw['ACT']}, {cfg.act}")
+                return
+    check("GEMM rounds == R, drain the model's activation", True)
+    # attention: attn()'s ints, in order; the window its op's, in K blocks
+    ints = [p.name for p in A.attn.params if not p.is_constexpr][6:]
+    want_ints = ["nk2", "kvn", "q0", "k0", "nr0", "wb0", "nr1", "wb1"]
+    check("attn()'s ints", ints == want_ints, str(ints))
+    for name, rt, _ in launched:
+        if name in attn:
+            g = cfg.attn[D.attn_ops(cfg)[name][0]]
+            win = (cfg.windows or {}).get(name) or D.NO_WINDOW
+            rt = dict(zip(ints, rt))
+            # one kind: a head a round, the op's window, no second kind
+            ok = (rt["nr0"], rt["wb0"], rt["nr1"], rt["wb1"]) == (
+                e.heads // 2,
+                win // g.lkp,
+                0,
+                0,
+            ) and rt["kvn"] == 2 * rt["nk2"] * D.kv_rec(g) * 2
+            if not ok:
+                check(f"{name} ints", False, str(rt))
+                return
+    check(
+        "attention ints: rounds, window in K blocks, kvn the K block pairs' records",
+        True,
+    )
 
 
 # ---- gemm_rt against gemm's parameters ----
@@ -299,6 +347,47 @@ def launch_reuses():
     del p
 
 
+def window_agrees():
+    print("Gemma3 past its sliding window: each attention launch's KV origin")
+    e = GEMMA3
+    cfg = AM.spec(e).CFG
+    g = cfg.attn[D.attn_ops(cfg)["s"][0]]
+    wblk = cfg.windows["s"] // g.lkp
+    n = cfg.windows["s"] + 3 * D.M + 20  # chunks past the window, one partial
+    launched, pf = launched_ops(e, n)
+    rec = D.kv_rec(g) * 2
+    ints = [p.name for p in A.attn.params if not p.is_constexpr][6:]
+    # attention launches in order: per layer, per chunk
+    layers = [AM.layer_op(e, L) for L in range(e.layers)]
+    chunks = [(r0, min(D.M, n - r0)) for r0 in range(0, n, D.M)]
+    want = [(L, op, r0, t) for L, op in enumerate(layers) for r0, t in chunks]
+    got = [(name, dict(zip(ints, rt)), bos) for name, rt, bos in launched]
+    got = [x for x in got if x[0] in ("f", "s")]
+    check("one attention launch per layer and chunk", len(got) == len(want))
+    bad, shifted = [], 0
+    for (L, op, r0, t), (name, rt, bos) in zip(want, got):
+        q0, nend = r0 // g.lkp, -(-(r0 + t) // g.lkp)
+        k0 = max(0, q0 - wblk) if op == "s" else 0
+        nkv = (nend - k0) + (nend - k0) % 2
+        for i in (0, 1):
+            kv = bos[3 * i + 1]
+            off = kv.offset if isinstance(kv, _Sub) else 0
+            base = kv.bo if isinstance(kv, _Sub) else kv
+            ok = (
+                name == op
+                and (rt["q0"], rt["k0"], rt["nk2"], rt["kvn"])
+                == (q0, k0, nkv // 2, nkv * rec)
+                and off == k0 * rec
+                and base is pf.kvb[L][i]["bo"]
+            )
+            if not ok:
+                bad.append((op, r0, name, rt, off))
+        shifted += k0 > 0
+    check("sliding op's KV from the window's first block, the full op's from 0",
+          not bad, str(bad[:2]))  # fmt: skip
+    check("a launch starts past block 0", shifted > 0)
+
+
 # ---- attention's kinds against mlir-air's device and kernel ----
 
 
@@ -357,11 +446,13 @@ def q_blocks_are_q_tiles():
 
 
 def main():
-    attention_kinds_agree()
-    q_blocks_are_q_tiles()
     gemm_rt_agrees()
     launch_reuses()
-    ops_agree()
+    ops_agree(DESC, "Llama-3.2-1B")
+    ops_agree(GEMMA3, "Gemma3-4B")
+    window_agrees()
+    attention_kinds_agree()
+    q_blocks_are_q_tiles()
     if fails:
         print(f"FAIL: {len(fails)}: {', '.join(fails)}")
         return 1

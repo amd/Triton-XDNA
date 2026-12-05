@@ -62,11 +62,18 @@ GBETA = tl.constexpr(_c(0.044715))
 @triton.jit
 def _gelu(acc):
     # GELU-tanh as the fused prefill's drain computes it: every product on
-    # bf16 values, only the tanh's argument widened to f32
+    # bf16 values, rounding to bf16, only the tanh's argument widened to f32.
+    # Two selects that pass the value through (a NaN stays NaN) keep the
+    # kernel's roundings: beta g^3 is rounded before the add (else the GEMM's
+    # fp fusion, which its dequant needs, fuses the two), and the f32 of the
+    # bf16 product C * poly is that product rounded (else it folds to the
+    # unrounded product, which the cores' tanh then truncates)
     bf = tl.bfloat16
     g = acc.to(bf)
     g3 = g * g * g
-    inner = (g + g3 * GBETA) * GC
+    bg3 = tl.where(g3 != g3, g3, g3 * GBETA)
+    poly = g + bg3
+    inner = tl.where(poly != poly, poly, poly * GC)
     tv = tl.extra.cuda.libdevice.tanh(inner.to(tl.float32)).to(bf)
     return (g * 0.5) * (tv + 1.0)
 

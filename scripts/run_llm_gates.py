@@ -58,6 +58,18 @@ MODELS = {
     "gemma4_e4b_q4nx": "gemma4-e4b",
 }
 
+# The dense models `--prefill-engine triton-fused` runs (fp_superkernel), as
+# examples/llm_q4nx/harness.py's TRITON_FUSED_DENSE.
+TRITON_FUSED_DENSE = (
+    "llama32_1b_q4nx",
+    "llama32_3b_q4nx",
+    "llama31_8b_q4nx",
+    "phi4_mini_q4nx",
+    "qwen3_4b_q4nx",
+    "qwen3_8b_q4nx",
+    "gemma3_4b_q4nx",
+)
+
 # On PRs: Llama-3.2-1B takes the KV handoffs and the full-ELF decode, Gemma4-E2B
 # the other model family and the hetero prefill. Case names are those in `plan`.
 PR_CASES = {
@@ -204,7 +216,7 @@ def plan(ex, spec, fused):
                 zero_copy=True,
             )
         )
-    if ex == "llama32_1b_q4nx":
+    if ex in TRITON_FUSED_DENSE:
         # mlir-air's fused prefill device with every op from Triton
         # (fp_superkernel), then its NPU decode.
         cases.append(
@@ -216,6 +228,7 @@ def plan(ex, spec, fused):
                 npu_decode=True,
             )
         )
+    if ex == "llama32_1b_q4nx":
         # Each iGPU decode step against a prefill re-run over the growing
         # prefix, after both the host and the iGPU prefill.
         cases.append(
