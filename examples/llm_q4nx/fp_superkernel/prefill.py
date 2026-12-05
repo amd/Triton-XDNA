@@ -90,15 +90,23 @@ class Prefill:
             self.norms.append(w["norms"])
         self.final_norm = b.bf16("model.norm.weight")
         self.lm = D.n_split(e.vocab)
-        emb = b.bf16(self.EMBED)
-        # pack_bf16 converts with hostops' bfp_rows, a C library this
-        # prefill does not load: with host.bfp_rows instead
-        bfp_rows, P.H.bfp_rows = P.H.bfp_rows, H.bfp_rows
-        try:
+        if e.tied:
+            emb = b.bf16(self.EMBED)
+            # pack_bf16 converts with hostops' bfp_rows, a C library this
+            # prefill does not load: with host.bfp_rows instead
+            bfp_rows, P.H.bfp_rows = P.H.bfp_rows, H.bfp_rows
+            try:
+                for i, (n0, n1) in enumerate(self.lm):
+                    self.gemm_site(
+                        f"lm.{i}", e.d, n1 - n0, P.pack_bf16(emb[n0:n1]), 0
+                    )
+            finally:
+                P.H.bfp_rows = bfp_rows
+        else:
+            raw = b.q4nx("lm_head.weight", e.vocab, e.d)
             for i, (n0, n1) in enumerate(self.lm):
-                self.gemm_site(f"lm.{i}", e.d, n1 - n0, P.pack_bf16(emb[n0:n1]), 0)
-        finally:
-            P.H.bfp_rows = bfp_rows
+                packed = P.pack_q4(*(a[n0:n1] for a in raw))
+                self.gemm_site(f"lm.{i}", e.d, n1 - n0, packed, 1)
         self.attn_setup()
         self.kvb = [self.kv_bo() for _ in range(e.layers)]
         self.warm("0.up")
@@ -364,6 +372,8 @@ class Prefill:
 
     def _qkv_post(self, L, kvb, c, r0, t, qkv):
         e, eps = self.desc, self.eps
+        # per-head RMSNorm of q and k before rope (qk_norm), else None
+        qn, kn = self.norms[L].get("q_norm"), self.norms[L].get("k_norm")
         dq, dk, dh = e.heads * e.dh, e.kv_heads * e.dh, e.dh
         cs, sn = self._rope(r0, t)
         rope = (cs, sn, self.rot)
@@ -375,7 +385,7 @@ class Prefill:
                 self.q16 = np.zeros((hg, M, dh), bfloat16)
             qm = self.q16
             H.head_post(
-                qkv, t, h0 * dh, hg, dh, None, None, eps, rope, 1.0, qm, M * dh, dh
+                qkv, t, h0 * dh, hg, dh, None, qn, eps, rope, 1.0, qm, M * dh, dh
             )
             if t < M:
                 qm[:, t:] = 0
@@ -383,7 +393,7 @@ class Prefill:
             h0 += hg
         kb = np.empty((t, dk), bfloat16)
         vb = np.empty((t, dk), bfloat16)
-        H.head_post(qkv, t, dq, e.kv_heads, dh, None, None, eps, rope, 1.0, kb, dh, dk)
+        H.head_post(qkv, t, dq, e.kv_heads, dh, None, kn, eps, rope, 1.0, kb, dh, dk)
         H.head_post(
             qkv, t, dq + dk, e.kv_heads, dh, None, None, eps, None, 1.0, vb, dh, dk
         )
