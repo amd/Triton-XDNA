@@ -51,6 +51,8 @@ MODELS = {
     "qwen3-8b": "qwen3_8b_q4nx",
     "phi4-mini": "phi4_mini_q4nx",
     "gemma3-4b": "gemma3_4b_q4nx",
+    "qwen2.5-3b": "qwen25_3b_q4",
+    "qwen2.5-7b": "qwen25_7b_q4nx",
 }
 
 #: The `llms/` package of each Gemma4 model. E4B's is a thin layer that runs

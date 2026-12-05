@@ -45,10 +45,13 @@ DM, STACK_MAX, DM_OTHER = 1 << 16, 8192, 128
 
 class Kind(NamedTuple):
     """One kind of attention a group's cores run: head dim and keys per K
-    block (= queries per q tile)."""
+    block (= queries per q tile); with split, the scores kept as a bf16 and
+    its remainder (attn_bfp16.cc's ATTN_SPLIT_SCORES, for Qwen2.5's q / k
+    biases)."""
 
     dh: int
     lk: int
+    split: bool = False
 
     def sum_lanes(self):
         """Floats kept of each q row's running sum (device.sum_lanes)."""
@@ -114,6 +117,17 @@ def _exp2_scaled(x, m, DH: tl.constexpr):
 
 
 @triton.jit
+def _exp2_split(hi, lo, m, keep, DH: tl.constexpr):
+    """attn_bfp16.cc's split exp2_scaled: 2^(((hi - m) + lo) SCALE), hi - m
+    and the sum each rounded to bf16, on the keys kept. The selects on keep
+    (whose other keys the caller zeroes after) keep the f32 of each rounded
+    value from folding to the unrounded one."""
+    d = tl.where(keep, hi - m[:, None], hi)
+    t = tl.where(keep, d + lo, d)
+    return tl.exp2(t.to(tl.float32) * scale(DH)).to(tl.bfloat16)
+
+
+@triton.jit
 def _load_sums(L, rq, SL: tl.constexpr):
     """attn_bfp16.cc load_sums: a row block's running sums, each row's in all
     eight lanes."""
@@ -141,7 +155,7 @@ def _store_sums(L, rq, v, SL: tl.constexpr):
 @triton.jit
 def _attn_blk(
     Q, K, VT, o, M, L, qb, kb, w,
-    DH: tl.constexpr, LK: tl.constexpr, SL: tl.constexpr,
+    DH: tl.constexpr, LK: tl.constexpr, SL: tl.constexpr, SPLIT: tl.constexpr,
 ):  # fmt: skip
     """attn_bfp16.cc attn_blk: one K block of LK keys (two or four key blocks
     of 8), per 8-row block of queries S = q K^T, the causal or window mask,
@@ -196,17 +210,33 @@ def _attn_blk(
                 ).to(tl.bfloat16)
             else:
                 smax = tl.maximum(b0, b1).to(tl.bfloat16)
+            if SPLIT:
+                # what each kept score's bf16 rounded off (the masked ones'
+                # are dropped with their probabilities). From the masked
+                # score: the f32 of the plain bf16 folds back to the score.
+                e0 = (s0 - b0.to(tl.float32)).to(tl.bfloat16)
+                e1 = (s1 - b1.to(tl.float32)).to(tl.bfloat16)
+                if LK == 32:
+                    e2 = (s2 - b2.to(tl.float32)).to(tl.bfloat16)
+                    e3 = (s3 - b3.to(tl.float32)).to(tl.bfloat16)
             m_old = tl.load(M + rq)
             m_new = tl.maximum(m_old, tl.max(smax, axis=1).to(tl.bfloat16)).to(
                 tl.bfloat16
             )
             c = tl.exp2((m_old - m_new).to(tl.float32) * scale(DH)).to(tl.bfloat16)
             tl.store(M + rq, m_new)
-            p0 = _exp2_scaled(b0, m_new, DH)
-            p1 = _exp2_scaled(b1, m_new, DH)
-            if LK == 32:
-                p2 = _exp2_scaled(b2, m_new, DH)
-                p3 = _exp2_scaled(b3, m_new, DH)
+            if SPLIT:
+                p0 = _exp2_split(b0, e0, m_new, k0, DH)
+                p1 = _exp2_split(b1, e1, m_new, k1, DH)
+                if LK == 32:
+                    p2 = _exp2_split(b2, e2, m_new, k2, DH)
+                    p3 = _exp2_split(b3, e3, m_new, k3, DH)
+            else:
+                p0 = _exp2_scaled(b0, m_new, DH)
+                p1 = _exp2_scaled(b1, m_new, DH)
+                if LK == 32:
+                    p2 = _exp2_scaled(b2, m_new, DH)
+                    p3 = _exp2_scaled(b3, m_new, DH)
             p0 = tl.where(k0, p0, z)
             p1 = tl.where(k1, p1, z)
             if LK == 32:
@@ -293,7 +323,7 @@ def _round_init(gp, ml, qb0, r, ty, KIND: tl.constexpr):
 @triton.jit
 def _kind_blk(Q, K, VT, gp, ml, qb, kb, w, KIND: tl.constexpr):
     _attn_blk(Q, K, VT, gp, _maxima(ml), _sums(ml, KIND), qb, kb, w,
-              KIND[0], KIND[1], KIND[2])  # fmt: skip
+              KIND[0], KIND[1], KIND[2], KIND[5])  # fmt: skip
 
 
 @triton.jit
@@ -449,8 +479,16 @@ def attn(
 
 
 def kind_params(kind):
-    """A kind as the cores take it: (DH, LK, sum lanes, ml_sums, subrounds)."""
-    return (kind.dh, kind.lk, kind.sum_lanes(), kind.ml_sums(), kind.subrounds())
+    """A kind as the cores take it: (DH, LK, sum lanes, ml_sums, subrounds,
+    split)."""
+    return (
+        kind.dh,
+        kind.lk,
+        kind.sum_lanes(),
+        kind.ml_sums(),
+        kind.subrounds(),
+        int(kind.split),
+    )
 
 
 def constexprs(groups, kinds, rounds, kvh, maxb, schedule):
