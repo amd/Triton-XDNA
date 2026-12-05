@@ -19,7 +19,8 @@ from ml_dtypes import bfloat16
 from triton.backends.amd_triton_npu.npu_runner import Device, sync_from, sync_to, view
 
 from . import host as H
-from .build import op_name
+from . import attention as A
+from .build import attn_kinds, gemm_rt, op_name
 
 airsrc.register_air_examples()
 from air_examples.llms.shared.fused_prefill import dense as AD  # noqa: E402
@@ -29,18 +30,6 @@ from air_examples.llms.shared.fused_prefill import packing as P  # noqa: E402
 
 DESC = AM.MODELS["llama32_1b_q4nx"]
 TM, TK, M = D.TM, D.TK, D.M
-
-
-def gemm_rt(k, npd, act, wq, p):
-    """The run-time ints of a GEMM op: its rounds, then one K loop's trip count
-    and the drain of its mode (int4 or bf16 weights, paired or not, SiLU or
-    not), the other loops none."""
-    ks, i4, pr = D.k_pad(k) // TK, wq == 1, p == 1
-    return tuple(int(v) for v in (
-        npd // D.NR, ks // 4 * (i4 and not pr), ks // 2 * (i4 and pr),
-        ks // 4 * (not i4 and not pr), ks // 2 * (not i4 and pr),
-        act, 1 - act, act * pr, (1 - act) * pr,
-    ))  # fmt: skip
 
 
 class Prefill:
@@ -91,14 +80,8 @@ class Prefill:
         self.final_norm = b.bf16("model.norm.weight")
         self.lm = D.n_split(e.vocab)
         emb = b.bf16(self.EMBED)
-        # pack_bf16 converts with hostops' bfp_rows, a C library this
-        # prefill does not load: with host.bfp_rows instead
-        bfp_rows, P.H.bfp_rows = P.H.bfp_rows, H.bfp_rows
-        try:
-            for i, (n0, n1) in enumerate(self.lm):
-                self.gemm_site(f"lm.{i}", e.d, n1 - n0, P.pack_bf16(emb[n0:n1]), 0)
-        finally:
-            P.H.bfp_rows = bfp_rows
+        for i, (n0, n1) in enumerate(self.lm):
+            self.gemm_site(f"lm.{i}", e.d, n1 - n0, H.pack_bf16(emb[n0:n1]), 0)
         self.attn_setup()
         self.kvb = [self.kv_bo() for _ in range(e.layers)]
         self.warm("0.up")
@@ -219,6 +202,8 @@ class Prefill:
         self.g = self.cfg.attn[self.groups[0]]
         self.hg = self.desc.heads // len(self.groups)
         self.rec = D.kv_rec(self.g) * 2  # bytes of one K block's record
+        # the op's rounds and window, after (nk2, kvn, q0, k0)
+        self.attn_rt = A.runtime(*attn_kinds(self.desc, self.g))
 
     def attn_chunk(self, c):
         if c not in self.chunk_attn:
@@ -233,7 +218,7 @@ class Prefill:
                 parts.append(
                     dict(q=q, qm=qm, o=o, om=view(o, bfloat16, (hg, M, g.dh)), hg=hg)
                 )
-            la = self.dev.launch("a", bos, (1, 2 * self.rec, 0, 0))
+            la = self.dev.launch("a", bos, (1, 2 * self.rec, 0, 0, *self.attn_rt))
             self.chunk_attn[c] = dict(parts=parts, run=la)
         return self.chunk_attn[c]
 
@@ -248,7 +233,7 @@ class Prefill:
             ch["run"].set_bo(3 * i + 1, kp["bo"])
             sync_to(p["o"], 64, 0)
         # the K block pairs and the bytes of their records
-        ch["run"].set_rt(nkv // 2, nkv * self.rec, q0, k0)
+        ch["run"].set_rt(nkv // 2, nkv * self.rec, q0, k0, *self.attn_rt)
         ch["run"].start()
         return ch
 

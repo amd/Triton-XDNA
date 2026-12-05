@@ -15,14 +15,16 @@ import numpy as np
 from ml_dtypes import bfloat16
 
 import config as C
-import gemma4_gemm as G
 import gemma4_lm_gemv as LG
 import gemma4_triton_fused as T
 import host_kernels as H
+from air_examples.llms.shared.fused_prefill import device as D
+from air_examples.llms.shared.fused_prefill import packing as P
+from fp_superkernel import attention as SA
+from fp_superkernel import gemm as SG
+from fp_superkernel import host as FH
 from gemma4_weights import Gemma4Weights
 from triton.backends.amd_triton_npu.fused_program import FusedProgram
-
-HR = G.M // G.TM
 
 
 def inv_freq(dh, sliding, freqs):
@@ -75,7 +77,11 @@ class NpuPrefill:
         #: alone: `x` [1, D] f32 entering layer `L0`, `pli` that row's per-layer
         #: inputs [N_LAYERS, PLI_D]. Returns the logits.
         self.tail = None
-        self.a, self.c, self.att = {}, {}, {}
+        self.a, self.ab, self.c, self.att = {}, {}, {}, {}
+        # A tiles the host wrote since their bfp16 copy was made
+        self.dirty = set()
+        # one column's q heads, normed and roped, before they become bfp16
+        self.qb = {}
         self.suspended = False
 
     def contexts(self):
@@ -96,11 +102,11 @@ class NpuPrefill:
     # ---- weights
 
     def _site(self, site, k, n, packed, wq):
-        kp = packed.shape[1] * G.k_pad(k) // k
+        kp = packed.shape[1] * D.k_pad(k) // k
         packed = np.pad(packed, ((0, 0), (0, kp - packed.shape[1]), (0, 0)))
         w = self.fp.empty(packed.shape, np.uint8)
         w.host(write=True)[...] = packed
-        self.sites[site] = dict(k=k, npd=G.n_pad(n), wq=wq, w=w)
+        self.sites[site] = dict(k=k, npd=T.n_pad(n), wq=wq, w=w)
 
     def load_weights(self, model=None):
         w = self.w = Gemma4Weights(model)
@@ -109,13 +115,13 @@ class NpuPrefill:
         for L in range(n_layers):
             for name, (q, s, mn) in w.projections(L).items():
                 self._site(
-                    f"{L}.{name}", q.shape[1], q.shape[0], G.pack_q4(q, s, mn), 1
+                    f"{L}.{name}", q.shape[1], q.shape[0], P.pack_q4(q, s, mn), 1
                 )
             ple = w.ple(L)
             for name, m in (("ple_gate", ple["gate"]), ("ple_proj", ple["proj"])):
-                self._site(f"{L}.{name}", m.shape[1], m.shape[0], G.pack_bf16(m), 0)
+                self._site(f"{L}.{name}", m.shape[1], m.shape[0], FH.pack_bf16(m), 0)
         mp = np.concatenate([w.ple(L)["model_proj"] for L in range(C.N_LAYERS)])
-        self._site("mp", mp.shape[1], mp.shape[0], G.pack_bf16(mp), 0)
+        self._site("mp", mp.shape[1], mp.shape[0], FH.pack_bf16(mp), 0)
         self.norms = [w.norms(L) for L in range(C.N_LAYERS)]
         self.final_norm, self.ple_norm = w.final_norm(), w.ple_proj_norm()
         freqs = w.rope_freqs()
@@ -128,11 +134,11 @@ class NpuPrefill:
         self.kv = {}
         for L in range(C.N_LAYERS):
             if C.owns_kv(L):
-                g = T.GROUPS[T.OPS[op_of(L)][0]]
+                k = T.KINDS[op_of(L)]
                 # the cores read K blocks in pairs, so one past the last
-                nblk = -(-self.max_len // g.lkp) + 1
+                nblk = -(-self.max_len // k.lk) + 1
                 self.kv[L] = [
-                    self.fp.zeros((nblk, 2 * g.lkp * g.dh), bfloat16)
+                    self.fp.zeros((nblk, 2 * k.qt()), np.uint8)
                     for _ in range(C.N_KV_HEADS)
                 ]
         if not self.cache_only:
@@ -159,15 +165,28 @@ class NpuPrefill:
     # ---- device buffers, one set per chunk so the chunks can be in flight
 
     def am(self, k, c):
-        """The A tiles of a K-deep GEMM of chunk c."""
+        """The A tiles of a K-deep GEMM of chunk c, bf16, for the host to
+        write; the GEMM reads them as bfp16 (`a_bfp`)."""
         if (k, c) not in self.a:
-            shape = (HR, G.k_pad(k) // G.TK, G.TM, G.TK)
+            shape = (D.HR, D.k_pad(k) // D.TK, D.TM, D.TK)
             self.a[k, c] = self.fp.zeros(shape, bfloat16)
+        self.dirty.add((k, c))
         return self.a[k, c]
+
+    def a_bfp(self, k, c):
+        """The A tiles of a K-deep GEMM of chunk c as the GEMM reads them."""
+        if (k, c) not in self.ab:
+            self.ab[k, c] = self.fp.zeros(P.a_layout("bfp16", k)[1], np.uint8)
+        if (k, c) in self.dirty:
+            FH.tiles_bfp(
+                self.a[k, c].host(), D.M, self.ab[k, c].host(write=True)[:, :, 0]
+            )
+            self.dirty.discard((k, c))
+        return self.ab[k, c]
 
     def out(self, role, npd, c):
         if (role, npd, c) not in self.c:
-            self.c[role, npd, c] = self.fp.empty((G.M, npd), bfloat16)
+            self.c[role, npd, c] = self.fp.empty((D.M, npd), bfloat16)
         return self.c[role, npd, c]
 
     def gemm(self, site, c, act=0):
@@ -175,24 +194,21 @@ class NpuPrefill:
         output rows [M, npd] bf16."""
         s = self.sites[site]
         y = self.out(site.split(".")[-1], s["npd"], c)
-        G.mm_g[(1,)](
-            *G.args(self.am(s["k"], c), s["w"], y, s["npd"], s["k"], act, s["wq"], G.k_pad(s["k"]))
-        )  # fmt: skip
+        args, kw = T.gemm_call(
+            self.a_bfp(s["k"], c), s["w"], y, s["k"], s["npd"], act, s["wq"]
+        )
+        SG.gemm[(1,)](*args, **kw)
         return y
 
     def attn_bufs(self, op, c):
-        """Per group, in `GROUPS` order: q and o for op's groups of chunk c,
-        stand-ins for the other op's (which it does not touch); the KV slot
-        is filled per call."""
+        """Per column, in `GROUPS` order: op's q tiles and output for chunk
+        c; the KV records are set per call."""
         if (op, c) not in self.att:
-            hg = C.N_Q_HEADS // len(T.OPS[op])
+            k = T.KINDS[op]
             bufs = []
-            for name, g in T.GROUPS.items():
-                if name in T.OPS[op]:
-                    q = self.fp.empty((hg, G.M, g.dh), bfloat16)
-                    o = self.fp.empty((hg, G.M, g.dh), bfloat16)
-                else:
-                    q = o = self.fp.empty((1, 2 * g.lkp * g.dh), bfloat16)
+            for _ in T.GROUPS:
+                q = self.fp.zeros(T.HG * D.M * k.dh * 9 // 8, np.uint8)
+                o = self.fp.empty((T.HG, D.M, k.dh), bfloat16)
                 bufs += [q, None, o]
             self.att[op, c] = bufs
         return self.att[op, c]
@@ -200,50 +216,55 @@ class NpuPrefill:
     def attention(self, op, kv, c, r0, t, q, q_norm, rope):
         """q: the q GEMM's output rows, normed, roped and scaled here.
         Returns the op's buffers."""
-        g = T.GROUPS[T.OPS[op][0]]
-        scale = float(np.sqrt(g.dh) * C.ATTN_SCALE)
-        q0 = r0 // g.lkp
-        nend = -(-(r0 + t) // g.lkp)
+        k = T.KINDS[op]
+        scale = float(np.sqrt(k.dh) * C.ATTN_SCALE)
+        q0 = r0 // k.lk
+        nend = -(-(r0 + t) // k.lk)
         w = T.WINDOWS.get(op)
-        k0 = max(0, q0 - w // g.lkp) if w else 0
+        k0 = max(0, q0 - w // k.lk) if w else 0
         n = nend - k0
         bufs = self.attn_bufs(op, c)
-        h0 = 0
-        for i, name in enumerate(T.GROUPS):
-            if name in T.OPS[op]:
-                H.q_post(q, q_norm, rope, bufs[3 * i], t, h0, scale, C.RMS_EPS)
-                # The op's j-th group takes q heads h0.., KV head j's, or the
-                # one KV head.
-                j = T.OPS[op].index(name)
-                h0 += bufs[3 * i].shape[0]
-                # the records the chunk attends to, so writing later ones
-                # does not wait for it
-                bufs[3 * i + 1] = kv[min(j, len(kv) - 1)][k0 : k0 + n]
-            else:
-                bufs[3 * i + 1] = bufs[3 * i]
+        if k.dh not in self.qb:
+            self.qb[k.dh] = np.zeros((T.HG, D.M, k.dh), bfloat16)
+        qb = self.qb[k.dh]
+        for i in range(len(T.GROUPS)):
+            # column i takes q heads i HG.., in 8x8 blocks, which are the
+            # groups of its bfp16 q tiles in order; and KV head i's records,
+            # or the one KV head's, those the chunk attends to (so writing
+            # later ones does not wait for it)
+            H.q_post(q, q_norm, rope, qb, t, i * T.HG, scale, C.RMS_EPS)
+            bufs[3 * i].host(write=True)[...] = FH.bfp_rows(qb.reshape(-1, 8)).reshape(
+                -1
+            )
+            bufs[3 * i + 1] = kv[min(i, len(kv) - 1)][k0 : k0 + n]
         # the cores read K blocks in pairs; the one past the last is masked
-        T.call_attention(op, bufs, n + n % 2, q0, k0)
+        args, kw = T.attn_call(op, bufs, n + n % 2, q0, k0)
+        SA.attn[(1,)](*args, **kw)
         return bufs
 
-    def attn_out(self, op, bufs, t, am):
-        """The op's output into the A tiles am of [t, heads * dh]."""
-        h0 = 0
-        for i, name in enumerate(T.GROUPS):
-            if name in T.OPS[op]:
-                H.o_tile(bufs[3 * i + 2], am, t, h0)
-                h0 += bufs[3 * i + 2].shape[0]
+    def attn_out(self, op, bufs, t, dq, c):
+        """The op's output into the A tiles of [t, heads * dh] of chunk c."""
+        k = T.KINDS[op]
+        a = self.a_bfp(dq, c).host(write=True)[:, :, 0]
+        for i in range(len(T.GROUPS)):
+            FH.o_tile(bufs[3 * i + 2].host(), t, i * T.HG, dq, a, D.TM, D.TK, k.lk)
 
     def kv_write(self, L, r0, t, k, v, k_norm, rope):
         """Layer L's KV heads from the k and v GEMMs' output rows; `kv_store`
         gets them as [t, heads * dh]."""
-        g = T.GROUPS[T.OPS[op_of(L)][0]]
-        b0, nb = r0 // g.lkp, -(-t // g.lkp)
-        kf = np.empty((C.N_KV_HEADS, t, g.dh), np.float32)
-        vf = np.empty((C.N_KV_HEADS, t, g.dh), np.float32)
+        k_ = T.KINDS[op_of(L)]
+        dh, lk = k_.dh, k_.lk
+        b0, nb = r0 // lk, -(-t // lk)
+        kf = np.empty((C.N_KV_HEADS, t, dh), np.float32)
+        vf = np.empty((C.N_KV_HEADS, t, dh), np.float32)
         for h, rec in enumerate(self.kv[L]):
             H.kv_post(
-                k, v, k_norm, rope, kf[h], vf[h], rec[b0 : b0 + nb], t,
-                g.lkp, g.dh // T.V_CHUNKS, C.RMS_EPS, col0=h * g.dh,
+                k, v, k_norm, rope, kf[h], vf[h], None, t, lk, dh, C.RMS_EPS,
+                col0=h * dh,
+            )  # fmt: skip
+            FH.kv_rec_bfp(
+                kf[h].astype(bfloat16), vf[h].astype(bfloat16), 0, t, dh, lk,
+                rec[b0 : b0 + nb].host(write=True),
             )  # fmt: skip
         if self.kv_store:
             self.kv_store(
@@ -290,7 +311,7 @@ class NpuPrefill:
             x[soft[0]] = soft[1]
         tbl = np.empty((n, C.N_LAYERS * C.PLI_D), np.float32)
         H.embed(*self.ple_tbl, ids, tbl)
-        chunks = [(r0, min(G.M, n - r0)) for r0 in range(0, n, G.M)]
+        chunks = [(r0, min(D.M, n - r0)) for r0 in range(0, n, D.M)]
         proj = []
         for c, (r0, t) in enumerate(chunks):
             H.rms_tile(x[r0:], None, self.am(C.D, c), t, C.D, eps, norm=False)
@@ -305,8 +326,8 @@ class NpuPrefill:
         for dh, inv in self.inv.items():
             ropes[dh] = []
             for r0, _ in chunks:
-                cs = np.empty((G.M, dh // 2), np.float32)
-                sn = np.empty((G.M, dh // 2), np.float32)
+                cs = np.empty((D.M, dh // 2), np.float32)
+                sn = np.empty((D.M, dh // 2), np.float32)
                 H.rope_table(inv, cs, sn, r0)
                 ropes[dh].append((cs, sn))
         # Every row through the layers that write the cache. After them, only
@@ -369,7 +390,7 @@ class NpuPrefill:
             att.append(self.attention(op, kv, c, r0, t, q, nm["q_norm"], ropes[dh][c]))
         o = []
         for c, (r0, t) in enumerate(chunks):
-            self.attn_out(op, att[c], t, self.am(dq, c))
+            self.attn_out(op, att[c], t, dq, c)
             o.append(self.gemm(f"{L}.o", c))
         gu = []
         for c, (r0, t) in enumerate(chunks):

@@ -43,6 +43,14 @@ AIRCC_ARGS = (
 STACK = 4096
 
 
+def compile_device(dev):
+    """Compile `dev`, a FusedDevice of these superkernels."""
+    with TB.toolchain_env():
+        dev.compile(
+            runtime_loop_tiling_sizes=(), extra_args=AIRCC_ARGS, stack_size=STACK
+        )
+
+
 def gemm_shapes(desc):
     """(k, n, act, wq) of every GEMM the model runs: per layer qkv, o, gate
     (SiLU), up and down with int4 weights; the LM head in bf16 slices."""
@@ -61,11 +69,41 @@ def gemm_shapes(desc):
     return list(dict.fromkeys(shapes))
 
 
+def attn_kinds(desc, g):
+    """The attention op's one kind (`attention.Kind`) and its rounds, a head
+    each."""
+    from . import attention as A
+
+    return [A.Kind(g.dh, g.lkp)], [desc.heads // 2]
+
+
 def op_name(k, npd, act, wq, p):
     return f"g_{k}_{npd}_{act}_{wq}_{p}"
 
 
-def _air(kernel, args, kw, proj):
+def gemm_rt(k, npd, act, wq, p):
+    """The run-time ints of a GEMM op: its rounds, then one K loop's trip count
+    and the drain of its mode (int4 or bf16 weights, paired or not, with the
+    activation or not), the other loops none."""
+    from air_examples.llms.shared.fused_prefill import device as D
+
+    ks, i4, pr = D.k_pad(k) // D.TK, wq == 1, p == 1
+    return tuple(int(v) for v in (
+        npd // D.NR, ks // 4 * (i4 and not pr), ks // 2 * (i4 and pr),
+        ks // 4 * (not i4 and not pr), ks // 2 * (not i4 and pr),
+        act, 1 - act, act * pr, (1 - act) * pr,
+    ))  # fmt: skip
+
+
+def gemm_constexprs(k, npd, wq, p, act):
+    """A GEMM op's constexprs: rounds, K steps, schedule, chunks, weight
+    format and the activation of its drain ("silu" or "gelu")."""
+    from air_examples.llms.shared.fused_prefill import device as D
+
+    return dict(R=npd // D.NR, KS=D.k_pad(k) // D.TK, S=GEMM_S, P=p + 1, WQ=wq, ACT=act)
+
+
+def superkernel_air(kernel, args, kw, proj):
     """`kernel`'s superkernel at these arguments, as AIR text."""
     from triton.backends.amd_triton_npu.config import config_context
     from triton.backends.amd_triton_npu.driver_scope import driver_scope
@@ -97,22 +135,19 @@ def build(out, desc):
     cfg = AM.spec(desc).CFG
     groups = D.attn_ops(cfg)["a"]
     g = cfg.attn[groups[0]]
-    # what attention.py is written for: two groups of heads of DH, blocks
-    # of LK keys
-    if (len(groups), g.dh, g.lkp) != (2, A.DH.value, A.LK.value):
-        raise ValueError(f"attention.py does not fit {len(groups)} groups of {g}")
-    args = (*[torch.empty(1, dtype=t) for t in (u8, u8, bf) * 2], 1, 1, 1, 1)
+    kinds, rounds = attn_kinds(desc, g)
+    args = (
+        *[torch.empty(1, dtype=t) for t in (u8, u8, bf) * 2],
+        *([1] * 4),
+        *A.runtime(kinds, rounds),
+    )
     kw = dict(
-        ROUNDS=desc.heads // len(groups),
-        KVH=g.kv_heads,
-        MAXB=g.max_blocks,
-        WB=(1 << 20) // g.lkp,
-        S=ATTN_S,
+        A.constexprs(groups, kinds, rounds, g.kv_heads, g.max_blocks, ATTN_S),
         enable_fp_fusion=False,
     )
-    dev.add_air("a", _air(A.attn, args, kw, os.path.join(proj, "a")))
+    dev.add_air("a", superkernel_air(A.attn, args, kw, os.path.join(proj, "a")))
     for k, n, act, wq in gemm_shapes(desc):
-        npd, ks = P.n_pad(n), D.k_pad(k) // D.TK
+        npd = P.n_pad(n)
         for p in (0, 1):
             name = op_name(k, npd, act, wq, p)
             args = (
@@ -121,12 +156,11 @@ def build(out, desc):
                 torch.empty(1, dtype=bf),
                 *([1] * 9),
             )
-            kw = dict(R=npd // D.NR, KS=ks, S=GEMM_S, P=p + 1, WQ=wq)
-            dev.add_air(name, _air(G.gemm, args, kw, os.path.join(proj, name)))
-    with TB.toolchain_env():
-        dev.compile(
-            runtime_loop_tiling_sizes=(), extra_args=AIRCC_ARGS, stack_size=STACK
-        )
+            kw = gemm_constexprs(k, npd, wq, p, "silu")
+            dev.add_air(
+                name, superkernel_air(G.gemm, args, kw, os.path.join(proj, name))
+            )
+    compile_device(dev)
     dev.save(out)
     with open(os.path.join(out, "manifest.json"), "w") as f:
         json.dump(dict(max_len=desc.max_len), f)
