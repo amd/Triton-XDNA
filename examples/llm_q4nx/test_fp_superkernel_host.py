@@ -86,17 +86,23 @@ def f32_ops():
         check(f"rms_tile t={t}", a.ref, a.got)
 
     a = A(D)
+    # post: Gemma's norm on a sublayer's output before the residual add
+    post_d = f32(D, s=0.5)
     for t in ts:
         for w in (w_d, None):
-            x = f32(t, D, s=0.3)
-            c = bf16(M, 2304, s=0.1)  # the o/down GEMM's output, padded columns
-            xr, xg = x.copy(), x.copy()
-            dr, dg = a.views() if w is not None else (None, None)
-            AH.add_rms_tile(xr, c, t, None, EPS, w, dr, TM, TK)
-            T.add_rms_tile(xg, c, t, None, EPS, w, dg, TM, TK)
-            nm = f"add_rms_tile t={t} w={'y' if w is not None else 'n'}"
-            check(nm + " x", xr, xg)
-            check(nm + " A", a.ref, a.got)
+            for post in (None, post_d):
+                x = f32(t, D, s=0.3)
+                c = bf16(M, 2304, s=0.1)  # the o/down GEMM's output, padded
+                xr, xg = x.copy(), x.copy()
+                dr, dg = a.views() if w is not None else (None, None)
+                AH.add_rms_tile(xr, c, t, post, EPS, w, dr, TM, TK)
+                T.add_rms_tile(xg, c, t, post, EPS, w, dg, TM, TK)
+                nm = (
+                    f"add_rms_tile t={t} w={'y' if w is not None else 'n'} "
+                    f"post={'y' if post is not None else 'n'}"
+                )
+                check(nm + " x", xr, xg)
+                check(nm + " A", a.ref, a.got)
 
     a = A(INTER)
     for t in ts:
@@ -124,33 +130,37 @@ def f32_ops():
             check(f"head_post {nm} t={t}", dr, dg)
 
     # head dim 128: Qwen3's q / k norm before full rope, and Phi-4-mini's
-    # partial rope (96 of 128 columns, its half in pieces of 32 and 16)
-    dh, dq, dk = 128, 3072, 1024
-    for t in ts:
-        qkv = bf16(M, dq + 2 * dk, s=2.0)
-        for rot in (128, 96):
-            ang = (
-                np.arange(300, 300 + t)[:, None]
-                * (1.0 / 10000 ** (np.arange(0, rot, 2) / rot))[None]
-            )
-            cs, sn = (
-                f(ang).astype(bfloat16).astype(np.float32) for f in (np.cos, np.sin)
-            )
-            for nm, c0, nh, rope, norm, hs, rs, shape in (
-                ("q", 0, 24, (cs, sn, rot), None, M * dh, dh, (24, M, dh)),
-                ("k", dq, 8, (cs, sn, rot), None, dh, dk, (t, dk)),
-                ("v", dq + dk, 8, None, None, dh, dk, (t, dk)),
-                ("q normed", 0, 24, (cs, sn, rot), f32(dh), M * dh, dh, (24, M, dh)),
-                ("k normed", dq, 8, (cs, sn, rot), f32(dh), dh, dk, (t, dk)),
-            ):
-                if norm is not None and rot != dh:
-                    continue  # no model norms q / k under a partial rope
-                fill = rng.integers(0, 1 << 16, shape, dtype=np.uint16)
-                dr, dg = fill.copy(), fill.copy()
-                args = (qkv, t, c0, nh, dh, None, norm, 1e-6, rope, 1.0)
-                AH.head_post(*args, dr, hs, rs)
-                T.head_post(*args, dg, hs, rs)
-                check(f"head_post dh={dh} rot={rot} {nm} t={t}", dr, dg)
+    # partial rope (96 of 128 columns, its half in pieces of 32 and 16); head
+    # dim 256: Gemma3's (8 q heads, 4 KV heads, normed, full rope)
+    for dh, hq, hk, rots in ((128, 24, 8, (128, 96)), (256, 8, 4, (256,))):
+        dq, dk = hq * dh, hk * dh
+        for t in ts:
+            qkv = bf16(M, dq + 2 * dk, s=2.0)
+            for rot in rots:
+                ang = (
+                    np.arange(300, 300 + t)[:, None]
+                    * (1.0 / 10000 ** (np.arange(0, rot, 2) / rot))[None]
+                )
+                cs, sn = (
+                    f(ang).astype(bfloat16).astype(np.float32)
+                    for f in (np.cos, np.sin)
+                )
+                qs, ks = (hq, M, dh), (t, dk)
+                for nm, c0, nh, rope, norm, hs, rs, shape in (
+                    ("q", 0, hq, (cs, sn, rot), None, M * dh, dh, qs),
+                    ("k", dq, hk, (cs, sn, rot), None, dh, dk, ks),
+                    ("v", dq + dk, hk, None, None, dh, dk, ks),
+                    ("q normed", 0, hq, (cs, sn, rot), f32(dh), M * dh, dh, qs),
+                    ("k normed", dq, hk, (cs, sn, rot), f32(dh), dh, dk, ks),
+                ):
+                    if norm is not None and rot != dh:
+                        continue  # no model norms q / k under a partial rope
+                    fill = rng.integers(0, 1 << 16, shape, dtype=np.uint16)
+                    dr, dg = fill.copy(), fill.copy()
+                    args = (qkv, t, c0, nh, dh, None, norm, 1e-6, rope, 1.0)
+                    AH.head_post(*args, dr, hs, rs)
+                    T.head_post(*args, dg, hs, rs)
+                    check(f"head_post dh={dh} rot={rot} {nm} t={t}", dr, dg)
 
     a = A(DQ)
     for t in ts:
@@ -159,6 +169,12 @@ def f32_ops():
             AH.o_tile(o, t, h0, DQ, a.views()[0], TM, TK, 32)
             T.o_tile(o, t, h0, DQ, a.views()[1], TM, TK, 32)
             check(f"o_tile t={t} h0={h0}", a.ref, a.got)
+        # head dim 256 (Gemma3): 4 heads a group
+        for h0 in (0, 4):
+            o = bf16(4, M, 256)
+            AH.o_tile(o, t, h0, DQ, a.views()[0], TM, TK, 32)
+            T.o_tile(o, t, h0, DQ, a.views()[1], TM, TK, 32)
+            check(f"o_tile dh=256 t={t} h0={h0}", a.ref, a.got)
 
     for t in ts:
         c = bf16(M, 12288)
@@ -232,10 +248,12 @@ def bfp_ops():
     tiles(128, 1024, 32, 128, 0, 0, 1024)
     q(32, 128, 64, 32)
     q(4, 256, 128, 64)
+    q(4, 128, 256, 32)
     kv(128, 512, 0, 64, 32)
     kv(77, 512, 192, 64, 32)
     kv(1, 512, 448, 64, 32)
     kv(100, 1024, 128, 128, 64)
+    kv(77, 1024, 256, 256, 32)
     for n in (8 * 1000 + 8 * 3, 8 * 64):
         src = bits((n // 8, 8))
         check(f"bfp_rows groups={n // 8}", AH.bfp_rows(src), T.bfp_rows(src))

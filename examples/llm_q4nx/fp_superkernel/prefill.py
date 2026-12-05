@@ -16,7 +16,13 @@ import json
 import airsrc
 import numpy as np
 from ml_dtypes import bfloat16
-from triton.backends.amd_triton_npu.npu_runner import Device, sync_from, sync_to, view
+from triton.backends.amd_triton_npu.npu_runner import (
+    Device,
+    sub_bo,
+    sync_from,
+    sync_to,
+    view,
+)
 
 from . import host as H
 from .build import op_name
@@ -33,8 +39,8 @@ TM, TK, M = D.TM, D.TK, D.M
 
 def gemm_rt(k, npd, act, wq, p):
     """The run-time ints of a GEMM op: its rounds, then one K loop's trip count
-    and the drain of its mode (int4 or bf16 weights, paired or not, SiLU or
-    not), the other loops none."""
+    and the drain of its mode (int4 or bf16 weights, paired or not, the
+    activation or not), the other loops none."""
     ks, i4, pr = D.k_pad(k) // TK, wq == 1, p == 1
     return tuple(int(v) for v in (
         npd // D.NR, ks // 4 * (i4 and not pr), ks // 2 * (i4 and pr),
@@ -49,6 +55,11 @@ class Prefill:
     EMBED = "model.embed_tokens.weight"
 
     def __init__(self, dev_dir, desc=DESC):
+        # what this prefill runs of DensePrefill's: the dense family, without
+        # q / k / v bias, OLMo's norms or a padded head dim
+        if (desc.family, desc.qkv_bias, desc.post_norm, desc.qk_norm_rows,
+                desc.attn_dh) != ("dense", False, False, False, 0):  # fmt: skip
+            raise ValueError(f"fp_superkernel does not run {desc}")
         self.desc = desc
         self.cfg = AM.spec(desc).CFG
         self.max_len = desc.max_len
@@ -223,13 +234,16 @@ class Prefill:
     # ---- attention ----
 
     def attn_setup(self):
-        self.groups = D.attn_ops(self.cfg)["a"]
+        # every op ("a", or "f" and "s") on the same two groups
+        ops = D.attn_ops(self.cfg)
+        self.groups = next(iter(ops.values()))
+        assert all(g == self.groups for g in ops.values()), ops
         self.g = self.cfg.attn[self.groups[0]]
         self.hg = self.desc.heads // len(self.groups)
         self.rec = D.kv_rec(self.g) * 2  # bytes of one K block's record
 
-    def attn_chunk(self, c):
-        if c not in self.chunk_attn:
+    def attn_chunk(self, op, c):
+        if (op, c) not in self.chunk_attn:
             g, hg, bos, parts = self.g, self.hg, {}, []
             for i, _ in enumerate(self.groups):
                 n = hg * M * g.dh
@@ -241,22 +255,32 @@ class Prefill:
                 parts.append(
                     dict(q=q, qm=qm, o=o, om=view(o, bfloat16, (hg, M, g.dh)), hg=hg)
                 )
-            la = self.dev.launch("a", bos, (1, 2 * self.rec, 0, 0))
-            self.chunk_attn[c] = dict(parts=parts, run=la)
-        return self.chunk_attn[c]
+            la = self.dev.launch(op, bos, (1, 2 * self.rec, 0, 0, self._wb(op)))
+            self.chunk_attn[(op, c)] = dict(parts=parts, run=la)
+        return self.chunk_attn[(op, c)]
 
-    def attn_start(self, kv, c, r0, t):
-        ch, g = self.attn_chunk(c), self.g
+    def _wb(self, op):
+        """The op's window in K blocks, as mlir-air's attention RTP."""
+        win = (self.cfg.windows or {}).get(op) or D.NO_WINDOW
+        return win // self.g.lkp
+
+    def attn_start(self, op, kv, c, r0, t):
+        ch, g = self.attn_chunk(op, c), self.g
         q0 = r0 // g.lkp
         nend = -(-(r0 + t) // g.lkp)
-        k0 = 0
+        # a sliding window's op reads the KV records from the window's first
+        # block on, as mlir-air's engine does
+        window = (self.cfg.windows or {}).get(op)
+        k0 = max(0, q0 - window // g.lkp) if window else 0
         nkv = (nend - k0) + (nend - k0) % 2
         for i, (p, kp) in enumerate(zip(ch["parts"], kv)):
             sync_to(p["q"])
-            ch["run"].set_bo(3 * i + 1, kp["bo"])
+            if k0 not in kp["subs"]:
+                kp["subs"][k0] = sub_bo(kp["bo"], k0 * self.rec) if k0 else kp["bo"]
+            ch["run"].set_bo(3 * i + 1, kp["subs"][k0])
             sync_to(p["o"], 64, 0)
         # the K block pairs and the bytes of their records
-        ch["run"].set_rt(nkv // 2, nkv * self.rec, q0, k0)
+        ch["run"].set_rt(nkv // 2, nkv * self.rec, q0, k0, self._wb(op))
         ch["run"].start()
         return ch
 
@@ -279,19 +303,19 @@ class Prefill:
             m = view(bo, np.uint8, (g.kv_heads, nblk, self.rec))
             m[:] = 0
             sync_to(bo)
-            parts.append(dict(bo=bo, m=m, nblk=nblk))
+            parts.append(dict(bo=bo, m=m, nblk=nblk, subs={}))
         return parts
 
     # ---- the model (as dense.py's) ----
 
-    def _rope(self, r0, t):
-        if (r0, t) not in self.rope_cache:
-            ang = np.arange(r0, r0 + t)[:, None] * self.inv_freq["a"][None, :]
-            self.rope_cache[(r0, t)] = tuple(
+    def _rope(self, op, r0, t):
+        if (op, r0, t) not in self.rope_cache:
+            ang = np.arange(r0, r0 + t)[:, None] * self.inv_freq[op][None, :]
+            self.rope_cache[(op, r0, t)] = tuple(
                 np.ascontiguousarray(AD._bf(f(ang) * self.rope_scale))
                 for f in (np.cos, np.sin)
             )
-        return self.rope_cache[(r0, t)]
+        return self.rope_cache[(op, r0, t)]
 
     def prefill(self, ids, layer_hook=None):
         """The logits of the last of `ids`; each layer's K and V kept for
@@ -322,6 +346,7 @@ class Prefill:
     def _mix_all(self, L, x, chunks):
         e, nm, eps = self.desc, self.norms[L], self.eps
         dq = e.heads * e.dh
+        op = AM.layer_op(e, L)
         kvb = self.kvb[L]
         rows = [x[r0 : r0 + t] for r0, t in chunks]
         pend = []
@@ -333,8 +358,8 @@ class Prefill:
         att = []
         for c, (r0, t) in enumerate(chunks):
             qkv = self.gemm_wait(pend[c], t)
-            self._qkv_post(L, kvb, c, r0, t, qkv)
-            att.append(self.attn_start(kvb, c, r0, t))
+            self._qkv_post(L, kvb, c, r0, t, qkv, op)
+            att.append(self.attn_start(op, kvb, c, r0, t))
         pend = []
         for c, (r0, t) in enumerate(chunks):
             a = self.a_chunk(dq, c)
@@ -349,11 +374,15 @@ class Prefill:
     def _ffn_all(self, L, x, chunks, pend):
         e, nm, eps = self.desc, self.norms[L], self.eps
         rows = [x[r0 : r0 + t] for r0, t in chunks]
+        # Gemma: a norm after each sublayer, on its output, and its own norm
+        # before the FFN
+        post = nm["post_attn"] if e.gemma else None
+        pre = nm["pre_ffn"] if e.gemma else nm["post_attn"]
         gu = []
         for c, (r0, t) in enumerate(chunks):
             o = self.gemm_wait(pend[c], t)
             a = self.a_chunk(e.d, c)
-            H.add_rms_tile(rows[c], o, t, None, eps, nm["post_attn"], a[1], TM, TK)
+            H.add_rms_tile(rows[c], o, t, post, eps, pre, a[1], TM, TK)
             sync_to(a[0])
             gu.append(
                 (self.gemm_start(f"{L}.gate", c, 1), self.gemm_start(f"{L}.up", c))
@@ -366,18 +395,19 @@ class Prefill:
             H.glu_tile(g, u, t, e.inter, a[1], TM, TK)
             sync_to(a[0])
             pend.append(self.gemm_start(f"{L}.down", c))
+        post = nm["post_ffn"] if e.gemma else None
         for c, (r0, t) in enumerate(chunks):
             f = self.gemm_wait(pend[c], t)
-            H.add_rms_tile(rows[c], f, t, None, eps, None, None, TM, TK)
+            H.add_rms_tile(rows[c], f, t, post, eps, None, None, TM, TK)
 
-    def _qkv_post(self, L, kvb, c, r0, t, qkv):
+    def _qkv_post(self, L, kvb, c, r0, t, qkv, op):
         e, eps = self.desc, self.eps
         # per-head RMSNorm of q and k before rope (qk_norm), else None
         qn, kn = self.norms[L].get("q_norm"), self.norms[L].get("k_norm")
         dq, dk, dh = e.heads * e.dh, e.kv_heads * e.dh, e.dh
-        cs, sn = self._rope(r0, t)
+        cs, sn = self._rope(op, r0, t)
         rope = (cs, sn, self.rot)
-        ch = self.attn_chunk(c)
+        ch = self.attn_chunk(op, c)
         h0 = 0
         for p in ch["parts"]:
             hg = p["hg"]

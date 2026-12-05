@@ -6,8 +6,9 @@ cores at (col, 2), q tiles and KV records (bfp16, `host.q_bfp` /
 `host.kv_rec_bfp`) relayed through the column's memtile, the output back in
 the cores' 8x8 tile order.
 
-The cores' compute is plain Triton, `attn_bfp16.cc`'s arithmetic (DH 64 or
-128, LK 32, eight lanes of row sums, causal): q, K and V read from their bfp16
+The cores' compute is plain Triton, `attn_bfp16.cc`'s arithmetic (DH 64, 128
+or 256, LK 32, eight lanes of row sums, one at 256; causal, a sliding window
+as a run-time value): q, K and V read from their bfp16
 buffers (`air.bfp16`), S = q K^T, the mask, the online softmax in bf16, the
 row sums as P times a block of ones and o += P V as products of bfp16
 values."""
@@ -21,17 +22,17 @@ from triton.language.extra.air import bfp16
 
 LK, NQT = tl.constexpr(32), tl.constexpr(4)
 LQ = LK
-#: the head dims the cores' arithmetic is written for (eight lanes of row sums)
-DHS = (64, 128)
+#: the head dims the cores' arithmetic is written for: eight lanes of row
+#: sums up to 128, one at 256 (attn_bfp16.cc's SUM_LANES, which L1 decides)
+DHS = (64, 128, 256)
 LOWEST = tl.constexpr(-3.3895313892515355e38)
 ML_SUMS = tl.constexpr(64)  # floats of ml before the running sums
-MLB = tl.constexpr((ML_SUMS.value + LQ.value * 8) * 4)  # bytes of ml
 
 
 def scale(dh):
     """attn_bfp16.cc's SCALE at head dim dh, log2(e) / sqrt(dh) in f32, as its
     bf16 cast rounds it."""
-    sq = {64: 8.0, 128: 11.313708498984761}[dh]
+    sq = {64: 8.0, 128: 11.313708498984761, 256: 16.0}[dh]
     return float(bfloat16(np.float32(np.float32(1.4426950408889634) / np.float32(sq))))
 
 
@@ -39,15 +40,17 @@ def scale(dh):
 # its "." in the herd function's specialized name, which the superkernel
 # compiler reads as \w+
 SCALE64, SCALE128 = tl.constexpr(scale(64)), tl.constexpr(scale(128))
+SCALE256 = tl.constexpr(scale(256))
 
 
 @triton.jit
 def _attn_init(o, M, L, DH: tl.constexpr):
     """attn_bfp16.cc attn_init: o zero, the running maxima LOWEST, the sums 0."""
+    LANES: tl.constexpr = 8 if DH <= 128 else 1
     r = tl.arange(0, LQ * DH)
     tl.store(o + r, tl.zeros((LQ * DH,), tl.bfloat16))
     tl.store(M + tl.arange(0, LQ), tl.full((LQ,), LOWEST, tl.bfloat16))
-    tl.store(L + tl.arange(0, LQ * 8), tl.zeros((LQ * 8,), tl.float32))
+    tl.store(L + tl.arange(0, LQ * LANES), tl.zeros((LQ * LANES,), tl.float32))
 
 
 @triton.jit
@@ -146,11 +149,20 @@ def _attn_blk(Q, K, VT, o, M, L, qb, kb, w, DH: tl.constexpr, SCALE: tl.constexp
             cp = tl.broadcast_to(c[:, None], (8, 8)).to(tl.float32)
             # l = l c + rowsum(P): P times a block of ones sums each row into
             # all eight of its lanes
-            lp = L + rq[:, None] * 8 + r8[None, :]
-            lsum = tl.load(lp) * cp
+            if DH <= 128:
+                lp = L + rq[:, None] * 8 + r8[None, :]
+                lsum = tl.load(lp) * cp
+            else:
+                lsum = tl.broadcast_to(tl.load(L + rq)[:, None], (8, 8)) * cp
             lsum = tl.dot(q1, ones, tl.dot(q0, ones, lsum))
             lsum = tl.dot(q3, ones, tl.dot(q2, ones, lsum))
-            tl.store(lp, lsum)
+            if DH <= 128:
+                tl.store(lp, lsum)
+            else:
+                l4, _ = tl.split(tl.reshape(lsum, (8, 4, 2)))
+                l2, _ = tl.split(tl.reshape(l4, (8, 2, 2)))
+                l1, _ = tl.split(l2)
+                tl.store(L + rq, l1)
             # o = o c + P V, two output column blocks at a time
             for nd in range(0, DH // 8, 2):
                 op0 = o + (nd * (LQ // 8) + mq) * 64 + r8[:, None] * 8 + r8[None, :]
@@ -184,9 +196,15 @@ def _attn_fin(o, L, DH: tl.constexpr):
     """attn_bfp16.cc attn_fin: o scaled by 1/l, each row by its sum's inverse."""
     r8 = tl.arange(0, 8)
     for mq in range(LQ // 8):
-        r = (1.0 / tl.load(L + (mq * 8 + r8)[:, None] * 8 + r8[None, :])).to(
-            tl.bfloat16
-        )
+        if DH <= 128:
+            lr = tl.load(L + (mq * 8 + r8)[:, None] * 8 + r8[None, :])
+            r = (1.0 / lr).to(tl.bfloat16)
+        else:
+            # one lane a row: each row's inverse once, spread across the row
+            # (the kernel's load_sums spreads the sums, then inverts each lane:
+            # the same values)
+            rv = (1.0 / tl.load(L + mq * 8 + r8)).to(tl.bfloat16)
+            r = tl.broadcast_to(rv[:, None], (8, 8))
         for nd in range(DH // 8):
             op = o + (nd * (LQ // 8) + mq) * 64 + r8[:, None] * 8 + r8[None, :]
             tl.store(
@@ -201,7 +219,9 @@ def attn_core(nk2, qb0, kb0, nr, wb, G: tl.constexpr, DH: tl.constexpr):
     QT: tl.constexpr = LQ * DH * 9 // 8  # bytes of a core's q tile, bfp16
     KT: tl.constexpr = LK * DH * 9 // 8  # bytes of a K (or V) block, bfp16
     OT: tl.constexpr = LQ * DH  # bf16 elements of a core's output tile
-    SCALE: tl.constexpr = SCALE64 if DH == 64 else SCALE128
+    SCALE: tl.constexpr = (
+        SCALE64 if DH == 64 else SCALE128 if DH == 128 else SCALE256
+    )
     tx = air.herd_id(0)
     ty = air.herd_id(1)
     qbuf = air.alloc([QT], tl.int8, memory_space=air.L1)
@@ -210,11 +230,14 @@ def attn_core(nk2, qb0, kb0, nr, wb, G: tl.constexpr, DH: tl.constexpr):
     v0 = air.alloc([KT], tl.int8, memory_space=air.L1)
     v1 = air.alloc([KT], tl.int8, memory_space=air.L1)
     gp = air.alloc([OT], tl.bfloat16, memory_space=air.L1)
-    # the running maxima (bf16) and sums (f32, eight lanes a row), as
-    # attn_bfp16.cc's ml
+    # the running maxima (bf16) and sums (f32, eight lanes a row, or one at
+    # head dim 256), as attn_bfp16.cc's ml
+    LANES: tl.constexpr = 8 if DH <= 128 else 1
+    MLS: tl.constexpr = ML_SUMS if DH <= 128 else 16
+    MLB: tl.constexpr = (MLS + LQ * LANES) * 4  # bytes of ml
     ml = air.alloc([MLB], tl.int8, memory_space=air.L1)
     M = ml.to(tl.pointer_type(tl.bfloat16), bitcast=True)
-    L = ml.to(tl.pointer_type(tl.float32), bitcast=True) + ML_SUMS
+    L = ml.to(tl.pointer_type(tl.float32), bitcast=True) + MLS
     # q [LQ, DH], K [LK, DH] (its blocks by head-dim block), V^T [DH, LK]
     Q = bfp16(qbuf, "rows", tl.float32)
     K0 = bfp16(k0, "rows", tl.float32)
@@ -245,12 +268,12 @@ def _group(
     kvn,
     q0,
     k0,
+    wb,
     G: tl.constexpr,
     COL: tl.constexpr,
     ROUNDS: tl.constexpr,
     KVH: tl.constexpr,
     SPAN: tl.constexpr,
-    WB: tl.constexpr,
     S: tl.constexpr,
     DH: tl.constexpr,
 ):
@@ -280,7 +303,7 @@ def _group(
     air.ChannelPut(G + "KV2L1", vl2, indices=[0, 0], offsets=[0], sizes=[KT])
     air.herd(
         attn_core,
-        (nk2, q0, k0, ROUNDS, WB, G, DH),
+        (nk2, q0, k0, ROUNDS, wb, G, DH),
         (1, NQT),
         S,
         name=G + "attn",
@@ -293,7 +316,7 @@ def _group(
     air.ChannelGet(G + "GpOut", O, indices=[0], offsets=[0], sizes=[ROUNDS * NQT * OT])
 
 
-@triton.jit(do_not_specialize=["nk2", "kvn", "q0", "k0"])
+@triton.jit(do_not_specialize=["nk2", "kvn", "q0", "k0", "wb"])
 def attn(
     Q0,
     KV0,
@@ -305,10 +328,10 @@ def attn(
     kvn,
     q0,
     k0,
+    wb,
     ROUNDS: tl.constexpr,
     KVH: tl.constexpr,
     MAXB: tl.constexpr,
-    WB: tl.constexpr,
     S: tl.constexpr,
     DH: tl.constexpr,
 ):
@@ -317,10 +340,13 @@ def attn(
     [ROUNDS][NQT][QT] (q_bfp), KV records [KVH][MAXB][REC] (kv_rec_bfp), O
     [ROUNDS][NQT][DH/8][LQ/8][8][8] bf16. 2 nk2 K blocks from block k0, kvn
     = 2 nk2 REC bytes of each KV head's records (both from the host); the
-    chunk's first q block q0. WB: the window in blocks. DH: the head dim, one of
-    DHS."""
+    chunk's first q block q0, the window wb in blocks (a run-time value, as
+    mlir-air's RTP, so that ops of two windows share the cores). DH: the head
+    dim, one of DHS."""
     REC: tl.constexpr = 2 * LK * DH * 9 // 8  # bytes of one K block's record
-    air.backend(stack_size=8192)
+    # at head dim 256 the buffers leave the cores' stack the 2.6 KB of L1
+    # attn_bfp16.cc's has (aiecc checks that the code fits in it)
+    air.backend(stack_size=8192 if DH <= 128 else 2624)
     air.Channel("a0QIn", size=[1])
     air.Channel("a0Q2L1", size=[NQT])
     air.Channel("a0KVIn", size=[1])
@@ -335,10 +361,10 @@ def attn(
     air.Channel("a1GpOut", size=[1])
     for wave in range(1):
         _group(
-            Q0, KV0, O0, nk2, kvn, q0, k0, "a0", 0, ROUNDS, KVH, MAXB * REC, WB, S,
+            Q0, KV0, O0, nk2, kvn, q0, k0, wb, "a0", 0, ROUNDS, KVH, MAXB * REC, S,
             DH,
         )
         _group(
-            Q1, KV1, O1, nk2, kvn, q0, k0, "a1", 7, ROUNDS, KVH, MAXB * REC, WB, S,
+            Q1, KV1, O1, nk2, kvn, q0, k0, wb, "a1", 7, ROUNDS, KVH, MAXB * REC, S,
             DH,
         )

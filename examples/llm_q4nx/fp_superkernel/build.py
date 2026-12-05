@@ -5,13 +5,13 @@ shape, unpaired and paired) and attention (`attention.py`), each lowered to
 AIR as a superkernel, linked into one device and compiled once.
 
 An op is named as `prefill.Prefill` launches it: `g_{k}_{n}_{act}_{wq}_{p}`
-for a GEMM of K = k, N = n (padded), SiLU act, int4 (wq 1) or bf16 weights,
-paired p; "a" for attention.
+for a GEMM of K = k, N = n (padded), activation act, int4 (wq 1) or bf16 weights,
+paired p; "a" (or a sliding-window model's "f" and "s") for attention.
 
 `fused_prefill` builds it once per digest of what it is made from (the
 model, these sources, the toolchain) into the prefill cache.
 
-    python -m fp_superkernel.build OUT
+    python -m fp_superkernel.build OUT [MODEL_KEY]
 """
 
 import json
@@ -45,7 +45,7 @@ STACK = 4096
 
 def gemm_shapes(desc):
     """(k, n, act, wq) of every GEMM the model runs: per layer qkv, o, gate
-    (SiLU), up and down with int4 weights; the LM head in slices, bf16 (the
+    (the activation), up and down with int4 weights; the LM head in slices, bf16 (the
     embedding) if tied, else int4."""
     from air_examples.llms.shared.fused_prefill import device as D
 
@@ -96,23 +96,27 @@ def build(out, desc):
     dev = FusedDevice("dev", proj)
     u8, bf = torch.uint8, torch.bfloat16
     cfg = AM.spec(desc).CFG
-    groups = D.attn_ops(cfg)["a"]
-    g = cfg.attn[groups[0]]
-    # what attention.py is written for: two groups of heads of one of its
-    # head dims, blocks of LK keys
-    if len(groups) != 2 or g.dh not in A.DHS or g.lkp != A.LK.value:
-        raise ValueError(f"attention.py does not fit {len(groups)} groups of {g}")
-    args = (*[torch.empty(1, dtype=t) for t in (u8, u8, bf) * 2], 1, 1, 1, 1)
-    kw = dict(
-        ROUNDS=desc.heads // len(groups),
-        KVH=g.kv_heads,
-        MAXB=g.max_blocks,
-        WB=(1 << 20) // g.lkp,
-        S=ATTN_S,
-        DH=g.dh,
-        enable_fp_fusion=False,
-    )
-    dev.add_air("a", _air(A.attn, args, kw, os.path.join(proj, "a")))
+    if cfg.act not in ("silu", "gelu"):
+        raise ValueError(f"gemm.py has no {cfg.act} drain")
+    # an attention op per entry of mlir-air's op table: "a", or a sliding
+    # window model's full ("f") and sliding ("s") ops, which differ only in
+    # the window, a run-time value (prefill.py's attn_start passes it)
+    for op, groups in D.attn_ops(cfg).items():
+        g = cfg.attn[groups[0]]
+        # what attention.py is written for: two groups of heads of one of
+        # its head dims, blocks of LK keys
+        if len(groups) != 2 or g.dh not in A.DHS or g.lkp != A.LK.value:
+            raise ValueError(f"attention.py does not fit {len(groups)} groups of {g}")
+        args = (*[torch.empty(1, dtype=t) for t in (u8, u8, bf) * 2], 1, 1, 1, 1, 1)
+        kw = dict(
+            ROUNDS=desc.heads // len(groups),
+            KVH=g.kv_heads,
+            MAXB=g.max_blocks,
+            S=ATTN_S,
+            DH=g.dh,
+            enable_fp_fusion=False,
+        )
+        dev.add_air(op, _air(A.attn, args, kw, os.path.join(proj, op)))
     for k, n, act, wq in gemm_shapes(desc):
         npd, ks = P.n_pad(n), D.k_pad(k) // D.TK
         for p in (0, 1):
@@ -123,11 +127,20 @@ def build(out, desc):
                 torch.empty(1, dtype=bf),
                 *([1] * 9),
             )
-            kw = dict(R=npd // D.NR, KS=ks, S=GEMM_S, P=p + 1, WQ=wq)
+            kw = dict(
+                R=npd // D.NR,
+                KS=ks,
+                S=GEMM_S,
+                P=p + 1,
+                WQ=wq,
+                GELU=int(cfg.act == "gelu"),
+            )
             dev.add_air(name, _air(G.gemm, args, kw, os.path.join(proj, name)))
     with TB.toolchain_env():
         dev.compile(
-            runtime_loop_tiling_sizes=(), extra_args=AIRCC_ARGS, stack_size=STACK
+            runtime_loop_tiling_sizes=(),
+            extra_args=AIRCC_ARGS,
+            stack_size=STACK,
         )
     dev.save(out)
     with open(os.path.join(out, "manifest.json"), "w") as f:
@@ -168,7 +181,8 @@ def main():
     from air_examples.llms.shared.fused_prefill import models as AM
 
     os.environ.setdefault("AMD_TRITON_NPU_TARGET", "npu2")
-    build(sys.argv[1], AM.MODELS["llama32_1b_q4nx"])
+    key = sys.argv[2] if len(sys.argv) > 2 else "llama32_1b_q4nx"
+    build(sys.argv[1], AM.MODELS[key])
 
 
 if __name__ == "__main__":

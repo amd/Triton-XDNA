@@ -295,15 +295,27 @@ def _rms_tile(X, W, eps, D, N: tl.constexpr, TM: tl.constexpr, TK: tl.constexpr)
 
 @triton.jit
 def _add_rms_tile(
-    X, C, ldc, W, eps, D,
+    X, C, ldc, P, W, eps, D,
     N: tl.constexpr, TM: tl.constexpr, TK: tl.constexpr, HAS_W: tl.constexpr,
+    HAS_POST: tl.constexpr,
 ):  # fmt: skip
-    # post NULL, scale 1: x += c; then, with w, dst = bf16(rms(x) * w)
+    # scale 1: x += c, or with post x += rms(c) * post (Gemma's norm after a
+    # sublayer); then, with w, dst = bf16(rms(x) * w)
     r = tl.program_id(0)
     ln = tl.arange(0, 16)
+    pinv = 1.0
+    if HAS_POST:
+        pacc = tl.zeros((16,), tl.float32)
+        for j in range(0, N, 16):
+            cv = _bf2f(tl.load(C + r * ldc + j + ln))
+            pacc += cv * cv
+        pinv = _inv_rms(_lanes_sum(pacc), eps, N)
     acc = tl.zeros((16,), tl.float32)
     for j in range(0, N, 16):
-        a = tl.load(X + r * N + j + ln) + _bf2f(tl.load(C + r * ldc + j + ln))
+        cv = _bf2f(tl.load(C + r * ldc + j + ln))
+        if HAS_POST:
+            cv = cv * pinv * tl.load(P + j + ln)
+        a = tl.load(X + r * N + j + ln) + cv
         tl.store(X + r * N + j + ln, a)
         acc += a * a
     if HAS_W:
@@ -491,16 +503,18 @@ def rms_tile(x, w, eps, dst, tm, tk):
 
 
 def add_rms_tile(x, c, t, post, eps, w, dst, tm, tk, scale=1.0):
-    """x[:t] += c (c bf16 [R, ld]), in place; then dst (A) = bf16(rms(x) *
-    w) if w is given. Only hostops' Llama case: no post norm, scale 1."""
-    assert post is None and scale == 1.0
+    """x[:t] += post ? rms(c) * post : c (c bf16 [R, ld]), in place; then dst
+    (A) = bf16(rms(x) * w) if w is given. hostops' add_rms_tile at scale 1."""
+    assert scale == 1.0
     assert x.dtype == np.float32 and x.flags.c_contiguous
     n = x.shape[1]
     a = None if dst is None else _bf16_tiles(dst, tm, tk)
     if t:
         launch(_add_rms_tile, (t,), Ptr(x), Ptr(c.view(np.uint16)), c.shape[1],
+            Ptr(_f32(post) if post is not None else x),
             Ptr(_f32(w) if w is not None else x), eps, Ptr(a if a is not None else x),
-            N=n, TM=tm, TK=tk, HAS_W=w is not None)  # fmt: skip
+            N=n, TM=tm, TK=tk, HAS_W=w is not None,
+            HAS_POST=post is not None)  # fmt: skip
     if a is not None:
         tiles_bfp(a, t, dst)
 

@@ -45,6 +45,7 @@ TRITON_FUSED_DENSE = (
     "phi4_mini_q4nx",
     "qwen3_4b_q4nx",
     "qwen3_8b_q4nx",
+    "gemma3_4b_q4nx",
 )
 
 
@@ -926,7 +927,9 @@ def build_parser(doc, backends=("cpu", "npu", "hetero")):
         "one-device chunked NPU prefill (tl.extra.npu.fused_prefill), handing "
         "its KV to the decode the way the Triton prefill does; --backend, "
         "--ops and --profile do not apply to it and are refused. "
-        "triton-fused (Gemma4, Llama-3.2-1B): a one-device chunked prefill "
+        "triton-fused (Gemma4, and the dense models mlir-air's fused prefill "
+        "runs: Llama-3.2-1B/3B, Llama-3.1-8B, Phi-4-mini, Qwen3-4B/8B, "
+        "Gemma3-4B): a one-device chunked prefill "
         "whose ops all come from Triton (gemma4_triton_fused, "
         "fp_superkernel), run by Triton-XDNA "
         "with its host math as Triton kernels on the CPU. igpu: the "

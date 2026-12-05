@@ -8,7 +8,8 @@ run-time values, so one compiled op serves each shape's modes.
 
 The cores' compute is plain Triton: A's tile read from its bfp16 L1 buffer
 (`air.bfp16`), an int4 packet dequantized in f32, `tl.dot`, the accumulator
-stored as bf16 in 8x8 block order."""
+stored as bf16 in 8x8 block order, through the model's activation (SiLU, or
+Gemma's GELU) where the op asks for it."""
 
 import triton
 import triton.language as tl
@@ -52,6 +53,41 @@ def _silu(acc):
     # compares are)
     sig = tl.where(g < tl.zeros_like(g), e * sp, sp)
     return g * sig
+
+
+# the fused prefill's GELU drain constants (f32_to_bf16_gelu_mn), as bf16
+GELU_C = tl.constexpr(_c(0.7978845608))
+GELU_B = tl.constexpr(_c(0.044715))
+
+
+@triton.jit
+def _gelu(acc):
+    # GELU (tanh form) as the fused prefill's drain computes it: every step
+    # a bf16 vector op, rounding to bf16, the tanh on the bf16 argument in f32
+    bf = tl.bfloat16
+    g = acc.to(bf)
+    g2 = g * g
+    g3 = g2 * g
+    # beta g^3 rounded to bf16 before the add, as the kernel's: the select
+    # (the same value either way: a NaN g3 makes the product NaN too) keeps
+    # the GEMM's fp fusion, which its dequant needs, from fusing the two
+    bg3 = tl.where(g3 != g3, g3, GELU_B * g3)
+    poly = g + bg3
+    # tanh of inner rounded to bf16, as the kernel's: an f32 of a bf16
+    # product folds to the unrounded product (which the cores' tanh then
+    # truncates), so the product goes through a select first (the same value
+    # either way)
+    inner = tl.where(poly != poly, poly, GELU_C * poly)
+    tv = tl.extra.cuda.libdevice.tanh(inner.to(tl.float32)).to(bf)
+    return (0.5 * g) * (tv + 1.0)
+
+
+@triton.jit
+def _act(acc, GELU: tl.constexpr):
+    if GELU:
+        return _gelu(acc)
+    else:
+        return _silu(acc)
 
 
 @triton.jit
@@ -123,11 +159,12 @@ def _blocks(cb, x):
 
 
 @triton.jit
-def gemm_core(nr, kq, kp, kb, kbp, actp, plain, actp2, plain2):
+def gemm_core(nr, kq, kp, kb, kbp, actp, plain, actp2, plain2, GELU: tl.constexpr):
     """A core of every GEMM the device runs: per round, the K loop of the
     op's mode (the others run no trip: int4 kq or paired kp, bf16 weights kb
     or paired kbp), then its C tile (and the second chunk's when paired) out
-    as bf16, through SiLU when actp or actp2."""
+    as bf16, through the model's activation (SiLU, or GELU with GELU) when
+    actp or actp2."""
     col = air.herd_id(0)
     row = air.herd_id(1)
     a0 = air.alloc([4608], tl.int8, memory_space=air.L1)
@@ -215,13 +252,13 @@ def gemm_core(nr, kq, kp, kb, kbp, actp, plain, actp2, plain2):
             acc = tl.dot(_half(A2, 1), tl.trans(_packet(B1)), acc)
             acc2 = tl.dot(_half(A3, 1), tl.trans(_packet(B1)), acc2)
         for t in range(actp):
-            _blocks(cb, _silu(acc))
+            _blocks(cb, _act(acc, GELU))
             air.ChannelPut("gC2L2", cb, indices=[col, row], sizes=[2048])
         for t in range(plain):
             _blocks(cb, acc.to(tl.bfloat16))
             air.ChannelPut("gC2L2", cb, indices=[col, row], sizes=[2048])
         for t in range(actp2):
-            _blocks(cb, _silu(acc2))
+            _blocks(cb, _act(acc2, GELU))
             air.ChannelPut("gC2L2", cb, indices=[col, row], sizes=[2048])
         for t in range(plain2):
             _blocks(cb, acc2.to(tl.bfloat16))
@@ -259,6 +296,7 @@ def gemm(
     S: tl.constexpr,
     P: tl.constexpr = 1,
     WQ: tl.constexpr = 1,
+    GELU: tl.constexpr = 0,
 ):
     """C [P 128, R 384] bf16 = A [P 128, KS 128] (bfp16 tiles [4][KS][P][4608])
     times the packets W [R 6][KS][5120] (int4, WQ = 1) or [R 6][KS 2][5120]
@@ -310,7 +348,7 @@ def gemm(
             air.ChannelPut("gB2L1", tb1, indices=[c, 0], offsets=[0], sizes=[5120])
         air.herd(
             gemm_core,
-            (nr, kq, kp, kb, kbp, actp, plain, actp2, plain2),
+            (nr, kq, kp, kb, kbp, actp, plain, actp2, plain2, GELU),
             (6, 4),
             S,
             name="gemm",
