@@ -108,9 +108,7 @@ class Prefill:
             bfp_rows, P.H.bfp_rows = P.H.bfp_rows, H.bfp_rows
             try:
                 for i, (n0, n1) in enumerate(self.lm):
-                    self.gemm_site(
-                        f"lm.{i}", e.d, n1 - n0, P.pack_bf16(emb[n0:n1]), 0
-                    )
+                    self.gemm_site(f"lm.{i}", e.d, n1 - n0, P.pack_bf16(emb[n0:n1]), 0)
             finally:
                 P.H.bfp_rows = bfp_rows
         else:

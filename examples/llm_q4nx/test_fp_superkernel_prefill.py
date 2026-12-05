@@ -235,7 +235,10 @@ def ops_agree(e, tag):
             g = cfg.attn[D.attn_ops(cfg)[name][0]]
             win = (cfg.windows or {}).get(name) or D.NO_WINDOW
             rt = dict(zip(ints, rt))
-            ok = rt["wb"] == win // g.lkp and rt["kvn"] == 2 * rt["nk2"] * D.kv_rec(g) * 2
+            ok = (
+                rt["wb"] == win // g.lkp
+                and rt["kvn"] == 2 * rt["nk2"] * D.kv_rec(g) * 2
+            )
             if not ok:
                 check(f"{name} ints", False, str(rt))
                 return

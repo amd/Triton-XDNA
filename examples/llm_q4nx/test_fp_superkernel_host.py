@@ -142,8 +142,7 @@ def f32_ops():
                     * (1.0 / 10000 ** (np.arange(0, rot, 2) / rot))[None]
                 )
                 cs, sn = (
-                    f(ang).astype(bfloat16).astype(np.float32)
-                    for f in (np.cos, np.sin)
+                    f(ang).astype(bfloat16).astype(np.float32) for f in (np.cos, np.sin)
                 )
                 qs, ks = (hq, M, dh), (t, dk)
                 for nm, c0, nh, rope, norm, hs, rs, shape in (

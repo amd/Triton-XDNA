@@ -219,9 +219,7 @@ def attn_core(nk2, qb0, kb0, nr, wb, G: tl.constexpr, DH: tl.constexpr):
     QT: tl.constexpr = LQ * DH * 9 // 8  # bytes of a core's q tile, bfp16
     KT: tl.constexpr = LK * DH * 9 // 8  # bytes of a K (or V) block, bfp16
     OT: tl.constexpr = LQ * DH  # bf16 elements of a core's output tile
-    SCALE: tl.constexpr = (
-        SCALE64 if DH == 64 else SCALE128 if DH == 128 else SCALE256
-    )
+    SCALE: tl.constexpr = SCALE64 if DH == 64 else SCALE128 if DH == 128 else SCALE256
     tx = air.herd_id(0)
     ty = air.herd_id(1)
     qbuf = air.alloc([QT], tl.int8, memory_space=air.L1)
@@ -361,10 +359,36 @@ def attn(
     air.Channel("a1GpOut", size=[1])
     for wave in range(1):
         _group(
-            Q0, KV0, O0, nk2, kvn, q0, k0, wb, "a0", 0, ROUNDS, KVH, MAXB * REC, S,
+            Q0,
+            KV0,
+            O0,
+            nk2,
+            kvn,
+            q0,
+            k0,
+            wb,
+            "a0",
+            0,
+            ROUNDS,
+            KVH,
+            MAXB * REC,
+            S,
             DH,
         )
         _group(
-            Q1, KV1, O1, nk2, kvn, q0, k0, wb, "a1", 7, ROUNDS, KVH, MAXB * REC, S,
+            Q1,
+            KV1,
+            O1,
+            nk2,
+            kvn,
+            q0,
+            k0,
+            wb,
+            "a1",
+            7,
+            ROUNDS,
+            KVH,
+            MAXB * REC,
+            S,
             DH,
         )
