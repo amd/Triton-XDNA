@@ -357,6 +357,16 @@ def test_prebuilt_op_called_as_its_kernel():
         prog.find(kern, dict(values, R=4), (1, 1, 1))
         raise AssertionError("an op built for R 8 ran for R 4")
 
+    # a constexpr passed in its place among the arguments is bound, not taken
+    # for a run-time int
+    kern = _kernel("A", "R", "C", "n", constexpr=("R",))
+    kern.fn = gemm
+    dev.add_air("h", _op(3), call=(kern, (buf("uint8"), 8, buf("bfloat16"), 4), {}, ()))
+    sig = dev.signatures["h"]
+    assert sig["slots"] == {"A": 0, "C": 1}, sig
+    assert sig["runtime"] == ["n"], sig
+    assert sig["bound"] == {"R": 8}, sig
+
 
 LINKED = """
 func.func private @kern(memref<4xf32>)

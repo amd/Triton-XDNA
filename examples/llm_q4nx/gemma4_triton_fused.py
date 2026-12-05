@@ -133,8 +133,11 @@ def _model():
 def fingerprint():
     """Digest of what the devices are made from; see
     `triton_fused_build.fingerprint`."""
+    from air_examples.llms.shared.fused_prefill import device as D
+
     params = [_model(), FB.AIRCC_ARGS, FB.STACK, LM_AIRCC_ARGS]
-    return TB.fingerprint(params, _SOURCES)
+    # mlir-air's device and packing, which set the ops' shapes
+    return TB.fingerprint(params, _SOURCES, [Path(D.__file__).parent])
 
 
 def build_lm(out):

@@ -99,8 +99,11 @@ class FusedDevice:
         self.ops.append((name, None, air_text))
         if call:
             kernel, args, constexprs, written = call
+            values = dict(zip((p.name for p in kernel.params), args))
             plain = [p.name for p in kernel.params if not p.is_constexpr]
-            ints = [n for n, a in zip(plain, args) if not hasattr(a, "data_ptr")]
+            ints = [
+                n for n in plain if n in values and not hasattr(values[n], "data_ptr")
+            ]
             self.signatures[name] = _signature(
                 kernel, (1, 1, 1), args, constexprs, 0, ints, [True] * len(plain),
                 sorted(written),
