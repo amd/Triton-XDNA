@@ -45,7 +45,8 @@ STACK = 4096
 
 def gemm_shapes(desc):
     """(k, n, act, wq) of every GEMM the model runs: per layer qkv, o, gate
-    (SiLU), up and down with int4 weights; the LM head in bf16 slices."""
+    (SiLU), up and down with int4 weights; the LM head in slices, bf16 (the
+    embedding) if tied, else int4."""
     from air_examples.llms.shared.fused_prefill import device as D
 
     e = desc
@@ -57,7 +58,7 @@ def gemm_shapes(desc):
         (e.d, e.inter, 0, 1),
         (e.inter, e.d, 0, 1),
     ]
-    shapes += [(e.d, n1 - n0, 0, 0) for n0, n1 in D.n_split(e.vocab)]
+    shapes += [(e.d, n1 - n0, 0, int(not e.tied)) for n0, n1 in D.n_split(e.vocab)]
     return list(dict.fromkeys(shapes))
 
 
@@ -97,9 +98,9 @@ def build(out, desc):
     cfg = AM.spec(desc).CFG
     groups = D.attn_ops(cfg)["a"]
     g = cfg.attn[groups[0]]
-    # what attention.py is written for: two groups of heads of DH, blocks
-    # of LK keys
-    if (len(groups), g.dh, g.lkp) != (2, A.DH.value, A.LK.value):
+    # what attention.py is written for: two groups of heads of one of its
+    # head dims, blocks of LK keys
+    if len(groups) != 2 or g.dh not in A.DHS or g.lkp != A.LK.value:
         raise ValueError(f"attention.py does not fit {len(groups)} groups of {g}")
     args = (*[torch.empty(1, dtype=t) for t in (u8, u8, bf) * 2], 1, 1, 1, 1)
     kw = dict(
@@ -108,6 +109,7 @@ def build(out, desc):
         MAXB=g.max_blocks,
         WB=(1 << 20) // g.lkp,
         S=ATTN_S,
+        DH=g.dh,
         enable_fp_fusion=False,
     )
     dev.add_air("a", _air(A.attn, args, kw, os.path.join(proj, "a")))

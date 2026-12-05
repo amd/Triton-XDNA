@@ -6,33 +6,43 @@ cores at (col, 2), q tiles and KV records (bfp16, `host.q_bfp` /
 `host.kv_rec_bfp`) relayed through the column's memtile, the output back in
 the cores' 8x8 tile order.
 
-The cores' compute is plain Triton, `attn_bfp16.cc`'s arithmetic (DH 64, LK
-32, eight lanes of row sums, causal): q, K and V read from their bfp16
+The cores' compute is plain Triton, `attn_bfp16.cc`'s arithmetic (DH 64 or
+128, LK 32, eight lanes of row sums, causal): q, K and V read from their bfp16
 buffers (`air.bfp16`), S = q K^T, the mask, the online softmax in bf16, the
 row sums as P times a block of ones and o += P V as products of bfp16
 values."""
 
+import numpy as np
 import triton
 import triton.language as tl
 from ml_dtypes import bfloat16
 from triton.language.extra import air
 from triton.language.extra.air import bfp16
 
-DH, LK, NQT = tl.constexpr(64), tl.constexpr(32), tl.constexpr(4)
+LK, NQT = tl.constexpr(32), tl.constexpr(4)
 LQ = LK
-QT = tl.constexpr(LQ.value * DH.value * 9 // 8)  # bytes of a core's q tile, bfp16
-KT = tl.constexpr(LK.value * DH.value * 9 // 8)  # bytes of a K (or V) block, bfp16
-OT = tl.constexpr(LQ.value * DH.value)  # bf16 elements of a core's output tile
-REC = tl.constexpr(2 * KT.value)  # bytes of one K block's record (K, then V)
-# attn_bfp16.cc's constants as its bf16 casts round them
-SCALE = tl.constexpr(float(bfloat16(1.4426950408889634 / 8.0)))
+#: the head dims the cores' arithmetic is written for (eight lanes of row sums)
+DHS = (64, 128)
 LOWEST = tl.constexpr(-3.3895313892515355e38)
 ML_SUMS = tl.constexpr(64)  # floats of ml before the running sums
 MLB = tl.constexpr((ML_SUMS.value + LQ.value * 8) * 4)  # bytes of ml
 
 
+def scale(dh):
+    """attn_bfp16.cc's SCALE at head dim dh, log2(e) / sqrt(dh) in f32, as its
+    bf16 cast rounds it."""
+    sq = {64: 8.0, 128: 11.313708498984761}[dh]
+    return float(bfloat16(np.float32(np.float32(1.4426950408889634) / np.float32(sq))))
+
+
+# chosen in the cores by DH rather than passed: a float constexpr would put
+# its "." in the herd function's specialized name, which the superkernel
+# compiler reads as \w+
+SCALE64, SCALE128 = tl.constexpr(scale(64)), tl.constexpr(scale(128))
+
+
 @triton.jit
-def _attn_init(o, M, L):
+def _attn_init(o, M, L, DH: tl.constexpr):
     """attn_bfp16.cc attn_init: o zero, the running maxima LOWEST, the sums 0."""
     r = tl.arange(0, LQ * DH)
     tl.store(o + r, tl.zeros((LQ * DH,), tl.bfloat16))
@@ -61,13 +71,13 @@ def _keep(lo, span, nk, mq):
 
 
 @triton.jit
-def _exp2_scaled(x, m):
+def _exp2_scaled(x, m, SCALE: tl.constexpr):
     """attn_bfp16.cc exp2_scaled: 2^((x - m) SCALE), x - m in bf16."""
     return tl.exp2((x - m[:, None]).to(tl.float32) * SCALE).to(tl.bfloat16)
 
 
 @triton.jit
-def _attn_blk(Q, K, VT, o, M, L, qb, kb, w):
+def _attn_blk(Q, K, VT, o, M, L, qb, kb, w, DH: tl.constexpr, SCALE: tl.constexpr):
     """attn_bfp16.cc attn_blk (LK 32: four key blocks): one K block, per
     8-row block of queries S = q K^T, the causal or window mask, the online
     softmax and o += P V, block by block as the kernel's registers hold them.
@@ -119,10 +129,10 @@ def _attn_blk(Q, K, VT, o, M, L, qb, kb, w):
             )
             c = tl.exp2((m_old - m_new).to(tl.float32) * SCALE).to(tl.bfloat16)
             tl.store(M + rq, m_new)
-            p0 = _exp2_scaled(b0, m_new)
-            p1 = _exp2_scaled(b1, m_new)
-            p2 = _exp2_scaled(b2, m_new)
-            p3 = _exp2_scaled(b3, m_new)
+            p0 = _exp2_scaled(b0, m_new, SCALE)
+            p1 = _exp2_scaled(b1, m_new, SCALE)
+            p2 = _exp2_scaled(b2, m_new, SCALE)
+            p3 = _exp2_scaled(b3, m_new, SCALE)
             z = tl.zeros((8, 8), tl.bfloat16)
             p0 = tl.where(k0, p0, z)
             p1 = tl.where(k1, p1, z)
@@ -170,7 +180,7 @@ def _attn_blk(Q, K, VT, o, M, L, qb, kb, w):
 
 
 @triton.jit
-def _attn_fin(o, L):
+def _attn_fin(o, L, DH: tl.constexpr):
     """attn_bfp16.cc attn_fin: o scaled by 1/l, each row by its sum's inverse."""
     r8 = tl.arange(0, 8)
     for mq in range(LQ // 8):
@@ -185,9 +195,13 @@ def _attn_fin(o, L):
 
 
 @triton.jit
-def attn_core(nk2, qb0, kb0, nr, wb, G: tl.constexpr):
+def attn_core(nk2, qb0, kb0, nr, wb, G: tl.constexpr, DH: tl.constexpr):
     """A core of attention group G: per round (a head) its q tile, then nk2
     pairs of K blocks, then its output tile."""
+    QT: tl.constexpr = LQ * DH * 9 // 8  # bytes of a core's q tile, bfp16
+    KT: tl.constexpr = LK * DH * 9 // 8  # bytes of a K (or V) block, bfp16
+    OT: tl.constexpr = LQ * DH  # bf16 elements of a core's output tile
+    SCALE: tl.constexpr = SCALE64 if DH == 64 else SCALE128
     tx = air.herd_id(0)
     ty = air.herd_id(1)
     qbuf = air.alloc([QT], tl.int8, memory_space=air.L1)
@@ -208,17 +222,17 @@ def attn_core(nk2, qb0, kb0, nr, wb, G: tl.constexpr):
     V0 = bfp16(v0, "rows", tl.float32)
     V1 = bfp16(v1, "rows", tl.float32)
     for r in range(nr):
-        _attn_init(gp, M, L)
+        _attn_init(gp, M, L, DH)
         qb = qb0 + ty
         air.ChannelGet(G + "Q2L1", qbuf, indices=[ty], sizes=[QT])
         for blk in range(nk2):
             air.ChannelGet(G + "KV2L1", k0, indices=[tx, ty], sizes=[KT])
             air.ChannelGet(G + "KV2L1", v0, indices=[tx, ty], sizes=[KT])
-            _attn_blk(Q, K0, V0, gp, M, L, qb, kb0 + blk * 2, wb)
+            _attn_blk(Q, K0, V0, gp, M, L, qb, kb0 + blk * 2, wb, DH, SCALE)
             air.ChannelGet(G + "KV2L1", k1, indices=[tx, ty], sizes=[KT])
             air.ChannelGet(G + "KV2L1", v1, indices=[tx, ty], sizes=[KT])
-            _attn_blk(Q, K1, V1, gp, M, L, qb, kb0 + blk * 2 + 1, wb)
-        _attn_fin(gp, L)
+            _attn_blk(Q, K1, V1, gp, M, L, qb, kb0 + blk * 2 + 1, wb, DH, SCALE)
+        _attn_fin(gp, L, DH)
         air.ChannelPut(G + "Gp2L2", gp, indices=[ty], sizes=[OT])
 
 
@@ -238,7 +252,11 @@ def _group(
     SPAN: tl.constexpr,
     WB: tl.constexpr,
     S: tl.constexpr,
+    DH: tl.constexpr,
 ):
+    QT: tl.constexpr = LQ * DH * 9 // 8
+    KT: tl.constexpr = LK * DH * 9 // 8
+    OT: tl.constexpr = LQ * DH
     # host: the q tiles, each KV head's records for its rounds, the output
     air.ChannelPut(G + "QIn", Q, indices=[0], offsets=[0], sizes=[ROUNDS * NQT * QT])
     air.ChannelPut(
@@ -262,7 +280,7 @@ def _group(
     air.ChannelPut(G + "KV2L1", vl2, indices=[0, 0], offsets=[0], sizes=[KT])
     air.herd(
         attn_core,
-        (nk2, q0, k0, ROUNDS, WB, G),
+        (nk2, q0, k0, ROUNDS, WB, G, DH),
         (1, NQT),
         S,
         name=G + "attn",
@@ -292,13 +310,16 @@ def attn(
     MAXB: tl.constexpr,
     WB: tl.constexpr,
     S: tl.constexpr,
+    DH: tl.constexpr,
 ):
     """Attention for one chunk of 128 queries, groups a0 (column 0) and a1
     (column 7) of ROUNDS heads each, KVH KV heads a group: Q bfp16 tiles
     [ROUNDS][NQT][QT] (q_bfp), KV records [KVH][MAXB][REC] (kv_rec_bfp), O
     [ROUNDS][NQT][DH/8][LQ/8][8][8] bf16. 2 nk2 K blocks from block k0, kvn
     = 2 nk2 REC bytes of each KV head's records (both from the host); the
-    chunk's first q block q0. WB: the window in blocks."""
+    chunk's first q block q0. WB: the window in blocks. DH: the head dim, one of
+    DHS."""
+    REC: tl.constexpr = 2 * LK * DH * 9 // 8  # bytes of one K block's record
     air.backend(stack_size=8192)
     air.Channel("a0QIn", size=[1])
     air.Channel("a0Q2L1", size=[NQT])
@@ -313,5 +334,11 @@ def attn(
     air.Channel("a1Gp2L2", size=[NQT])
     air.Channel("a1GpOut", size=[1])
     for wave in range(1):
-        _group(Q0, KV0, O0, nk2, kvn, q0, k0, "a0", 0, ROUNDS, KVH, MAXB * REC, WB, S)
-        _group(Q1, KV1, O1, nk2, kvn, q0, k0, "a1", 7, ROUNDS, KVH, MAXB * REC, WB, S)
+        _group(
+            Q0, KV0, O0, nk2, kvn, q0, k0, "a0", 0, ROUNDS, KVH, MAXB * REC, WB, S,
+            DH,
+        )
+        _group(
+            Q1, KV1, O1, nk2, kvn, q0, k0, "a1", 7, ROUNDS, KVH, MAXB * REC, WB, S,
+            DH,
+        )
