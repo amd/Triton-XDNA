@@ -16,12 +16,16 @@
                   or -Xllc each, commas kept
   call buffers    a buffer only a call reads stays, with the call, through the
                   herds' rewrites; one nothing reads goes
+  write through   a core's vector writes into its own buffer through a view
+                  of it name the buffer, at the view's offset, so that AIR
+                  orders them before the transfers that send the buffer
 
 Needs no NPU.
 
     python3 scripts/test_superkernel_lowering.py
 """
 
+import os
 import sys
 import threading
 
@@ -271,6 +275,96 @@ def tool_args():
         == [f"-Xopt={gep}", "-Xopt=-b", "-Xllc=--c"],
         "tool args: one -Xopt/-Xllc each, in order, commas kept",
     )
+    trace = dict(trace_size=8192, trace_offset=64, trace_tiles=["0:2", "3:5"])
+    args = SJ._aircc_options({k: L._backend_text(k, v) for k, v in trace.items()})
+    check(
+        args["extra_args"]
+        == ("--trace-size=8192", "--trace-offset=64", "--trace-tiles=0:2,3:5"),
+        "trace: the tiles go to aircc's --trace-tiles after the size",
+    )
+    args = SJ._aircc_options({"trace_tiles": "0:2"})["extra_args"]
+    check(args == (), "trace: no tiles without a trace size")
+
+
+def elf_parameters():
+    """An ELF superkernel's run-time scalars reach its scratchpad as AIR's
+    XRTBackend writes them: a core's parameter from the sequence argument
+    air_params.txt names, a transfer offset's from its name; the scalars
+    being the sequence's arguments after its buffers."""
+    import tempfile
+
+    from air.backend.xrt import _HostSide
+    from triton.backends.amd_triton_npu.npu_runner import ElfDevice
+
+    with tempfile.TemporaryDirectory() as d:
+        host = os.path.join(d, "air_project", "host")
+        os.makedirs(host)
+        with open(os.path.join(host, "air_params.txt"), "w") as f:
+            f.write("__air_param_lm_0 4 1 0\n")
+        params = os.path.join(d, "params.txt")
+        off = "__air_param_argoff_5_x64_m8"
+        with open(params, "w") as f:
+            f.write(f"2 2\n__air_param_lm_0 0 i32 core - -\n{off} 1 i32 addr 0 99\n")
+            f.write(f"0\n1\nmain:k 2 __air_param_lm_0 {off}\n")
+        dev = object.__new__(ElfDevice)
+        dev.nargs, dev.host, dev.params = 4, _HostSide(host), params
+        check(
+            dev.parameters((3, 2)) == [("__air_param_lm_0", 3), (off, 2 * 64 - 8)],
+            "elf: each parameter from its scalar, scaled and offset",
+        )
+        elf_scratchpad(params, off)
+
+
+def elf_scratchpad(params, off):
+    """npu_runner's params.txt reader and the scratchpad it writes through
+    pyxrt (as mlir-aie's ParameterScratchpad encodes it): a core parameter
+    shifted left by 2, an addr one as is and checked against its range; a
+    command's scratchpad holds only its parameters."""
+    import numpy as np
+    from triton.backends.amd_triton_npu.npu_runner import Scratchpad, parse_params
+
+    p, cmds = parse_params(params)
+    check(
+        p == {"__air_param_lm_0": (0, "core", None), off: (1, "addr", (0, 99))}
+        and cmds == {"main:k": ["__air_param_lm_0", off]},
+        "elf: params.txt's parameters and each command's",
+    )
+
+    class Bo:
+        def __init__(self):
+            self.words, self.synced = np.zeros(4, np.uint32), 0
+
+        def map(self):
+            return self.words
+
+        def sync(self, _):
+            self.synced += 1
+
+    class Run:
+        bo = Bo()
+
+        def get_ctrl_scratchpad_bo(self):
+            return self.bo
+
+    run = Run()
+    pad = Scratchpad(run, params, "main:k")
+    pad.write("__air_param_lm_0", 3)
+    pad.write(off, 99)
+    pad.sync()
+    check(
+        list(run.bo.words[:2]) == [12, 99] and run.bo.synced == 1,
+        "elf: a core parameter shifted by 2, an addr one as is",
+    )
+    try:
+        pad.write(off, 100)
+        check(False, "elf: an addr parameter past its range is refused")
+    except ValueError:
+        pass
+    try:
+        Scratchpad(run, params, "main:other")
+        check(False, "elf: a command params.txt does not have is refused")
+    except ValueError:
+        pass
 
 
 def call_buffers():
@@ -366,6 +460,55 @@ module {
     )
 
 
+def write_through():
+    text = """
+module {
+  func.func @k(%arg: memref<64xbf16, 2 : i32>, %i: index) {
+    %c1 = arith.constant 1 : index
+    air.herd tile (%tx, %ty) in (%sx=%c1, %sy=%c1) args(%a=%arg, %d=%i) : memref<64xbf16, 2 : i32>, index {
+      %c0 = arith.constant 0 : index
+      %v = arith.constant dense<1.0> : vector<16xbf16>
+      %m = arith.constant dense<true> : vector<16xi1>
+      %y = memref.alloc() : memref<64xbf16, 2 : i32>
+      %s = memref.reinterpret_cast %y to offset: [32], sizes: [16], strides: [1] : memref<64xbf16, 2 : i32> to memref<16xbf16, strided<[1], offset: 32>, 2 : i32>
+      %t = memref.reinterpret_cast %y to offset: [%d], sizes: [16], strides: [1] : memref<64xbf16, 2 : i32> to memref<16xbf16, strided<[1], offset: ?>, 2 : i32>
+      %u = memref.reinterpret_cast %a to offset: [16], sizes: [16], strides: [1] : memref<64xbf16, 2 : i32> to memref<16xbf16, strided<[1], offset: 16>, 2 : i32>
+      %w = memref.reinterpret_cast %y to offset: [0], sizes: [16], strides: [2] : memref<64xbf16, 2 : i32> to memref<16xbf16, strided<[2]>, 2 : i32>
+      vector.transfer_write %v, %s[%c0] {in_bounds = [true]} : vector<16xbf16>, memref<16xbf16, strided<[1], offset: 32>, 2 : i32>
+      vector.transfer_write %v, %t[%c0] {in_bounds = [true]} : vector<16xbf16>, memref<16xbf16, strided<[1], offset: ?>, 2 : i32>
+      vector.transfer_write %v, %s[%c0], %m {in_bounds = [true]} : vector<16xbf16>, memref<16xbf16, strided<[1], offset: 32>, 2 : i32>
+      vector.transfer_write %v, %u[%c0] {in_bounds = [true]} : vector<16xbf16>, memref<16xbf16, strided<[1], offset: 16>, 2 : i32>
+      vector.transfer_write %v, %w[%c0] {in_bounds = [true]} : vector<16xbf16>, memref<16xbf16, strided<[2]>, 2 : i32>
+    }
+    return
+  }
+}
+"""
+    m = Module.parse(text)
+    S._write_through_buffers(m)
+    writes = S._ops_named(herd_of(m), "vector.transfer_write")
+    base = [w for w in writes if w.operands[1].owner.name == "memref.alloc"]
+    check(
+        len(base) == 2,
+        "write through: unmasked writes through unit-stride views of the "
+        "core's buffer write the buffer",
+    )
+    at = [S._linear(w.operands[2]) for w in base]
+    check(
+        at[0] == (32, [])
+        and at[1][0] == 0
+        and len(at[1][1]) == 1
+        and at[1][1][0][1] == 1,
+        "write through: at the view's offset, constant or run-time",
+    )
+    others = [w.operands[1].owner.name for w in writes if w not in base]
+    check(
+        others.count("memref.reinterpret_cast") == 3,
+        "write through: a masked write, a view of a buffer the herd is passed "
+        "and a strided view are left as they are",
+    )
+
+
 def main():
     with Context() as ctx, Location.unknown():
         ctx.allow_unregistered_dialects = True
@@ -374,8 +517,10 @@ def main():
         placement()
         index_casts()
         call_buffers()
+        write_through()
     herd_depth()
     tool_args()
+    elf_parameters()
     if failures:
         print(f"{failures} check(s) failed")
         sys.exit(1)

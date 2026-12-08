@@ -254,7 +254,7 @@ class Superkernel:
         """The func's buffer arguments, in order."""
         return [t for t in self.tensors if not t.onchip]
 
-    def call(self, name, ttir, args, at, herd, schedule, cores):
+    def call(self, name, ttir, args, at, herd, schedule, cores, transfers=None):
         """Add a call to the wave: the kernel `name` with TTIR `ttir` (one
         public function), on `args` (per argument of that function: a Tensor,
         _Wave, _Scalar or number), on the herd `herd` with corner `at`, compiled
@@ -266,8 +266,11 @@ class Superkernel:
         ttshared = _optimize_ttsharedir(ttshared, {})
         ttshared = _allocate_locals(ttshared, args)
         ttshared = _forward_copies(ttshared, args)
+        ttshared = _mark_transfers(ttshared, transfers or {})
         with config_context(transform_tiling_script=schedule):
             m = _ttshared_to_air(ttshared, 1, 1, 1)
+        _lower_transfers(m, transfers or {}, args)
+        _write_through_buffers(m)
         # A kernel that reads its herd ids runs one program a core: its
         # schedule compiles one program. Any other is split over its cores
         # by its schedule.
@@ -294,6 +297,8 @@ class Superkernel:
         if r is None:  # every pointer argument may be read
             r = set(names)
         tensors = [(n, a) for n, a in zip(names, args) if isinstance(a, Tensor)]
+        for t in (transfers or {}).values():
+            (r if t["put"] else w).add(names[t["arg"]])
         written = [a for n, a in tensors if n in w]
         read = [a for n, a in tensors if n in r]
         at = None if at is None else tuple(at)
@@ -418,9 +423,14 @@ class Superkernel:
             for i, v in enumerate(self.scalars):
                 lvalue[id(v)] = largs[len(bufs) + 1 + i]
             lwave = largs[len(bufs)]
+            # The host's transfers go after the segment, as mlir-air's
+            # designs put them: AIR arms the transfers cores start where their
+            # herds are, and the host must arm them before it waits on any
+            # transfer of its own.
+            lend = list(launch.regions[0].blocks[0].operations)[-1]
             for kind, item in self.items:
                 if kind == "segment" and item.where == "launch":
-                    _emit_segment(top, item, seg, lvalue, lwave, {}, self.channels)
+                    _emit_segment(top, item, lend, lvalue, lwave, {}, self.channels)
                 elif kind == "segment":
                     _emit_segment(top, item, end, value, wave, made, self.channels)
                 elif id(item) in first:
@@ -647,9 +657,11 @@ module {{
         extra_args=(),
         stack_size=2048,
         feed_args=("--unroll-feed-loops", "--merge-contiguous-feeds"),
+        output_format="xclbin",
     ):
         """Compile with aircc. Returns the xclbin path and the path of the
-        generated TXN header."""
+        generated TXN header; for `output_format` "elf", the full ELF's path
+        and None (the ELF carries the sequences)."""
         npu = detect_npu_version()
         os.makedirs(os.path.join(self.proj, "air_project"), exist_ok=True)
         path = os.path.join(self.proj, f"{self.name}.air.mlir")
@@ -658,9 +670,10 @@ module {{
         cwd = os.getcwd()
         os.chdir(self.proj)
         try:
+            elf = output_format == "elf"
             out = _aircc_compile(
                 path,
-                "xclbin",
+                output_format,
                 npu,
                 self.proj,
                 bf16_emulation=bf16_emulation,
@@ -669,7 +682,7 @@ module {{
                 # descriptors; merging contiguous feeds keeps the shim task
                 # queue short.
                 extra_args=[
-                    "--emit-txn-cpp",
+                    *(() if elf else ("--emit-txn-cpp",)),
                     *feed_args,
                     *extra_args,
                 ],
@@ -677,6 +690,12 @@ module {{
             )
         finally:
             os.chdir(cwd)
+        if elf:
+            if out["elf_kernel_name"] != f"main:{self.name}":
+                raise RuntimeError(
+                    f"{self.name}: the ELF's kernel is {out['elf_kernel_name']}"
+                )
+            return out["elf_path"], None
         header = os.path.join(self.proj, "air_project", f"npu.{self.name}.air.txn.h")
         return out["bin_path"], header
 
@@ -1074,10 +1093,24 @@ def _channel_indices(c, off, n):
     return out[1:], dest
 
 
+def _channel_op(name, put, mem, offsets, sizes, strides, indices, dest=None):
+    """A put (`put`) or get of channel `name` on `mem`: its `sizes` elements
+    at `offsets` with `strides`, at the channel's `indices`; a put's packet
+    destination `dest`."""
+    from air.dialects.air import ChannelGet, ChannelPut
+
+    kw = dict(offsets=offsets, sizes=sizes, strides=strides, indices=indices)
+    if put:
+        return ChannelPut(name, mem, dest=dest, **kw)
+    if dest is not None:
+        raise ValueError(f"{name}: a get with a dest")
+    return ChannelGet(name, mem, **kw)
+
+
 def _lower_channels(module, seg, chans):
     """Declare each channel and turn the herds' copies to and from its
     placeholder buffer into its puts and gets; drop the placeholders."""
-    from air.dialects.air import ChannelGet, ChannelPut, channel as channel_decl
+    from air.dialects.air import channel as channel_decl
     from air.ir import ArrayAttr, InsertionPoint, IntegerAttr, IntegerType
 
     i64 = IntegerType.get_signless(64)
@@ -1115,37 +1148,365 @@ def _lower_channels(module, seg, chans):
                     mem = getattr(d.opview, other)
                     with InsertionPoint(d):
                         ends, dest = _channel_indices(c, offs[0], sizes[0])
-                        if put:
-                            ChannelPut(
-                                c.name,
-                                mem,
-                                offsets=o,
-                                sizes=sz,
-                                strides=st,
-                                indices=ends,
-                                dest=dest,
-                            )
-                        else:
-                            if dest is not None:
-                                raise ValueError(f"{c}: a get with a dest: {d}")
-                            ChannelGet(
-                                c.name,
-                                mem,
-                                offsets=o,
-                                sizes=sz,
-                                strides=st,
-                                indices=ends,
-                            )
+                        _channel_op(c.name, put, mem, o, sz, st, ends, dest)
                     d.erase()
         for h in _ops_named(seg, "air.herd"):
             ops = list(h.operands)
             if any(v == holder for v in ops):
-                _drop_herd_operands(h, [i for i, v in enumerate(ops) if v == holder])
+                _drop_operands(h, [i for i, v in enumerate(ops) if v == holder])
         for u in list(holder.uses):
             if u.owner.name != "memref.dealloc":
                 raise ValueError(f"{c}: its placeholder is used by {u.owner.name}")
             u.owner.erase()
         holder.owner.erase()
+
+
+def _write_through_buffers(m):
+    """In each herd of kernel module `m`, make the vector writes into the
+    core's own buffers through views of them (memref.reinterpret_cast of a
+    1-D buffer, unit stride) write the buffers themselves, at the view's
+    offset. AIR orders a buffer's writes before the channel transfers that
+    read it by the buffer they name: through a view, which triton-shared
+    hoists to the top of the herd, a write is not seen, and the core may
+    write a buffer its DMA is still sending (for a packet, its header too)."""
+    from air.dialects import arith, vector
+    from air.ir import (
+        DenseI64ArrayAttr,
+        IndexType,
+        InsertionPoint,
+        IntegerAttr,
+        Location,
+        MemRefType,
+        OpResult,
+        ShapedType,
+    )
+
+    f = _entry(m)
+    with m.context, Location.unknown():
+        idx = IndexType.get()
+        for h in _ops_named(f, "air.herd"):
+            for rc in _ops_named(h, "memref.reinterpret_cast"):
+                src = rc.operands[0]
+                try:
+                    if OpResult(src).owner.name != "memref.alloc":
+                        continue
+                except ValueError:  # a block argument: a buffer passed in
+                    continue
+                st, rt = MemRefType(src.type), MemRefType(rc.results[0].type)
+                if st.rank != 1 or rt.rank != 1:
+                    continue
+                if list(DenseI64ArrayAttr(rc.attributes["static_strides"])) != [1]:
+                    continue
+                offs = list(DenseI64ArrayAttr(rc.attributes["static_offsets"]))
+                dyn = list(rc.opview.offsets)
+                for u in list(rc.results[0].uses):
+                    w = u.owner
+                    if w.name != "vector.transfer_write" or u.operand_number != 1:
+                        continue
+                    with InsertionPoint(w):
+                        if offs[0] == ShapedType.get_dynamic_stride_or_offset():
+                            base = dyn[0]
+                        else:
+                            base = arith.ConstantOp(
+                                idx, IntegerAttr.get(idx, offs[0])
+                            ).result
+                        at = arith.AddIOp(base, w.operands[2]).result
+                        if len(w.operands) != 3:  # masked: left as it is
+                            continue
+                        vector.TransferWriteOp(
+                            None,
+                            w.operands[0],
+                            src,
+                            [at],
+                            w.attributes["permutation_map"],
+                            w.attributes["in_bounds"],
+                        )
+                    w.erase()
+
+
+# The `link_with` of the functions standing for a kernel's transfers, which
+# AIR copies onto the herd that calls them; `_lower_transfers` drops it.
+TRANSFER_LINK = "air.transfer"
+# the largest size a BD dimension holds (its wrap field)
+BD_WRAP = 1023
+
+
+def _mark_transfers(ttshared, transfers):
+    """Kernel module `ttshared` with the functions standing for its
+    transfers given the `link_with` AIR asks of a function a herd calls
+    (triton-shared drops the one they had)."""
+    from air.ir import Context, Location, Module, StringAttr
+
+    if not transfers:
+        return ttshared
+    with Context() as ctx, Location.unknown():
+        ctx.allow_unregistered_dialects = True
+        m = Module.parse(ttshared)
+        for o in m.body.operations:
+            if (
+                o.operation.name == "func.func"
+                and StringAttr(o.attributes["sym_name"]).value in transfers
+            ):
+                o.attributes["link_with"] = StringAttr.get(TRANSFER_LINK)
+        return str(m)
+
+
+def _lower_transfers(m, transfers, args=()):
+    """The calls standing for a kernel's transfers on buffers it is passed
+    (`transfers`, by callee, from `superkernel_jit._transfers_as_scalars`)
+    as AIR channel ops in its herd, on the herd's operand for the buffer:
+    a DMA the core starts."""
+    from air.dialects import arith, memref
+    from air.ir import (
+        FlatSymbolRefAttr,
+        IndexType,
+        InsertionPoint,
+        Location,
+        MemRefType,
+        ShapedType,
+        StringAttr,
+        UnrankedMemRefType,
+    )
+
+    if not transfers:
+        return
+    f = _entry(m)
+    fargs = f.regions[0].blocks[0].arguments
+    with m.context, Location.unknown():
+        idx = IndexType.get()
+
+        def calls(h):
+            return [
+                o
+                for o in _ops_named(h, "func.call")
+                if FlatSymbolRefAttr(o.attributes["callee"]).value in transfers
+            ]
+
+        for h in _ops_named(f, "air.herd"):
+            if not calls(h):
+                continue
+            bufs = {
+                transfers[FlatSymbolRefAttr(o.attributes["callee"]).value]["arg"]
+                for o in calls(h)
+            }
+            arg_of = {}
+            ddr = [a for a in sorted(bufs) if not _is_local(args, a)]
+            # passing a buffer down can rebuild the herd, leaving the block
+            # arguments got before it on the old one: all are passed down
+            # first, then each found on the last herd (a buffer already
+            # passed down rebuilds nothing)
+            for a in ddr:
+                h, _ = _pass_down(h, fargs[a])
+            for a in ddr:
+                h, arg_of[a] = _pass_down(h, fargs[a])
+            for a in sorted(bufs):
+                if _is_local(args, a):
+                    # a buffer of the core's own: the herd's allocation of it
+                    arg_of[a] = next(
+                        o.results[0]
+                        for o in _ops_named(h, "memref.alloc")
+                        if "air.local" in o.attributes
+                        and StringAttr(o.attributes["air.local"]).value
+                        == args[a].symbol
+                    )
+            # AIR splits a transfer whose offset the core computes only on a
+            # ranked buffer
+            body = h.regions[0].blocks[0]
+            with InsertionPoint.at_block_begin(body):
+                for a, v in list(arg_of.items()):
+                    try:
+                        t = UnrankedMemRefType(v.type).element_type
+                    except ValueError:  # already ranked: a core's own buffer
+                        continue
+                    ranked = MemRefType.get([ShapedType.get_dynamic_size()], t)
+                    arg_of[a] = memref.CastOp(ranked, v).result
+            for o in calls(h):
+                t = transfers[FlatSymbolRefAttr(o.attributes["callee"]).value]
+                n, k = len(t["sizes"]), t["indices"]
+                vals = list(o.operands)
+                with InsertionPoint(o):
+                    cast = lambda v: arith.IndexCastOp(idx, v).result  # noqa: E731
+                    offsets = [cast(v) for v in vals[:n]]
+                    sizes, strides = list(t["sizes"]), list(t["strides"])
+                    buf = arg_of[t["arg"]]
+                    if not _is_local(args, t["arg"]):
+                        # AIR tiles a wrap too long for a BD only on a buffer
+                        # of static size (it takes a dynamic one's volume
+                        # for 0): a DDR buffer's is not known here
+                        bits = int(
+                            re.sub(r"\D", "", str(MemRefType(buf.type).element_type))
+                        )
+                        zero = arith.ConstantOp(idx, 0).result
+                        offsets, sizes, strides = _bd_wraps(
+                            offsets, sizes, strides, zero, max(1, 32 // bits)
+                        )
+                    dest = cast(vals[n + k]) if t["dest"] else None
+                    ends = [cast(v) for v in vals[n : n + k]]
+                    _channel_op(
+                        t["channel"], t["put"], buf, offsets, sizes, strides, ends, dest
+                    )
+                o.erase()
+            link = h.attributes["link_with"] if "link_with" in h.attributes else None
+            if link is not None and StringAttr(link).value == TRANSFER_LINK:
+                del h.attributes["link_with"]
+            _drop_unused_operands(h)
+    for o in list(m.body.operations):
+        if (
+            o.operation.name == "func.func"
+            and o.attributes["sym_name"].value in transfers
+        ):
+            o.operation.erase()
+
+
+def _bd_wraps(offsets, sizes, strides, zero, align, limit=BD_WRAP):
+    """offsets, sizes, strides with each size over `limit` split in two, as
+    aircc tiles a wrap a BD cannot hold: an outer size times an inner one,
+    the largest factor of it up to `limit` (a multiple of `align` elements
+    for the contiguous dimension); the outer dimension's offset `zero`. A
+    size with no such factor is left whole, for aircc to report."""
+    out = ([], [], [])
+    for o, n, st in zip(offsets, sizes, strides):
+        step = align if st == 1 else 1
+        inner = next(
+            (f for f in range(limit - limit % step, 0, -step) if n % f == 0), 0
+        )
+        if n > limit and inner:
+            for lst, v in zip(out, (zero, n // inner, st * inner)):
+                lst.append(v)
+            n = inner
+        for lst, v in zip(out, (o, n, st)):
+            lst.append(v)
+    return out
+
+
+def _is_local(args, a):
+    """Whether the kernel's argument `a` is a buffer of the core's own."""
+    return a < len(args) and isinstance(args[a], _Local)
+
+
+def _region_ops(h):
+    """The herd `h` and the segment and launch around it, outermost first."""
+    chain, p = [], h
+    while p.name != "func.func":
+        if p.name in ("air.herd", "air.segment", "air.launch"):
+            chain.insert(0, p)
+        p = p.parent
+    return chain
+
+
+def _with_operands(op, keep, extra=(), shape=None):
+    """Rebuild `op`, a herd, segment or launch, with its operands after its
+    sizes at positions `keep` (those dropped have unused block arguments)
+    and then `extra`; a herd as `shape` (columns, rows) if given. Returns
+    the new op and its block arguments for `extra`."""
+    from air.dialects import arith
+    from air.ir import (
+        DenseI32ArrayAttr,
+        IndexType,
+        InsertionPoint,
+        IntegerAttr,
+        Operation,
+    )
+
+    seg = list(DenseI32ArrayAttr(op.attributes["operandSegmentSizes"]))
+    if seg[0]:
+        raise ValueError(f"an async {op.name} at this stage")
+    operands = list(op.operands)
+    nsizes = seg[1]
+    keep = [i for i in range(nsizes, len(operands)) if i in keep]
+    sizes = operands[:nsizes]
+    with InsertionPoint(op):
+        if shape is not None:
+            idx = IndexType.get()
+            sizes = [
+                arith.ConstantOp(idx, IntegerAttr.get(idx, n)).result for n in shape
+            ]
+    new_operands = sizes + [operands[i] for i in keep] + list(extra)
+    seg[2] = len(new_operands) - nsizes
+    attrs = {a: op.attributes[a] for a in _attr_names(op)}
+    attrs["operandSegmentSizes"] = DenseI32ArrayAttr.get(seg)
+    with InsertionPoint(op):
+        new = Operation.create(
+            op.name,
+            results=[r.type for r in op.results],
+            operands=new_operands,
+            attributes=attrs,
+            regions=1,
+        )
+    for a, b in zip(op.results, new.results):
+        a.replace_all_uses_with(b)
+    old = op.regions[0].blocks[0]
+    first = len(old.arguments) - len(operands)
+    kept = list(old.arguments[: first + nsizes]) + [
+        old.arguments[first + i] for i in keep
+    ]
+    block = new.regions[0].blocks.append(
+        *([a.type for a in kept] + [v.type for v in extra])
+    )
+    for a, b in zip(kept, block.arguments):
+        a.replace_all_uses_with(b)
+    for o in list(old.operations):
+        o.operation.detach_from_parent()
+        block.append(o.operation)
+    op.erase()
+    added = list(block.arguments)[len(kept) :]
+    return new, added
+
+
+def _drop_operands(op, drop, shape=None):
+    """`op` (a herd, segment or launch) rebuilt without its operands at
+    positions `drop`, whose block arguments must be unused (`_with_operands`)."""
+    return _with_operands(
+        op, [i for i in range(len(op.operands)) if i not in drop], shape=shape
+    )[0]
+
+
+def _pass_down(h, v):
+    """Herd `h` with the value `v` of the func around it among its operands,
+    passed down through the launch and segment around it as theirs. Returns
+    the herd, which may be a new op, and its block argument for `v`."""
+    chain = _region_ops(h)
+    for i, op in enumerate(chain):
+        body = op.regions[0].blocks[0]
+        first = len(body.arguments) - len(op.operands)
+        k = next((j for j, x in enumerate(op.operands) if x == v), None)
+        if k is None:
+            # the ops nested in it are moved, so the rest of the chain holds
+            op, (v,) = _with_operands(op, range(len(op.operands)), [v])
+            chain[i] = op
+        else:
+            v = body.arguments[first + k]
+    return chain[-1], v
+
+
+def _drop_unused_operands(h):
+    """Drop the operands of herd `h`, and then of the segment and launch
+    around it, whose block arguments nothing uses."""
+    from air.ir import DenseI32ArrayAttr
+
+    for op in reversed(_region_ops(h)):
+        nsizes = list(DenseI32ArrayAttr(op.attributes["operandSegmentSizes"]))[1]
+        body = op.regions[0].blocks[0]
+        # arithmetic in its body that only computed the dropped operands
+        dead = True
+        while dead:
+            dead = [
+                o
+                for o in body.operations
+                if o.operation.name.startswith("arith.")
+                and len(o.operation.results)
+                and not any(list(r.uses) for r in o.operation.results)
+            ]
+            for o in dead:
+                o.operation.erase()
+        first = len(body.arguments) - len(op.operands)
+        keep = [
+            i
+            for i in range(nsizes, len(op.operands))
+            if list(body.arguments[first + i].uses)
+        ]
+        if len(keep) < len(op.operands) - nsizes:
+            _with_operands(op, keep)
 
 
 def _lower_locals(seg, owns):
@@ -1170,7 +1531,7 @@ def _lower_locals(seg, owns):
                 with InsertionPoint.at_block_begin(body):
                     mine = memref.AllocOp(t, [], [])
                 body.arguments[first + i].replace_all_uses_with(mine.result)
-            _drop_herd_operands(h, drop)
+            _drop_operands(h, drop)
         for u in list(holder.uses):
             u.owner.erase()
         holder.owner.erase()
@@ -1337,7 +1698,7 @@ def _bind_tile_ids(seg, tiles, shapes):
             drop.append(i)
         name = str(h.attributes["sym_name"]).strip('"')
         if name in shapes:
-            _drop_herd_operands(h, drop, shapes[name])
+            _drop_operands(h, drop, shapes[name])
         elif drop:
             raise ValueError(f"herd {name} reads herd ids but runs one program")
     for t in tiles.values():
@@ -1346,75 +1707,9 @@ def _bind_tile_ids(seg, tiles, shapes):
         t.owner.erase()
 
 
-def _drop_herd_operands(h, drop, shape=None):
-    """Rebuild herd `h` without its operands at positions `drop`, whose block
-    arguments must be unused, and as `shape` (columns, rows) if given."""
-    from air.dialects import arith
-    from air.dialects.air import HerdOp
-    from air.ir import DenseI32ArrayAttr, IndexType, InsertionPoint, IntegerAttr
-
-    op = h.operation
-    deps, nsizes, _ = list(DenseI32ArrayAttr(op.attributes["operandSegmentSizes"]))
-    if deps:
-        raise ValueError("an async herd at this stage")
-    operands = list(op.operands)
-    keep = [i for i in range(nsizes, len(operands)) if i not in drop]
-    sizes = operands[:nsizes]
-    with InsertionPoint(op):
-        if shape is not None:
-            idx = IndexType.get()
-            sizes = [
-                arith.ConstantOp(idx, IntegerAttr.get(idx, n)).result for n in shape
-            ]
-        new = HerdOp(None, [], sizes, [operands[i] for i in keep])
-    for a in _attr_names(op):
-        if a != "operandSegmentSizes":
-            new.operation.attributes[a] = op.attributes[a]
-    old = op.regions[0].blocks[0]
-    first = len(old.arguments) - len(operands)
-    kept_args = list(old.arguments[: first + nsizes]) + [
-        old.arguments[first + i] for i in keep
-    ]
-    block = new.regions[0].blocks.append(*[a.type for a in kept_args])
-    for a, b in zip(kept_args, block.arguments):
-        a.replace_all_uses_with(b)
-    for o in list(old.operations):
-        o.operation.detach_from_parent()
-        block.append(o.operation)
-    op.erase()
-
-
 # Offset of the payload in a core's packet buffer; the packet header is
 # written just before the payload.
 _HDR = 32
-
-
-def _add_herd_operand(h, v):
-    """Rebuild herd `h` with `v` as an extra operand. Returns the new herd and
-    the block argument for `v`."""
-    from air.dialects.air import HerdOp
-    from air.ir import DenseI32ArrayAttr, InsertionPoint
-
-    op = h.operation
-    deps, nsizes, _ = list(DenseI32ArrayAttr(op.attributes["operandSegmentSizes"]))
-    if deps:
-        raise ValueError("an async herd at this stage")
-    operands = list(op.operands)
-    with InsertionPoint(op):
-        new = HerdOp(None, [], operands[:nsizes], operands[nsizes:] + [v])
-    for a in _attr_names(op):
-        if a != "operandSegmentSizes":
-            new.operation.attributes[a] = op.attributes[a]
-    old = op.regions[0].blocks[0]
-    block = new.regions[0].blocks.append(*([a.type for a in old.arguments] + [v.type]))
-    for a, b in zip(old.arguments, block.arguments):
-        a.replace_all_uses_with(b)
-    ops = list(old.operations)
-    for o in ops:
-        o.operation.detach_from_parent()
-        block.append(o.operation)
-    op.erase()
-    return new.operation, block.arguments[len(block.arguments) - 1]
 
 
 def _core_packet_out(module, loop, d, per, dst_pattern, name):
@@ -1485,7 +1780,8 @@ def _core_packet_out(module, loop, d, per, dst_pattern, name):
     et = MemRefType(l1.type).element_type
     i32t = IntegerType.get_signless(32)
     col = IntegerAttr(h.attributes["x_loc"]).value
-    h, ph = _add_herd_operand(h, loop.induction_variable)
+    h, (ph,) = _with_operands(h, range(len(h.operands)), [loop.induction_variable])
+    h = h.operation
     w = next(
         o
         for o, _ in _walk(h)

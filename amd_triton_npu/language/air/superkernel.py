@@ -71,10 +71,13 @@ class _PartitionContext:
     its own, and marks it with the herd's settings. The functions it
     calls stay out of line as well, so that the backend finds the kernels."""
 
-    def __init__(self, step, index, cores, schedule, at, name):
+    def __init__(self, step, index, cores, schedule, at, name, ddr=()):
         self.step, self.index = step, index
         self.cores, self.schedule, self.at, self.name = cores, schedule, at, name
         self.marked = False
+        # the positions of the herd's function's arguments that are DDR
+        # buffers, and once it is compiled, their values
+        self.ddr, self.ddr_values = ddr, set()
 
     def mangle(self):
         return f"_H{self.step}"
@@ -84,6 +87,7 @@ class _PartitionContext:
         if self.marked:
             return
         self.marked = True
+        self.ddr_values = {fn.args(i).id() for i in self.ddr}
         i32 = builder.get_int32_attr
         fn.set_attr("air.step", i32(self.step))
         fn.set_attr("air.herd", i32(self.index))
@@ -148,7 +152,15 @@ def herd(fn, args, size, schedule, name=None, at=None, _semantic=None, _generato
     at = core._unwrap_if_constexpr(at)
     corner = None if at is None else tuple(_values(at))
     name = core._unwrap_if_constexpr(name) or f"{fn.__name__}_{step}"
-    ctx = _PartitionContext(step, 0, _shape(size), schedule, corner, name)
+    # the function's arguments (its tensors; numbers are constexprs) that
+    # are DDR buffers: pointers the superkernel did not allocate
+    values = [a for a in _values(args) if isinstance(a, core.tensor)]
+    ddr = [
+        i
+        for i, a in enumerate(values)
+        if a.type.is_ptr() and a.handle.id() not in _onchip(_generator)
+    ]
+    ctx = _PartitionContext(step, 0, _shape(size), schedule, corner, name, ddr)
     token = _HERD.set(_HERD.get() + 1)
     try:
         _generator.call_JitFunction(
@@ -221,7 +233,24 @@ def alloc(
     if memtile_col is not None:
         decl.set_attr("air.memtile_col", b.get_int32_attr(memtile_col))
     call = b.call(module.get_function(name), [])
+    if not _in_herd():
+        _onchip(_generator).add(call.get_result(0).id())
     return core.tensor(call.get_result(0), ptr)
+
+
+def _onchip(generator):
+    """The values of the buffers the function `generator` compiles has
+    allocated, outside herds."""
+    if not hasattr(generator, "_air_onchip"):
+        generator._air_onchip = set()
+    return generator._air_onchip
+
+
+def _is_ddr(buf, generator):
+    """Whether `buf`, in a herd's kernel, is a DDR buffer the herd is
+    passed."""
+    ctx = generator.caller_context
+    return isinstance(ctx, _PartitionContext) and buf.handle.id() in ctx.ddr_values
 
 
 def _backend_text(key, value):
@@ -249,6 +278,7 @@ def backend(
     allow_deadlock_prone_routing=None,
     trace_size=None,
     trace_offset=None,
+    trace_tiles=None,
     opt_args=None,
     llc_args=None,
     _semantic=None,
@@ -261,7 +291,9 @@ def backend(
     prove drain, where the order of the transfers rules the cycle out); and
     whether the host's feed loops are unrolled and contiguous feeds merged; and
     `trace_size` bytes of the cores' and memtiles' event traces, which AIR
-    writes into the third pointer argument from byte `trace_offset`; and
+    writes into the third pointer argument from byte `trace_offset`, only of
+    the core tiles `trace_tiles` if given (each "col:row", aircc's
+    --trace-tiles); and
     `opt_args` and `llc_args`, arguments for the Peano opt and llc that compile
     the cores (aircc's -Xopt and -Xllc, one each). Called
     once, in the superkernel; without it, the defaults suit superkernels
@@ -285,6 +317,7 @@ def backend(
         stack_size=stack_size,
         trace_size=trace_size,
         trace_offset=trace_offset,
+        trace_tiles=trace_tiles,
         opt_args=opt_args,
         llc_args=llc_args,
     )
@@ -455,10 +488,22 @@ def _dma(
     )
     if not (len(offsets) == len(sizes) == len(strides)):
         raise ValueError(f"{kind} {name}: offsets, sizes and strides of one rank")
-    b = _semantic.builder
-    i32 = lambda v: (  # noqa: E731
-        _semantic.to_tensor(v) if isinstance(v, int) else v
-    ).to(core.int32, _semantic=_semantic)
+    i32 = lambda v: _i32(v, _semantic)  # noqa: E731
+    # a DDR buffer, or a pattern a core's own loads and stores cannot follow:
+    # a transfer the core starts, which takes any pattern
+    if _in_herd() and (_is_ddr(buf, _generator) or len(sizes) != 1 or strides != [1]):
+        return _core_transfer(
+            kind,
+            name,
+            buf,
+            offsets,
+            sizes,
+            strides,
+            indices,
+            _semantic,
+            _generator,
+            dest,
+        )
     if _in_herd():
         return _core_dma(
             kind,
@@ -483,8 +528,26 @@ def _dma(
         + [i32(v) for v in dyn]
         + [i32(v) for v in indices]
     )
+    _record_transfer(
+        "air.dma.", operands, kind, name, sizes, strides, indices, _semantic, _generator
+    )
+
+
+def _i32(v, _semantic):
+    """`v`, an int or a tensor, as an int32 tensor."""
+    return (_semantic.to_tensor(v) if isinstance(v, int) else v).to(
+        core.int32, _semantic=_semantic
+    )
+
+
+def _record_transfer(prefix, operands, kind, name, sizes, strides, indices, _semantic, _generator, **flags,):  # fmt: skip
+    """A channel transfer recorded as a call, on `operands`, of a function
+    declared for it (its symbol from `prefix`), whose attributes hold the
+    channel `name`, whether it is a put (`kind`), the `sizes` and `strides`,
+    the count of `indices`, and `flags` (attribute name -> bool)."""
+    b = _semantic.builder
     module = _generator.module
-    symbol = _fresh_symbol(module, "air.dma.")
+    symbol = _fresh_symbol(module, prefix)
     decl = ir.builder(_generator.context).get_or_insert_function(
         module,
         symbol,
@@ -499,7 +562,34 @@ def _dma(
     decl.set_attr("air.dma_sizes", text(sizes))
     decl.set_attr("air.dma_strides", text(strides))
     decl.set_attr("air.dma_indices", b.get_int32_attr(len(indices)))
+    for k, v in flags.items():
+        decl.set_attr(k, b.get_bool_attr(v))
     b.call(module.get_function(symbol), [o.handle for o in operands])
+
+
+def _core_transfer(
+    kind, name, buf, offsets, sizes, strides, indices, _semantic, _generator, dest
+):
+    """A kernel's transfer between a channel and a DDR buffer its herd is
+    passed, or a buffer of the core's own in a pattern of more than one
+    dimension: the core starts a DMA of the buffer's `sizes` elements at
+    `offsets` with `strides`, which may be computed on the core. Recorded as
+    a call of a function declared for it, taking the channel, the buffer,
+    the offsets, the indices and the dest; the declaration holds the rest."""
+    b = _semantic.builder
+    module = _generator.module
+    if any(not isinstance(v, int) for v in sizes):
+        raise ValueError(f"{kind} {name}: a kernel's transfer has constant sizes")
+    call = b.call(module.get_function(f"air.channel.{name}"), [])
+    chan = core.tensor(call.get_result(0), core.pointer_type(core.int8))
+    chan = chan.to(buf.dtype, bitcast=True, _semantic=_semantic)
+    operands = [chan, buf] + [_i32(v, _semantic) for v in [*offsets, *indices]]
+    if dest is not None:
+        operands.append(_i32(dest, _semantic))
+    _record_transfer(
+        "air.transfer.", operands, kind, name, sizes, strides, indices, _semantic,
+        _generator, **{"air.dma_dest": dest is not None},
+    )  # fmt: skip
 
 
 def _core_dma(
@@ -548,7 +638,9 @@ def ChannelPut(
     In a kernel, `src` is a 1-D block of the core's. With `sizes`, `src`
     points to a buffer and the put sends `sizes` elements of it at `offsets`
     with `strides`: in the superkernel a buffer of DDR or L2 and a transfer
-    of the host or the segment; in a kernel a buffer of the core's own.
+    of the host or the segment; in a kernel a buffer of the core's own, or a
+    DDR buffer the herd is passed, a transfer the core starts at offsets it
+    may compute (any rank, as the segment's).
     `dest`, in a kernel, makes the put start a packet for a packet channel's
     demux: the index along the broadcast dimension of the get it is for, at
     the end of the packet's hops. Waits while the FIFO is full."""
@@ -588,7 +680,8 @@ def ChannelGet(
     a kernel, `dst` is the shape of a 1-D block of `dtype`, which the get
     returns. With `sizes`, `dst` points to a buffer that the get fills,
     `sizes` elements at `offsets` with `strides`: of DDR or L2 in the
-    superkernel, of the core's own in a kernel. Waits for the data."""
+    superkernel; in a kernel, of the core's own, or a DDR buffer the herd is
+    passed, as ChannelPut's. Waits for the data."""
     if sizes is not None:
         return _dma(
             "ChannelGet",
