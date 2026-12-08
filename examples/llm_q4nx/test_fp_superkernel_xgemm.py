@@ -28,10 +28,10 @@ from fp_superkernel import gemm as G  # noqa: E402
 fails = []
 
 
-def case(k, n, nb, a0, c0, rng):
+def case(k, n, nb, a0, c0, rng, act=0, ACT="silu"):
     npd = P.n_pad(n)
-    rt = B.gemm_rt(k, npd, 0, 1, 0)
-    kw = B.gemm_constexprs(k, npd, 1, 0, "silu")
+    rt = B.gemm_rt(k, npd, act, 1, 0)
+    kw = B.gemm_constexprs(k, npd, 1, 0, ACT)
     R, KS = kw["R"], kw["KS"]
     es_ = R * 6 * KS * 5120
     ablk = 4 * KS * 4608
@@ -49,7 +49,7 @@ def case(k, n, nb, a0, c0, rng):
     Wt = torch.from_numpy(w.reshape(-1).view(np.int8).copy())
     C = torch.zeros((c0 + nb) * 128 * npd, dtype=torch.bfloat16)
     G.xgemm[(1,)](At, Wt, C, nb * rt[0], *rt[1:], a0, c0, *es, R=R, KS=KS,
-                  S=kw["S"], NB=nb, ES=es_)  # fmt: skip
+                  S=kw["S"], NB=nb, ES=es_, ACT=ACT)  # fmt: skip
     got = C.view(torch.uint16).numpy().reshape(c0 + nb, 128 * npd)
     bad = int(np.count_nonzero(got[:c0]))
     for b in range(nb):
@@ -58,7 +58,9 @@ def case(k, n, nb, a0, c0, rng):
         Wt1 = torch.from_numpy(w[experts[b]].reshape(-1).view(np.int8).copy())
         G.gemm[(1,)](At1, Wt1, cb, *rt, **kw)
         bad += int(np.count_nonzero(cb.view(torch.uint16).numpy() != got[c0 + b]))
-    name = f"xgemm K {k} N {n}, {nb} blocks from A {a0} / C {c0}"
+    name = f"xgemm K {k} N {n}, {nb} blocks from A {a0} / C {c0}" + (
+        f", {ACT} drain" if act else ""
+    )
     print(f"  {'ok  ' if bad == 0 else 'FAIL'} {name}: {bad} values differ")
     if bad:
         fails.append(name)
@@ -75,6 +77,9 @@ def main():
         case(2048, 1536, 5, 2, 3, rng)
         case(768, 2048, 5, 1, 0, rng)
         case(2048, 1536, 32, 0, 1, rng)
+        # the activated drain, as gemm's for the same ACT
+        case(2048, 1536, 3, 0, 0, rng, act=1, ACT="silu")
+        case(2048, 1536, 3, 0, 0, rng, act=1, ACT="gelu")
     if fails:
         print(f"{len(fails)} check(s) failed")
         return 1

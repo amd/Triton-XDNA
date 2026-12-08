@@ -270,6 +270,18 @@ def gemm_core_gelu(nr, kq, kp, kb, kbp, actp, plain, actp2, plain2):
     _gemm_core(nr, kq, kp, kb, kbp, actp, plain, actp2, plain2, "gelu")
 
 
+@triton.jit
+def _gemm_herd(nr, kq, kp, kb, kbp, actp, plain, actp2, plain2, S: tl.constexpr, ACT: tl.constexpr):  # fmt: skip
+    """The GEMM's 6 x 4 herd of cores, whose drain applies ACT ("silu" or
+    "gelu") where its rounds ask for the activation."""
+    if ACT == "gelu":
+        air.herd(gemm_core_gelu, (nr, kq, kp, kb, kbp, actp, plain, actp2, plain2),
+                 (6, 4), S, name="gemm", at=(1, 2))  # fmt: skip
+    else:
+        air.herd(gemm_core, (nr, kq, kp, kb, kbp, actp, plain, actp2, plain2),
+                 (6, 4), S, name="gemm", at=(1, 2))  # fmt: skip
+
+
 @triton.jit(
     do_not_specialize=[
         "nr",
@@ -352,24 +364,7 @@ def gemm(
             air.ChannelGet("gBIn", tb1, indices=[c], offsets=[0], sizes=[5120])
             air.ChannelPut("gB2L1", tb0, indices=[c, 0], offsets=[0], sizes=[5120])
             air.ChannelPut("gB2L1", tb1, indices=[c, 0], offsets=[0], sizes=[5120])
-        if ACT == "gelu":
-            air.herd(
-                gemm_core_gelu,
-                (nr, kq, kp, kb, kbp, actp, plain, actp2, plain2),
-                (6, 4),
-                S,
-                name="gemm",
-                at=(1, 2),
-            )
-        else:
-            air.herd(
-                gemm_core,
-                (nr, kq, kp, kb, kbp, actp, plain, actp2, plain2),
-                (6, 4),
-                S,
-                name="gemm",
-                at=(1, 2),
-            )
+        _gemm_herd(nr, kq, kp, kb, kbp, actp, plain, actp2, plain2, S, ACT)
         for c in tl.static_range(6):
             tc = air.alloc([8192], tl.bfloat16, memory_space=air.L2, memtile_col=c + 1)
             # a core's blocks [8 nb][4 mb][8][8] to its rows [32][64]
@@ -521,14 +516,7 @@ def xgemm(
             air.ChannelGet("gBIn", tb1, indices=[c], offsets=[0], sizes=[5120])
             air.ChannelPut("gB2L1", tb0, indices=[c, 0], offsets=[0], sizes=[5120])
             air.ChannelPut("gB2L1", tb1, indices=[c, 0], offsets=[0], sizes=[5120])
-        air.herd(
-            gemm_core,
-            (nr, kq, kp, kb, kbp, actp, plain, actp2, plain2),
-            (6, 4),
-            S,
-            name="gemm",
-            at=(1, 2),
-        )
+        _gemm_herd(nr, kq, kp, kb, kbp, actp, plain, actp2, plain2, S, ACT)
         for c in tl.static_range(6):
             tc = air.alloc([8192], tl.bfloat16, memory_space=air.L2, memtile_col=c + 1)
             for rr in tl.static_range(4):
