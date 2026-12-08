@@ -159,7 +159,7 @@ def _attn_blk(
             tl.uint16
         )
         r8 = tl.arange(0, 8)
-        ones = tl.full((8, 8), 1.0, tl.float32)
+        ones = tl.full((8, 8), 1.0, tl.bfloat16)
         lowest = tl.full((8, 8), LOWEST, tl.bfloat16)
         z = tl.zeros((8, 8), tl.bfloat16)
         for mq in range(LK // 8):
@@ -220,11 +220,13 @@ def _attn_blk(
             # c per row, spread across the row in bf16 (rows8)
             cp = tl.broadcast_to(c[:, None], (8, 8)).to(tl.float32)
             # l = l c + rowsum(P): P times a block of ones sums each row into
-            # all eight of its lanes
+            # all eight of its lanes. P and the ones as bf16, the values they
+            # hold: the block of ones lives on the core's stack, and an f32
+            # one does not fit beside the head-dim-256 cores' buffers.
             lsum = _load_sums(L, rq, SL) * cp
-            lsum = tl.dot(q1, ones, tl.dot(q0, ones, lsum))
+            lsum = tl.dot(p1, ones, tl.dot(p0, ones, lsum))
             if LK == 32:
-                lsum = tl.dot(q3, ones, tl.dot(q2, ones, lsum))
+                lsum = tl.dot(p3, ones, tl.dot(p2, ones, lsum))
             _store_sums(L, rq, lsum, SL)
             # o = o c + P V, two output column blocks at a time
             for nd in range(0, DH // 8, 2):
