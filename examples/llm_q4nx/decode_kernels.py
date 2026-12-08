@@ -107,8 +107,9 @@ def _aie_include():
     return inc
 
 
-def _builder_const(spec, name, env):
-    """The builder's value of `name` under `env`, or None if it declines.
+def _builder_print(spec, name, env):
+    """What the builder prints for its global `name` under `env`, or None if
+    it declines.
 
     Cheap and XRT-free: the print hook returns before `run()` imports pyxrt.
     Asked of the engine this model actually builds through, not of the shared
@@ -128,9 +129,15 @@ def _builder_const(spec, name, env):
         env=dict(base, **env, FUSED_DECODE_PRINT_CONST=name),
     )
     out = r.stdout.strip().splitlines()
-    if r.returncode != 0 or not out or not out[-1].strip().isdigit():
+    if r.returncode != 0 or not out:
         return None
     return out[-1].strip()
+
+
+def _builder_const(spec, name, env):
+    """The builder's integer `name` under `env`, as text, or None."""
+    v = _builder_print(spec, name, env)
+    return v if v is not None and v.isdigit() else None
 
 
 def glu_slice_expected(spec):
@@ -144,6 +151,16 @@ def glu_slice_expected(spec):
     off, exactly as the Makefile's `$(if ...)` does.
     """
     return _builder_const(spec, "GLU_SLICE", spec.decode_env)
+
+
+def round_nearest(spec):
+    """Whether the model's kernels round accum->bf16 to nearest even rather
+    than the core's power-up floor. mlir-air's model Makefiles add
+    -DDECODE_ROUND_NEAREST where the model's entry in the builder's table sets
+    ROUNDING to "to_nearest_even" (the rounding of its RMSNorm and RoPE ops),
+    so this asks the builder for the entry."""
+    model = _builder_print(spec, "MODEL", spec.decode_env)
+    return model is not None and "'ROUNDING': 'to_nearest_even'" in model
 
 
 def kv_parts(spec, config):
@@ -240,6 +257,8 @@ def build(spec=None, src_dir=None, out_dir=None, force=False, verbose=True, part
     # the wrong MODEL_TYPE compiles and decodes to garbage, and a GLU_SLICE
     # mismatch trips glu.cc's own static check.
     defines = [f"-DMODEL_TYPE={spec.model_type}"]
+    if round_nearest(spec):
+        defines.append("-DDECODE_ROUND_NEAREST")
     glu_slice = glu_slice_expected(spec)
     if glu_slice is not None:
         defines.append(f"-DGLU_SLICE_EXPECTED={glu_slice}")

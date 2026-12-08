@@ -76,9 +76,8 @@ BOS = 199999
 #: Triton prefill. Phi-4-mini's mlir-air driver records no `PARIS_GREEDY`.
 #:
 #: The fifth token is a near tie: a host prefill over the first four prefers
-#: a third token, by three quarters of a logit over this one and a quarter
-#: over EXPECT_IDS_AIR_FUSED's. Which one an NPU prefill lands on follows its
-#: rounding, so a toolchain bump can move it.
+#: a third token, by three quarters of a logit over this one. Which one an NPU
+#: prefill lands on follows its rounding, so a toolchain bump can move it.
 #:
 #: mlir-air's replay path (`prefiller=None`, the prompt's K/V computed by the
 #: decode kernel a token at a time) continues differently again; it is not
@@ -86,7 +85,7 @@ BOS = 199999
 EXPECT_IDS = [12650, 11, 1118, 382, 261, 5030, 5542, 395, 1617, 10358]
 
 #: The same after mlir-air's fused prefill, the default engine.
-EXPECT_IDS_AIR_FUSED = [12650, 11, 1118, 382, 5542, 395, 1617, 37118, 88691, 1299]
+EXPECT_IDS_AIR_FUSED = [12650, 11, 1118, 382, 261, 5030, 5542, 395, 1617, 9674]
 
 #: The superkernel decode's (`--decode superkernel`) after either prefill:
 #: what mlir-air's decode gives after the Triton one.
