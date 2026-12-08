@@ -80,6 +80,12 @@ BOS = 151643
 #: with another capital.
 EXPECT_IDS = [12095, 13, 1084, 374, 7407, 304, 279, 18172, 949, 315]
 
+#: The superkernel decode's (`--decode superkernel`), after either prefill. It
+#: departs from EXPECT_IDS at the fifth token: this model's q.k products are
+#: native bf16 in mlir-air's decode (ATTN_QK_NATIVE_BF16) and BFP16 in the
+#: superkernel's.
+EXPECT_IDS_SUPERKERNEL = [12095, 13, 1084, 374, 264, 1602, 6233, 3283, 13, 1084]
+
 MODEL_DEFAULT = os.environ.get("Q4NX_MODEL_SOURCE", "Qwen/Qwen2.5-7B-Instruct")
 
 #: Lower the model-dim GEMMs with the driver-generated matmul schedule rather
