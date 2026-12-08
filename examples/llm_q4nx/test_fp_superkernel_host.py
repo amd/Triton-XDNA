@@ -154,6 +154,7 @@ def f32_ops():
         )
         x = f32(t, D, s=3.0)
         check(f"rms t={t}", AH.rms(x, w_d, EPS), T.rms(x, w_d, EPS))
+        check(f"round_bf16 t={t}", AH.round_bf16(x.copy()), T.round_bf16(x.copy()))
 
 
 def head_post_dims(tag):
@@ -276,12 +277,131 @@ def scalar_hostops(d):
         f.write(" ".join(flags))
 
 
+def q4k_ops():
+    """q4k_as_q4's nibbles and constants against those of hostops.c's
+    q4k_prefill packets (Hy-Memory's Q4_K prefill), unpacked: the int4
+    packets then dequantize the same weights to the same bits."""
+    nbr, ncb, bb = 8, 2, 4736
+    blocks = rng.integers(0, 256, (nbr, ncb, bb), dtype=np.uint8)
+    # d and dmin [32 rows] bf16: small, of both signs
+    blocks[..., 4608:] = (
+        (rng.standard_normal((nbr, ncb, 64)) * 1e-2)
+        .astype(bfloat16)
+        .view(np.uint8)
+        .reshape(nbr, ncb, 128)
+    )
+    q, sc, mn = T.q4k_as_q4(blocks)
+    # the packets: row groups [group, column block, 4 blocks] as packed,
+    # out as [group, column block, pair, K half, block, 2560]
+    rg = blocks.reshape(nbr // 4, 4, ncb, bb).transpose(0, 2, 1, 3)
+    pf = AH.q4k_prefill(np.ascontiguousarray(rg).reshape(-1, 4, bb))
+    pf = pf.reshape(nbr // 4, ncb, 2, 2, 2, 2560)
+    # nibbles [.., p, g, kq, o, r, c] of byte pairs (K 2 c, 2 c + 1)
+    nb = pf[..., :2048].reshape(nbr // 4, ncb, 2, 2, 2, 2, 4, 4, 2, 8, 4)
+    nib = np.stack([nb & 15, nb >> 4], axis=-1)
+    # -> [group, pair, block, p, o, r, column block, h, g, kq, c, e]
+    nib = nib.transpose(0, 2, 4, 5, 8, 9, 1, 3, 6, 7, 10, 11)
+    want_q = nib.reshape(nbr * 32, ncb * 256)
+    cst = (
+        pf[..., 2048:]
+        .copy()
+        .view(np.uint16)
+        .reshape(nbr // 4, ncb, 2, 2, 2, 4, 2, 2, 16)
+    )
+    # [group, cb, pair, h, block, g, p, scale | min, i] -> [rows, K / 32]
+    cst = cst.transpose(7, 0, 2, 4, 6, 8, 1, 3, 5)
+    want_sc = cst[0].reshape(nbr * 32, ncb * 8)
+    want_mn = cst[1].reshape(nbr * 32, ncb * 8)
+    check("q4k_as_q4 nibbles", q, want_q)
+    check("q4k_as_q4 scales", sc.astype(bfloat16).view(np.uint16), want_sc)
+    check("q4k_as_q4 mins", mn.astype(bfloat16).view(np.uint16), want_mn)
+
+    # q4k_packets: two matrices of row blocks gathered from two arrays, the
+    # second's rows padded, K padded by two steps
+    from air_examples.llms.shared.fused_prefill import packing as P
+
+    other = blocks[::-1].copy()
+    other[..., 4608:] = blocks[..., 4608:]
+    pick = [[(0, i) for i in range(nbr)], [(1, 5), (0, 2), (1, 0), (0, 7)]]
+    npd = P.n_pad(nbr * 32)
+    rows = np.full((2, npd // 32, 2), -1, np.int64)
+    want = []
+    for m, pk in enumerate(pick):
+        rows[m, : len(pk)] = pk
+        src = np.stack([(blocks, other)[a][r] for a, r in pk])
+        p = P.pack_q4(*T.q4k_as_q4(src))
+        want.append(np.pad(p, ((0, npd // 64 - len(p)), (0, 2), (0, 0))))
+    got = np.zeros((2, npd // 64, ncb * 2 + 2, 5120), np.uint8)
+    T.q4k_packets([blocks, other], rows, ncb * 256, got)
+    check("q4k_packets", np.stack(want), got)
+
+
+def expert_ops():
+    """A MoE layer's expert jobs (Hy-Memory's prefill): tile_a_rows_n and
+    glu_tile_a_n into single and paired blocks' A, scatter_add_rows_n of
+    jobs that share output rows, at Hy's d = 2048 and expert width 768."""
+    d, inter, n = 2048, 768, 300
+    nsingle, npair = 3, 2
+    kd = (d // TK, inter // TK)
+
+    def blocks(k):
+        # [pairs, then singles] of a part's A as mlir-air's HyPrefill lays
+        # them out (packing.a_layout), in one buffer of random bytes
+        size = M // TM * (k + 1) * TILE * (2 * npair + nsingle)
+        return rng.integers(0, 256, size, dtype=np.uint8)
+
+    def views(buf, k):
+        pa = M // TM * (k + 1) * 2 * TILE
+        sa = M // TM * (k + 1) * TILE
+        out = []
+        for i in range(npair):
+            v = buf[i * pa : (i + 1) * pa].reshape(M // TM, k + 1, 2, TILE)
+            out += [v[:, :k, 0], v[:, :k, 1]]
+        for i in range(nsingle):
+            o = npair * pa + i * sa
+            out.append(buf[o : o + sa].reshape(M // TM, k + 1, 1, TILE)[:, :k, 0])
+        return out
+
+    # rows of each job: distinct within a job, shared across jobs
+    lens = [128, 128, 128, 77, 128, 1, 50]
+    rows = [np.sort(rng.choice(n, t, replace=False)) for t in lens]
+    x = f32(n, d)
+    full = blocks(kd[0])
+    ref, got = full.copy(), full.copy()
+    AH.tile_a_rows_n(x, list(zip(rows, views(ref, kd[0]))), TM, TK)
+    T.tile_a_rows_n(x, list(zip(rows, views(got, kd[0]))), TM, TK)
+    check(f"tile_a_rows_n jobs={len(lens)}", ref, got)
+
+    # up | gate in turns of TK columns; gates past the exp clamps too
+    c = bf16(M * len(lens), 2 * inter, s=4.0)
+    far = np.asarray([-200.0, 100.0, -90.0, 89.0], np.float32)
+    c.reshape(-1)[::97] = far[np.arange(c[:, :].size)[::97] % 4].astype(bfloat16)
+    cj = [c[i * M : i * M + t] for i, t in enumerate(lens)]
+    full = blocks(kd[1])
+    ref, got = full.copy(), full.copy()
+    AH.glu_tile_a_n(list(zip(cj, lens, views(ref, kd[1]))), inter, TM, TK)
+    T.glu_tile_a_n(list(zip(cj, lens, views(got, kd[1]))), inter, TM, TK)
+    check(f"glu_tile_a_n jobs={len(lens)}", ref, got)
+
+    y = bf16(M * len(lens), 2048 + 64)
+    yj = [y[i * M : i * M + t] for i, t in enumerate(lens)]
+    wj = [rng.random(t).astype(np.float32) for t in lens]
+    for b in (np.zeros(d, np.float32), f32(d)):
+        out = f32(n, d)
+        ref, got = out.copy(), out.copy()
+        AH.scatter_add_rows_n(ref, list(zip(yj, rows, wj)), b, d)
+        T.scatter_add_rows_n(got, list(zip(yj, rows, wj)), b, d)
+        check(f"scatter_add_rows_n bias={'y' if b.any() else '0'}", ref, got)
+
+
 def main():
     with tempfile.TemporaryDirectory() as d:
         AH.build(d, 4)
         AH.load(d)
         f32_ops()
         bfp_ops()
+        q4k_ops()
+        expert_ops()
     # head_post against the build of a CPU without AVX-512 (what host.py
     # matches on one)
     with tempfile.TemporaryDirectory() as d:
