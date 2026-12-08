@@ -74,7 +74,8 @@ TRITON_FUSED_DENSE = (
 )
 
 # On PRs: Llama-3.2-1B takes the KV handoffs and the full-ELF decode, Gemma4-E2B
-# the other model family and the hetero prefill. Case names are those in `plan`.
+# the other model family and the hetero prefill, Qwen2.5-3B the split-score
+# attention (no weights). Case names are those in `plan`.
 PR_CASES = {
     "llama32_1b_q4nx": {
         "default",
@@ -103,6 +104,7 @@ PR_CASES = {
         "decode-vs-prefill",
         "superkernel",
     },
+    "qwen25_3b_q4nx": {"triton-fused-attention"},
 }
 
 # Greedy tokens to generate: at least as many as any recorded continuation.
@@ -229,6 +231,17 @@ def plan(ex, spec, fused):
                 d,
                 HIDE_IGPU,
                 npu_decode=True,
+            )
+        )
+    if ex == "qwen25_3b_q4nx":
+        # The fused prefill's attention with split scores, Qwen2.5's, alone
+        # against numpy: large, nearly equal scores over several K blocks.
+        cases.append(
+            Case(
+                "triton-fused-attention",
+                [sys.executable, "test_fp_attention_split.py"],
+                SHARED,
+                HIDE_IGPU,
             )
         )
     if ex == "llama32_1b_q4nx":
