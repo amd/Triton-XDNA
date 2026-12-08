@@ -1098,8 +1098,17 @@ class Launcher:
     def __init__(self, src, metadata):
         self.signature = list(src.signature.values())
         self.fp_fusion = bool(getattr(metadata, "enable_fp_fusion", False))
-        self.built = None
+        self.built = self.built_format = None
         self.device = self._run = None
+
+    @staticmethod
+    def _format():
+        """What a launch builds: an ELF when one is asked for
+        (npu_config.output_format), an xclbin otherwise, as before ELFs were
+        built."""
+        from .config import npu_config
+
+        return "elf" if npu_config.output_format == "elf" else "xclbin"
 
     def _build(self, ttir):
         import json
@@ -1114,9 +1123,7 @@ class Launcher:
         for path in sorted(set(re.findall(r'air\.schedule = "([^"]*)"', ttir))):
             with open(path, "rb") as f:
                 key.update(f.read())
-        # an ELF when one is asked for (npu_config.output_format); an xclbin
-        # otherwise, as before ELFs were built
-        fmt = "elf" if npu_config.output_format == "elf" else "xclbin"
+        fmt = self._format()
         key.update(
             f"{detect_npu_version()} {npu_config.bf16_emulation} {self.fp_fusion}".encode()
         )
@@ -1159,9 +1166,12 @@ class Launcher:
         from . import driver
         from .config import npu_config
 
-        if self.built is None:
+        # built once per format: a launch asking for another rebuilds, on a
+        # device of its own
+        if self.built is None or self.built_format != self._format():
+            self.release_session()
             ttir = function.decode() if isinstance(function, bytes) else function
-            self.built = self._build(ttir)
+            self.built, self.built_format = self._build(ttir), self._format()
         if npu_config.compile_only:
             return
         # Triton passes the launch metadata and hooks, then every argument.

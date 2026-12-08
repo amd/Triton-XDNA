@@ -198,8 +198,6 @@ class Scratchpad:
     """
 
     def __init__(self, run, params_path, command=None):
-        x = _xrt()
-        self._to_device = x.xclBOSyncDirection.XCL_BO_SYNC_BO_TO_DEVICE
         self._bo = run.get_ctrl_scratchpad_bo()
         self._words = np.frombuffer(self._bo.map(), dtype=np.uint32)
         params, commands = parse_params(params_path)
@@ -226,7 +224,18 @@ class Scratchpad:
         self._words[slot] = bits
 
     def sync(self):
-        self._bo.sync(self._to_device)
+        self._bo.sync(_xrt().xclBOSyncDirection.XCL_BO_SYNC_BO_TO_DEVICE)
+
+
+class _Scalars(dict):
+    """A sequence's run-time ints by argument index, any other index 0 (see
+    ElfDevice.parameters)."""
+
+    def __contains__(self, key):
+        return True
+
+    def __missing__(self, key):
+        return 0
 
 
 class ElfLaunch(_Run):
@@ -261,7 +270,7 @@ class ElfLaunch(_Run):
         if rt == self.rt:
             return
         if self.pad is not None:
-            for name, v in self.device.parameters(rt):
+            for name, v in self.device.parameters(rt, f"main:{self.seq}"):
                 self.pad.write(name, v)
             self.pad.sync()
         self.rt = rt
@@ -328,8 +337,14 @@ class ElfDevice(_Launches):
         """Whether `command` reads scratchpad parameters."""
         return bool(self.commands.get(command))
 
-    def parameters(self, rt):
-        """(name, value) of every scratchpad parameter, the run-time
-        arguments `rt` being the sequence's arguments after its buffers."""
-        scalars = {self.nargs + i: int(v) for i, v in enumerate(rt)}
-        return self.host.parameters(self.params, scalars)
+    def parameters(self, rt, command):
+        """(name, value) of each scratchpad parameter `command` reads, the
+        run-time arguments `rt` being its sequence's arguments after its
+        buffers. mlir-air's _HostSide evaluates every parameter of
+        params.txt, and another sequence's may be set from an argument this
+        one does not have: those read as 0 and are dropped."""
+        names = set(self.commands.get(command, ()))
+        scalars = _Scalars({self.nargs + i: int(v) for i, v in enumerate(rt)})
+        return [
+            (n, v) for n, v in self.host.parameters(self.params, scalars) if n in names
+        ]

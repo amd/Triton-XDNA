@@ -1640,19 +1640,43 @@ def elf_runs(script, direct, tmp):
     """Kernels built as full ELFs (npu_config.output_format): a host
     transfer at a run-time offset, a core given a run-time scalar, transfers
     cores start; each run's scalars written to its scratchpad."""
+    from triton.backends.amd_triton_npu import npu_runner
     from triton.backends.amd_triton_npu.config import config_context
     from triton.backends.amd_triton_npu.driver_scope import driver_scope
 
-    with config_context(output_format="elf"):
-        print("elf late_offset:", flush=True)
-        run_late_offset(direct, True, os.path.join(tmp, "elf_late_offset"))
-        print("elf core_put:", flush=True)
-        run_core_put(direct, True, os.path.join(tmp, "elf_core_put"))
-        print("elf table:", flush=True)
-        kernel, extra, kwargs, ref, n = CASES["table"]
-        kw = dict(NW=WAVES, D=n, DP=1 << (n - 1).bit_length(), S=script, **kwargs)
-        with driver_scope("npu"):
-            run("elf table", kernel, extra, kw, ref, n)
+    # each case must run on an ELF device: the kernels ran as xclbins
+    # earlier in this process, and a launch built for one format must not
+    # serve another
+    opened = []
+    init = npu_runner.ElfDevice.__init__
+
+    def counted(self, *a, **k):
+        opened.append(self)
+        init(self, *a, **k)
+
+    def on_elf(name, before):
+        check(len(opened) > before, f"{name}: on an ELF device")
+
+    npu_runner.ElfDevice.__init__ = counted
+    try:
+        with config_context(output_format="elf"):
+            print("elf late_offset:", flush=True)
+            n0 = len(opened)
+            run_late_offset(direct, True, os.path.join(tmp, "elf_late_offset"))
+            on_elf("elf late_offset", n0)
+            print("elf core_put:", flush=True)
+            n0 = len(opened)
+            run_core_put(direct, True, os.path.join(tmp, "elf_core_put"))
+            on_elf("elf core_put", n0)
+            print("elf table:", flush=True)
+            kernel, extra, kwargs, ref, n = CASES["table"]
+            kw = dict(NW=WAVES, D=n, DP=1 << (n - 1).bit_length(), S=script, **kwargs)
+            n0 = len(opened)
+            with driver_scope("npu"):
+                run("elf table", kernel, extra, kw, ref, n)
+            on_elf("elf table", n0)
+    finally:
+        npu_runner.ElfDevice.__init__ = init
 
 
 def main():

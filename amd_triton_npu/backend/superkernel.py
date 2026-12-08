@@ -1165,12 +1165,15 @@ def _write_through_buffers(m):
     """In each herd of kernel module `m`, make the vector writes into the
     core's own buffers through views of them (memref.reinterpret_cast of a
     1-D buffer, unit stride) write the buffers themselves, at the view's
-    offset. AIR orders a buffer's writes before the channel transfers that
+    offset; only unmasked writes known in bounds, which the view would not
+    clip. AIR orders a buffer's writes before the channel transfers that
     read it by the buffer they name: through a view, which triton-shared
     hoists to the top of the herd, a write is not seen, and the core may
     write a buffer its DMA is still sending (for a packet, its header too)."""
     from air.dialects import arith, vector
     from air.ir import (
+        ArrayAttr,
+        BoolAttr,
         DenseI64ArrayAttr,
         IndexType,
         InsertionPoint,
@@ -1203,6 +1206,12 @@ def _write_through_buffers(m):
                     w = u.owner
                     if w.name != "vector.transfer_write" or u.operand_number != 1:
                         continue
+                    # only a write that stays inside the view: a masked one,
+                    # or one not known in bounds, the view would clip
+                    if len(w.operands) != 3 or not all(
+                        BoolAttr(b).value for b in ArrayAttr(w.attributes["in_bounds"])
+                    ):
+                        continue
                     with InsertionPoint(w):
                         if offs[0] == ShapedType.get_dynamic_stride_or_offset():
                             base = dyn[0]
@@ -1211,8 +1220,6 @@ def _write_through_buffers(m):
                                 idx, IntegerAttr.get(idx, offs[0])
                             ).result
                         at = arith.AddIOp(base, w.operands[2]).result
-                        if len(w.operands) != 3:  # masked: left as it is
-                            continue
                         vector.TransferWriteOp(
                             None,
                             w.operands[0],
@@ -1359,23 +1366,32 @@ def _lower_transfers(m, transfers, args=()):
 
 
 def _bd_wraps(offsets, sizes, strides, zero, align, limit=BD_WRAP):
-    """offsets, sizes, strides with each size over `limit` split in two, as
-    aircc tiles a wrap a BD cannot hold: an outer size times an inner one,
-    the largest factor of it up to `limit` (a multiple of `align` elements
-    for the contiguous dimension); the outer dimension's offset `zero`. A
-    size with no such factor is left whole, for aircc to report."""
+    """offsets, sizes, strides with each size over `limit` split, as aircc
+    tiles a wrap a BD cannot hold: into the largest factor of it up to
+    `limit` (a multiple of `align` elements for the contiguous dimension)
+    and the rest, the rest split again while it is over `limit`; the new
+    outer dimensions' offset `zero`. A size with no such factor is left
+    whole, for aircc to report."""
+
+    def split(n, st, step):
+        # (size, stride) pieces of a dimension of n at stride st, outermost
+        # first
+        if n <= limit:
+            return [(n, st)]
+        # (a factor of 1 is no split)
+        inner = next(
+            (f for f in range(limit - limit % step, 1, -step) if n % f == 0), 0
+        )
+        if not inner:
+            return [(n, st)]
+        return split(n // inner, st * inner, 1) + [(inner, st)]
+
     out = ([], [], [])
     for o, n, st in zip(offsets, sizes, strides):
-        step = align if st == 1 else 1
-        inner = next(
-            (f for f in range(limit - limit % step, 0, -step) if n % f == 0), 0
-        )
-        if n > limit and inner:
-            for lst, v in zip(out, (zero, n // inner, st * inner)):
+        pieces = split(n, st, align if st == 1 else 1)
+        for k, (size, stride) in enumerate(pieces):
+            for lst, v in zip(out, (o if k == len(pieces) - 1 else zero, size, stride)):
                 lst.append(v)
-            n = inner
-        for lst, v in zip(out, (o, n, st)):
-            lst.append(v)
     return out
 
 
