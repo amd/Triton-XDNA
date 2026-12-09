@@ -58,8 +58,9 @@ MODELS = {
     "gemma4_e4b_q4nx": "gemma4-e4b",
 }
 
-# The dense models `--prefill-engine triton-fused` runs (fp_superkernel), as
-# examples/llm_q4nx/harness.py's TRITON_FUSED_DENSE.
+# The dense models `--prefill-engine triton-fused` runs (fp_superkernel), by
+# example directory (examples/llm_q4nx/harness.py's TRITON_FUSED_DENSE lists
+# them by mlir-air's model keys).
 TRITON_FUSED_DENSE = (
     "llama32_1b_q4nx",
     "llama32_3b_q4nx",
@@ -68,10 +69,13 @@ TRITON_FUSED_DENSE = (
     "qwen3_4b_q4nx",
     "qwen3_8b_q4nx",
     "gemma3_4b_q4nx",
+    "qwen25_3b_q4nx",
+    "qwen25_7b_q4nx",
 )
 
 # On PRs: Llama-3.2-1B takes the KV handoffs and the full-ELF decode, Gemma4-E2B
-# the other model family and the hetero prefill. Case names are those in `plan`.
+# the other model family and the hetero prefill, Qwen2.5-3B the split-score
+# attention (no weights). Case names are those in `plan`.
 PR_CASES = {
     "llama32_1b_q4nx": {
         "default",
@@ -100,6 +104,7 @@ PR_CASES = {
         "decode-vs-prefill",
         "superkernel",
     },
+    "qwen25_3b_q4nx": {"triton-fused-attention"},
 }
 
 # Greedy tokens to generate: at least as many as any recorded continuation.
@@ -226,6 +231,17 @@ def plan(ex, spec, fused):
                 d,
                 HIDE_IGPU,
                 npu_decode=True,
+            )
+        )
+    if ex == "qwen25_3b_q4nx":
+        # The fused prefill's attention with split scores, Qwen2.5's, alone
+        # against numpy: large, nearly equal scores over several K blocks.
+        cases.append(
+            Case(
+                "triton-fused-attention",
+                [sys.executable, "test_fp_attention_split.py"],
+                SHARED,
+                HIDE_IGPU,
             )
         )
     if ex == "llama32_1b_q4nx":

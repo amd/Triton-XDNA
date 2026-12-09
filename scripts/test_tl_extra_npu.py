@@ -369,8 +369,11 @@ def test_prefill_config_refuses_other_models():
     assert (e4.dense, e4.package) == (None, "gemma4_e4b_q4nx"), e4
     ll = npu.PrefillConfig("llama-3.2-1b")
     assert (ll.dense, ll.package) == ("llama32_1b_q4nx", "shared"), ll
+    qw = npu.PrefillConfig("qwen2.5-3b")
+    assert (qw.dense, qw.package) == ("qwen25_3b_q4", "shared"), qw
     try:
-        npu.PrefillConfig("qwen2.5-3b")
+        # mlir-air has a gpt-oss-20b example but no fused prefill for it
+        npu.PrefillConfig("gpt-oss-20b")
     except npu.PrefillConfigError:
         return
     raise AssertionError("a model without a fused prefill builder was accepted")

@@ -76,7 +76,7 @@ def attn_kinds(desc, g):
     each."""
     from . import attention as A
 
-    return [A.Kind(g.dh, g.lkp)], [desc.heads // 2]
+    return [A.Kind(g.dh, g.lkp, g.split_scores)], [desc.heads // 2]
 
 
 def attn_windows(cfg, op):
