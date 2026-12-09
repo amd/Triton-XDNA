@@ -216,3 +216,59 @@ def written_pointer_args(src) -> "set[int] | None":
 # Bare-name calls that cannot store, so they do not defeat the analysis above.
 # Anything else called by bare name is assumed to be able to write anything.
 _CANNOT_STORE = frozenset({"range", "len", "min", "max", "abs", "float", "int"})
+
+
+def write_only_pointer_args(src) -> "set[int]":
+    """Positional indices of the pointer arguments a kernel writes and never reads.
+
+    An argument qualifies when its name appears in the kernel only inside the
+    address of a ``tl.store``, and at least once. Used by
+    ``npu_config.skip_write_only_upload``.
+    """
+    import ast
+
+    fn = getattr(src, "fn", None)
+    inner = getattr(fn, "fn", None)
+    source = getattr(fn, "src", None)
+    names = getattr(fn, "arg_names", None)
+    if not source or not names:
+        return set()
+    try:
+        tree = ast.parse(textwrap.dedent(source))
+    except SyntaxError:
+        return set()
+
+    tl_aliases = {"tl"}
+    for name, value in getattr(inner, "__globals__", {}).items():
+        if getattr(value, "__name__", None) == "triton.language":
+            tl_aliases.add(name)
+
+    _, signature = extract_signature_and_constants(src)
+    index = {
+        name: i
+        for i, name in enumerate(names)
+        if isinstance(signature.get(i), str) and signature[i].startswith("*")
+    }
+
+    stored, in_store_address = set(), set()
+    for node in ast.walk(tree):
+        if (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and node.func.attr == "store"
+            and isinstance(node.func.value, ast.Name)
+            and node.func.value.id in tl_aliases
+            and node.args
+        ):
+            for n in ast.walk(node.args[0]):
+                if isinstance(n, ast.Name) and n.id in index:
+                    stored.add(index[n.id])
+                    in_store_address.add(id(n))
+
+    # The parameter list does not count: its names are ast.arg, not ast.Name.
+    elsewhere = {
+        index[n.id]
+        for n in ast.walk(tree)
+        if isinstance(n, ast.Name) and n.id in index and id(n) not in in_store_address
+    }
+    return stored - elsewhere
