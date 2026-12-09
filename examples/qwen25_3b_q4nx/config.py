@@ -102,6 +102,10 @@ BOS = 151643
 #: harness stops propagating it (see `harness.air_inference_module`).
 EXPECT_IDS = [12095, 13, 576, 6722, 315, 17689, 374, 24081, 13, 576]
 
+#: The decode's after a hetero prefill (`--backend hetero`: RoPE and attention
+#: on the iGPU). From the third token it departs from EXPECT_IDS.
+EXPECT_IDS_HETERO = [12095, 13, 12095, 374, 7407, 304, 279, 10200, 315, 9625]
+
 MODEL_DEFAULT = os.environ.get(
     "Q4NX_MODEL_SOURCE", "FastFlowLM/Qwen2.5-3B-Instruct-NPU2"
 )
