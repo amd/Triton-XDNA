@@ -1,0 +1,7 @@
+air_project/
+__pycache__/
+params.txt
+data.txt
+results.tsv
+sweep*.tsv
+sweep*.log
