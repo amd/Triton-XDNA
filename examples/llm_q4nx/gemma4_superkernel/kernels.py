@@ -24,43 +24,79 @@ def bf_parts(a):
 
 
 @triton.jit
+def rbf(x):
+    """f32 x rounded to bf16, as f32. The select keeps the round from folding
+    away (convert-vector-to-aievec folds extf(truncf(x)) to x)."""
+    t = x.to(tl.bfloat16)
+    t = tl.where(t != t, tl.zeros_like(t), t)
+    return t.to(tl.float32)
+
+
+@triton.jit
+def sbf(x):
+    """scalar f32 x rounded to bf16, as f32 (a scalar round does not fold)"""
+    return x.to(tl.bfloat16).to(tl.float32)
+
+
+@triton.jit
+def mul_f32_s(v1, s, N: tl.constexpr):
+    """v1 times a broadcast scalar s as aie_api multiplies f32 vectors on
+    aie2p (mul_elem_*_accuracy_safe): each operand as three bf16 parts, the
+    nine exact products summed in that function's order. s's parts are
+    taken on the scalar (an op on a broadcast is done on the scalar, where
+    the vector round's guard would not lower)."""
+    d = sbf(s)
+    e = sbf(s - d)
+    f = sbf((s - d) - e)
+    dv = tl.full([N], d, tl.float32)
+    ev = tl.full([N], e, tl.float32)
+    fv = tl.full([N], f, tl.float32)
+    a = rbf(v1)
+    b = rbf(v1 - a)
+    c = rbf((v1 - a) - b)
+    t = c * fv
+    t = t + c * ev
+    t = t + b * fv
+    t = t + a * fv
+    t = t + b * ev
+    t = t + dv * c
+    t = t + b * dv
+    t = t + a * ev
+    t = t + a * dv
+    return t
+
+
+@triton.jit
 def rms_norm(y, x, w, sq, D: tl.constexpr, EPS: tl.constexpr):
-    """y = x w / sqrt(mean(x^2) + EPS), each D bf16 at its pointer, x w
-    scaled in f32 and rounded once; sq a buffer of 64 f32."""
-    k = tl.arange(0, 32)
-    tl.store(sq + k, tl.zeros([32], tl.float32))
+    """rms_residual.cc rms_norm: y = bf16((x w) r), r = 1 / sqrt(mean(x^2) +
+    EPS) by the bit-level guess and two Newton steps. The squares summed
+    in 16 lanes, then the lanes; sq a buffer of 64 f32 (64-byte aligned)."""
+    k = tl.arange(0, 16)
+    k32 = tl.arange(0, 32)
+    tl.store(sq + k, tl.zeros([16], tl.float32))
+    # 32 x a load (a 16-lane load at an odd 16 would be unaligned and read
+    # the 64-byte block below); its two halves added in turn, as the kernel
+    # adds its 16s
     for c in range(D // 32):
-        v = tl.load(x + c * 32 + k).to(tl.float32)
-        tl.store(sq + k, tl.load(sq + k) + v * v)
-    # Fold the upper 16 lanes onto the lower ones with a 32-lane add (the
-    # f32 sum of a vector is a 16-lane op, and narrower f32 adds lose an
-    # operand), then sum lanes 0 .. 15.
-    h = tl.arange(0, 16)
-    tl.store(sq + 32 + h, tl.load(sq + 16 + h))
-    tl.store(sq + 48 + h, tl.zeros([16], tl.float32))
-    tl.store(sq + k, tl.load(sq + k) + tl.load(sq + 32 + k))
-    ms = tl.sum(tl.load(sq + h)) * (1.0 / D) + EPS
-    # 1 / sqrt(ms): the bit-level first guess, then two Newton steps
+        v = tl.load(x + c * 32 + k32).to(tl.float32)
+        tl.store(sq + 16 + k32, v * v)
+        a = tl.load(sq + k) + tl.load(sq + 16 + k)
+        tl.store(sq + k, a + tl.load(sq + 32 + k))
+    # the 16 lanes' sum, halved as aie::reduce_add halves them (scalar adds
+    # through sq instead read stale values in a second call)
+    s = tl.sum(tl.load(sq + k))
+    ms = s * (1.0 / D)
+    ms = ms + EPS
+    x2 = ms * 0.5
     # not >> 1: mlir-aie makes a scalar shift a rounding SRS
     i = 0x5F3759DF - ms.to(tl.int32, bitcast=True) // 2
     r = i.to(tl.float32, bitcast=True)
-    r = r * (1.5 - 0.5 * ms * r * r)
-    r = r * (1.5 - 0.5 * ms * r * r)
-    # r as three bf16 parts, x w (a product of two bf16) as two: their
-    # products are the cores' bf16 MACs
-    rh = r.to(tl.bfloat16)
-    rr = r - rh.to(tl.float32)
-    rm = rr.to(tl.bfloat16)
-    rl = (rr - rm.to(tl.float32)).to(tl.bfloat16)
+    r = r * (1.5 - x2 * r * r)
+    r = r * (1.5 - x2 * r * r)
     for c in range(D // 32):
-        o = c * 32 + k
+        o = c * 32 + k32
         xw = tl.load(x + o).to(tl.float32) * tl.load(w + o).to(tl.float32)
-        xh = xw.to(tl.bfloat16).to(tl.float32)
-        xm = (xw - xh).to(tl.bfloat16).to(tl.float32)
-        s = xh * splat(rl, 32) + xm * splat(rm, 32)
-        s += xh * splat(rm, 32) + xm * splat(rh, 32)
-        s += xh * splat(rh, 32)
-        tl.store(y + o, s.to(tl.bfloat16))
+        tl.store(y + o, mul_f32_s(xw, r, 32).to(tl.bfloat16))
 
 
 @triton.jit
@@ -469,10 +505,11 @@ def attn_merge(o, ba, bb, lst, ct, cs):
 
 @triton.jit
 def q4_group_b(xq, w, acc, t, sx, g):
-    """Group g (32 columns) of a q4 block at w times x, added to acc: the
-    group's 32 rows' nibble products in bf16 MACs, the partial rounded to
-    bf16, scaled, plus the group's min times its sum of x. x as q4_prep
-    leaves it at xq and sx; t a buffer of 32 f32."""
+    """Group g (32 columns) of a q4 block at w times x, added to acc, each
+    step a mac where q4_k.h has one (the cores' mac rounds its accumulate
+    unlike an add): the group's 32 rows' nibble products into t, then acc =
+    mac(mac(acc, bf16(t), scale), min, bf16(sum x)). x as q4_prep leaves it
+    at xq and sx; t a buffer of 32 f32."""
     r = tl.arange(0, 32)
     tl.store(t + r, tl.zeros([32], tl.float32))
     for j in range(8):
@@ -480,19 +517,18 @@ def q4_group_b(xq, w, acc, t, sx, g):
         tj = tl.load(t + r)
         c = xq + g * 32 + j * 4
         for s in tl.static_range(4):
-            # column 4 j + s times 2^(4 s), exactly, as bf16; the top
-            # nibble's word converted unsigned
             if s == 3:
                 q = (v & -4096).to(tl.uint16, bitcast=True).to(tl.bfloat16)
             else:
                 q = (v & (15 << (4 * s))).to(tl.bfloat16)
-            tj += q.to(tl.float32) * splat(tl.load(c + s), 32)
+            tj = tl.fma(q.to(tl.float32), splat(tl.load(c + s), 32), tj)
         tl.store(t + r, tj)
-    part = tl.load(t + r).to(tl.bfloat16).to(tl.float32)
+    part = rbf(tl.load(t + r))
     red = splat(tl.load(sx + g).to(tl.bfloat16), 32)
     scale = tl.load(w + g * 32 + r).to(tl.bfloat16, bitcast=True).to(tl.float32)
     mn = tl.load(w + 256 + g * 32 + r).to(tl.bfloat16, bitcast=True).to(tl.float32)
-    tl.store(acc + r, tl.load(acc + r) + part * scale + mn * red)
+    a = tl.fma(part, scale, tl.load(acc + r))
+    tl.store(acc + r, tl.fma(mn, red, a))
 
 
 @triton.jit
@@ -510,12 +546,16 @@ def q4_prep(xb, xq, sx, tab):
     every block of those columns: x scaled for q4_group_b in xq (256 bf16;
     column c of a word holds its nibble times 2^(4 (c mod 4)), so x[c] is
     scaled by 2^(-4 (c mod 4)), a word's 4 adjacent) and each group's sum
-    of x in sx (8 f32); tab q4_shift_table's."""
+    of x in sx (8 f32) as proj_qmm.cc forms it, aie::reduce_add of 32 bf16:
+    f32 lanes added in halves (i with i + 16, then a 16-lane tl.sum, which
+    halves the same way); tab q4_shift_table's."""
+    k16 = tl.arange(0, 16)
+    for g in range(8):
+        h = tl.load(xb + g * 32 + k16).to(tl.float32) + tl.load(
+            xb + g * 32 + 16 + k16
+        ).to(tl.float32)
+        tl.store(sx + g, tl.sum(h))
     k = tl.arange(0, 256)
-    xs = tl.reshape(tl.load(xb + k), [8, 32]).to(tl.float32)
-    tl.store(sx + tl.arange(0, 8), tl.sum(xs, axis=1))
-    # times 2^(-4 (c mod 4)): the bf16 exponent less 4 (c mod 4); x too
-    # small for that (below 2^-110, or 0) as 0
     xb16 = tl.load(xb + k).to(tl.int16, bitcast=True)
     sh = tl.load(tab + k)
     ok = (xb16 & 32640) > sh

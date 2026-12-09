@@ -73,11 +73,14 @@ from .geom import (
     SWA,
 )
 from .kernels import (
+    MASKED,
     glu_silu,
     kv_block,
+    kv_block_1x8,
     kv_fin,
     q40_groups,
     qk_block,
+    qk_block_split,
     real_heads,
     real_heads2,
     rope,
@@ -374,23 +377,42 @@ def kv_core1(arm, pos, CU: tl.constexpr):
 
 
 @triton.jit
-def qk_scores(q, kb, mst, pc, acc, tmp, sb, mb, blk, pos, G: tl.constexpr):
-    """Group G's (a kv head's 4 q heads') scores of block blk."""
-    qk_block(
-        q + G * (QB // NQG_),
-        kb,
-        mst + G * 32,
-        pc + G * 96,
-        acc,
-        tmp,
-        sb,
-        mb,
-        blk,
-        pos + 1,
-        0,
-        NCH_,
-        SCALE_,
-    )
+def qk_scores(q, kb, mst, pc, acc, tmp, sb, mb, lb, blk, pos, G: tl.constexpr):
+    """Group G's (a kv head's 4 q heads') scores of block blk (with q/k
+    biases, as update_split takes them)."""
+    if BIAS_:
+        qk_block_split(
+            q + G * (QB // NQG_),
+            kb,
+            mst + G * 32,
+            pc + G * 96,
+            acc,
+            tmp,
+            sb,
+            mb,
+            lb,
+            blk,
+            pos + 1,
+            0,
+            NCH_,
+            SCALE_,
+        )
+    else:
+        qk_block(
+            q + G * (QB // NQG_),
+            kb,
+            mst + G * 32,
+            pc + G * 96,
+            acc,
+            tmp,
+            sb,
+            mb,
+            blk,
+            pos + 1,
+            0,
+            NCH_,
+            SCALE_,
+        )
 
 
 @triton.jit
@@ -415,8 +437,19 @@ def qk_core2(arm, pos, CU: tl.constexpr):
     tmp = air.alloc([64], tl.float32, memory_space=air.L1)
     sb = air.alloc([64], tl.float32, memory_space=air.L1)
     mb = air.alloc([64], tl.float32, memory_space=air.L1)
+    lb = air.alloc([64], tl.float32, memory_space=air.L1)
     for _ in range((arm != 0).to(tl.int32)):
-        tl.store(mst + tl.arange(0, 64), tl.full([64], -1.0e4, tl.float32))
+        if BIAS_:
+            # update_split's (m_hi, m_lo) per head: (bf16 -max, 0)
+            for g in tl.static_range(2):
+                tl.store(
+                    mst + g * 32 + tl.arange(0, 16), tl.full([16], MASKED, tl.float32)
+                )
+                tl.store(
+                    mst + g * 32 + 16 + tl.arange(0, 16), tl.zeros([16], tl.float32)
+                )
+        else:
+            tl.store(mst + tl.arange(0, 64), tl.full([64], MASKED, tl.float32))
         air.ChannelGet("toAttnQ", q, indices=[CU], sizes=[QB])
         n2 = ((pos + 16) // 16 + 1) // 2
         for i in range(n2):
@@ -424,20 +457,20 @@ def qk_core2(arm, pos, CU: tl.constexpr):
             air.ChannelGet("toK", ka, indices=[CU], sizes=[HB])
             if KVPC_ == 2:
                 air.ChannelGet("toK", kb, indices=[CU], sizes=[HB])
-                qk_scores(q, ka, mst, pc, acc, tmp, sb, mb, b, pos, 0)
-                qk_scores(q, kb, mst, pc, acc, tmp, sb, mb, b, pos, 1)
+                qk_scores(q, ka, mst, pc, acc, tmp, sb, mb, lb, b, pos, 0)
+                qk_scores(q, kb, mst, pc, acc, tmp, sb, mb, lb, b, pos, 1)
             else:
-                qk_scores(q, ka, mst, pc, acc, tmp, sb, mb, b, pos, 0)
-                qk_scores(q, ka, mst, pc, acc, tmp, sb, mb, b, pos, 1)
+                qk_scores(q, ka, mst, pc, acc, tmp, sb, mb, lb, b, pos, 0)
+                qk_scores(q, ka, mst, pc, acc, tmp, sb, mb, lb, b, pos, 1)
             air.ChannelPut("sPC", pc, indices=[CU], offsets=[0], sizes=[192])
             air.ChannelGet("toK", ka1, indices=[CU], sizes=[HB])
             if KVPC_ == 2:
                 air.ChannelGet("toK", kb1, indices=[CU], sizes=[HB])
-                qk_scores(q, ka1, mst, pc1, acc, tmp, sb, mb, b + 1, pos, 0)
-                qk_scores(q, kb1, mst, pc1, acc, tmp, sb, mb, b + 1, pos, 1)
+                qk_scores(q, ka1, mst, pc1, acc, tmp, sb, mb, lb, b + 1, pos, 0)
+                qk_scores(q, kb1, mst, pc1, acc, tmp, sb, mb, lb, b + 1, pos, 1)
             else:
-                qk_scores(q, ka1, mst, pc1, acc, tmp, sb, mb, b + 1, pos, 0)
-                qk_scores(q, ka1, mst, pc1, acc, tmp, sb, mb, b + 1, pos, 1)
+                qk_scores(q, ka1, mst, pc1, acc, tmp, sb, mb, lb, b + 1, pos, 0)
+                qk_scores(q, ka1, mst, pc1, acc, tmp, sb, mb, lb, b + 1, pos, 1)
             air.ChannelPut("sPC", pc1, indices=[CU], offsets=[0], sizes=[192])
 
 
@@ -458,7 +491,8 @@ def kv_core2(arm, pos, CU: tl.constexpr):
     pc1 = air.alloc([192], tl.bfloat16, memory_space=air.L1)
     y = air.alloc([YB * 2], tl.float32, memory_space=air.L1)
     lst = air.alloc([64], tl.float32, memory_space=air.L1)
-    ct = air.alloc([32], tl.float32, memory_space=air.L1)
+    ct = air.alloc([32], tl.bfloat16, memory_space=air.L1)
+    zb = air.alloc([32], tl.float32, memory_space=air.L1)
     o = air.alloc([QB], tl.bfloat16, memory_space=air.L1)
     if QPC_ < 8:
         o2 = air.alloc([NCH_ * QPC_ * 8], tl.bfloat16, memory_space=air.L1)
@@ -468,26 +502,29 @@ def kv_core2(arm, pos, CU: tl.constexpr):
             tl.store(y + c * 32 + k, tl.zeros([32], tl.float32))
         for g in tl.static_range(2):
             tl.store(lst + g * 32 + k, tl.zeros([32], tl.float32))
+        tl.store(zb + k, tl.zeros([32], tl.float32))
         n2 = ((pos + 16) // 16 + 1) // 2
         for i in range(n2):
             air.ChannelGet("toV", va, indices=[CU], sizes=[HB])
             if KVPC_ == 2:
                 air.ChannelGet("toV", vb, indices=[CU], sizes=[HB])
             air.ChannelGet("sPC", pc, indices=[CU], sizes=[192])
-            kv_block(va, pc, y, lst, ct, NCH_)
             if KVPC_ == 2:
-                kv_block(vb, pc + 96, y + YB, lst + 32, ct, NCH_)
+                kv_block(va, pc, y, lst, ct, zb, NCH_)
+                kv_block(vb, pc + 96, y + YB, lst + 32, ct, zb, NCH_)
             else:
-                kv_block(va, pc + 96, y + YB, lst + 32, ct, NCH_)
+                kv_block_1x8(va, pc, y, lst, ct, zb, NCH_)
+                kv_block_1x8(va, pc + 96, y + YB, lst + 32, ct, zb, NCH_)
             air.ChannelGet("toV", va1, indices=[CU], sizes=[HB])
             if KVPC_ == 2:
                 air.ChannelGet("toV", vb1, indices=[CU], sizes=[HB])
             air.ChannelGet("sPC", pc1, indices=[CU], sizes=[192])
-            kv_block(va1, pc1, y, lst, ct, NCH_)
             if KVPC_ == 2:
-                kv_block(vb1, pc1 + 96, y + YB, lst + 32, ct, NCH_)
+                kv_block(va1, pc1, y, lst, ct, zb, NCH_)
+                kv_block(vb1, pc1 + 96, y + YB, lst + 32, ct, zb, NCH_)
             else:
-                kv_block(va1, pc1 + 96, y + YB, lst + 32, ct, NCH_)
+                kv_block_1x8(va1, pc1, y, lst, ct, zb, NCH_)
+                kv_block_1x8(va1, pc1 + 96, y + YB, lst + 32, ct, zb, NCH_)
         for g in tl.static_range(2):
             kv_fin(o + g * YB, y + g * YB, lst + g * 32, ct, NCH_)
         if QPC_ == 8:

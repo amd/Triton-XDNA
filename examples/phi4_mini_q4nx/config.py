@@ -91,10 +91,11 @@ EXPECT_IDS_AIR_FUSED = [12650, 11, 1118, 382, 261, 5030, 5542, 395, 1617, 9674]
 #: on the iGPU): its tenth token is not EXPECT_IDS's.
 EXPECT_IDS_HETERO = EXPECT_IDS_AIR_FUSED
 
-#: The superkernel decode's (`--decode superkernel`) after either prefill:
-#: what mlir-air's decode gives after the Triton one.
-EXPECT_IDS_SUPERKERNEL = EXPECT_IDS
-EXPECT_IDS_SUPERKERNEL_AIR_FUSED = EXPECT_IDS
+#: The superkernel decode's (`--decode superkernel`) after either prefill.
+#: After the Triton prefill its tenth token is not mlir-air's decode's
+#: (EXPECT_IDS).
+EXPECT_IDS_SUPERKERNEL = EXPECT_IDS_AIR_FUSED
+EXPECT_IDS_SUPERKERNEL_AIR_FUSED = EXPECT_IDS_AIR_FUSED
 
 MODEL_DEFAULT = os.environ.get(
     "Q4NX_MODEL_SOURCE", "FastFlowLM/Phi4-mini-Instruct-NPU2"
