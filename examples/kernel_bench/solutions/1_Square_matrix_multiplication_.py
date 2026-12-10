@@ -5,6 +5,7 @@
 Full-K output-tile matmul on the NPU; the transform tiles K into L2 chunks and
 maps the M/N sub-tiles onto the herd.
 """
+
 import sys
 from pathlib import Path
 
@@ -22,10 +23,23 @@ BN = 256
 
 
 @triton.jit
-def _mm(A, B, C, M: tl.constexpr, N: tl.constexpr, K: tl.constexpr,
-        sam: tl.constexpr, sak: tl.constexpr, sbk: tl.constexpr, sbn: tl.constexpr,
-        scm: tl.constexpr, scn: tl.constexpr,
-        BLOCK_SIZE_M: tl.constexpr, BLOCK_SIZE_N: tl.constexpr, BLOCK_SIZE_K: tl.constexpr):
+def _mm(
+    A,
+    B,
+    C,
+    M: tl.constexpr,
+    N: tl.constexpr,
+    K: tl.constexpr,
+    sam: tl.constexpr,
+    sak: tl.constexpr,
+    sbk: tl.constexpr,
+    sbn: tl.constexpr,
+    scm: tl.constexpr,
+    scn: tl.constexpr,
+    BLOCK_SIZE_M: tl.constexpr,
+    BLOCK_SIZE_N: tl.constexpr,
+    BLOCK_SIZE_K: tl.constexpr,
+):
     pid_m = tl.program_id(0)
     pid_n = tl.program_id(1)
     offs_m = pid_m * BLOCK_SIZE_M + tl.arange(0, BLOCK_SIZE_M)
@@ -50,8 +64,23 @@ class ModelNew(torch.nn.Module):
         b = B.to(torch.bfloat16).contiguous()
         c = torch.empty((M, N), dtype=torch.float32)
         grid = (M // BM, N // BN)
-        self._ck(_mm, grid, a, b, c, M, N, K,
-                 a.stride(0), a.stride(1), b.stride(0), b.stride(1),
-                 c.stride(0), c.stride(1),
-                 BLOCK_SIZE_M=BM, BLOCK_SIZE_N=BN, BLOCK_SIZE_K=K)
+        self._ck(
+            _mm,
+            grid,
+            a,
+            b,
+            c,
+            M,
+            N,
+            K,
+            a.stride(0),
+            a.stride(1),
+            b.stride(0),
+            b.stride(1),
+            c.stride(0),
+            c.stride(1),
+            BLOCK_SIZE_M=BM,
+            BLOCK_SIZE_N=BN,
+            BLOCK_SIZE_K=K,
+        )
         return c

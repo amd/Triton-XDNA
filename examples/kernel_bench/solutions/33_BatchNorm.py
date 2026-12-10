@@ -5,6 +5,7 @@ Train mode with untrained affine, so batch statistics: per channel over (N,H,W),
 y = (x - mean)/sqrt(var + eps). Sums via ones-matmul reductions on the NPU,
 two-pass variance, rsqrt with a Newton step, broadcast normalize.
 """
+
 import sys
 from pathlib import Path
 
@@ -15,13 +16,20 @@ from triton.backends.amd_triton_npu.config import set_config
 
 sys.path.append(str(Path(__file__).resolve().parent.parent))
 from matmul_util import MatmulNPU, _rows_sum, _rows_sumsq
-from npu_util import (CachedKernel, chunked_apply, RowBroadcast, UNARY_BF16, BINARY_BF16,
-                      EW_BLOCK, EW_CHUNK)
+from npu_util import (
+    CachedKernel,
+    chunked_apply,
+    RowBroadcast,
+    UNARY_BF16,
+    BINARY_BF16,
+    EW_BLOCK,
+    EW_CHUNK,
+)
 
 BN, C, H, W = 64, 64, 512, 512
-M = BN * H * W                # per-channel reduce size
+M = BN * H * W  # per-channel reduce size
 EPS = 1e-5
-P = 2 * EW_BLOCK              # grid 2; single-program grids do not build
+P = 2 * EW_BLOCK  # grid 2; single-program grids do not build
 
 
 @triton.jit
@@ -41,7 +49,7 @@ def _rstd(X, Y, EPSV: tl.constexpr, BLOCK_SIZE: tl.constexpr):
     o = tl.program_id(0) * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
     x = tl.load(X + o).to(tl.float32) + EPSV
     r = tl.math.rsqrt(x)
-    r = r * (1.5 - 0.5 * x * r * r)   # one Newton step (aie rsqrt is ~1% approx)
+    r = r * (1.5 - 0.5 * x * r * r)  # one Newton step (aie rsqrt is ~1% approx)
     tl.store(Y + o, r.to(tl.bfloat16))
 
 
@@ -62,7 +70,7 @@ class ModelNew(MatmulNPU):
     def _rowsum(self, flat, kernel=_rows_sum):
         """(BN*C*H*W,) flat in NCHW order -> per-channel sums (C,)."""
         part = self._rowsum_rows(flat, BN * C, kernel)
-        pp = torch.zeros(128, C, dtype=torch.float32)       # K below 128 does not build
+        pp = torch.zeros(128, C, dtype=torch.float32)  # K below 128 does not build
         pp[:BN] = part.view(BN, C)
         return self._reduce_sum_dim1(pp.view(1, 128, C)).reshape(-1)
 
@@ -74,8 +82,10 @@ class ModelNew(MatmulNPU):
         return out
 
     def forward(self, x):
-        xf = x.reshape(-1)        # cast as each stage streams it
-        rows = lambda v: RowBroadcast(v[:C].repeat(BN), H * W)   # per channel -> per (n, c) row
+        xf = x.reshape(-1)  # cast as each stage streams it
+        rows = lambda v: RowBroadcast(
+            v[:C].repeat(BN), H * W
+        )  # per channel -> per (n, c) row
 
         # 1. mean = sum / M
         s = self._rowsum(xf)
@@ -85,18 +95,32 @@ class ModelNew(MatmulNPU):
         # 2. center: t = x - mean (broadcast per channel)
         set_config(transform_tiling_script=BINARY_BF16)
         t = torch.empty(x.numel(), dtype=torch.bfloat16)
-        chunked_apply(self._subbck, _sub, t, [xf, rows(mean)], EW_BLOCK, EW_CHUNK,
-                      in_dtype=torch.bfloat16)
+        chunked_apply(
+            self._subbck,
+            _sub,
+            t,
+            [xf, rows(mean)],
+            EW_BLOCK,
+            EW_CHUNK,
+            in_dtype=torch.bfloat16,
+        )
 
         # 3. var = mean(t^2) -> rstd
         ssq = self._rowsum(t, _rows_sumsq)
         set_config(transform_tiling_script=UNARY_BF16)
-        var = self._stat(ssq, _scale, self._scck, C=1.0 / M)       # (P,)
+        var = self._stat(ssq, _scale, self._scck, C=1.0 / M)  # (P,)
         rstd = torch.empty(P, dtype=torch.bfloat16)
         chunked_apply(self._rstck, _rstd, rstd, [var], EW_BLOCK, P, EPSV=EPS)
 
         # 4. normalize y = t * rstd (broadcast per channel), in place
         set_config(transform_tiling_script=BINARY_BF16)
-        chunked_apply(self._mulck, _mul, t, [t, rows(rstd)], EW_BLOCK, EW_CHUNK,
-                      in_dtype=torch.bfloat16)
+        chunked_apply(
+            self._mulck,
+            _mul,
+            t,
+            [t, rows(rstd)],
+            EW_BLOCK,
+            EW_CHUNK,
+            in_dtype=torch.bfloat16,
+        )
         return t.view(BN, C, H, W)

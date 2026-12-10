@@ -1,6 +1,7 @@
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # SPDX-License-Identifier: MIT
 """KernelBench level1 / 20_LeakyReLU (NPU). leaky_relu(x)=max(x, slope*x)."""
+
 import sys
 from pathlib import Path
 

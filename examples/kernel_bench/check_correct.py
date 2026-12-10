@@ -1,6 +1,7 @@
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # SPDX-License-Identifier: MIT
 """Correctness-only check: one seed, one forward, no timing. Same gate as run_kbench.py."""
+
 import sys
 from pathlib import Path
 
@@ -48,8 +49,10 @@ def check(stem):
     elif vacuous:
         print(f"[vacuous-gate] {stem}  all-zeros also passes at atol={atol:.2e}")
     elif constrained < gate.MIN_CONSTRAINED:
-        print(f"[   weak-gate] {stem}  only {constrained*100:.2f}% of output "
-              f"elements constrained at atol={atol:.2e}")
+        print(
+            f"[   weak-gate] {stem}  only {constrained*100:.2f}% of output "
+            f"elements constrained at atol={atol:.2e}"
+        )
     else:
         print(f"[     correct] {stem}  disp={n} con={constrained*100:.1f}% tol={note}")
 

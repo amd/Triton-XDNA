@@ -5,6 +5,7 @@
 A kernel is compiled once for a fixed chunk and the flattened tensor is
 streamed through it; later launches reuse the compiled module.
 """
+
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -16,12 +17,12 @@ from triton.backends.amd_triton_npu.config import set_config
 from triton.backends.amd_triton_npu.driver import NPUDriver
 
 _SOLDIR = Path(__file__).resolve().parent / "solutions"
-UNARY_BF16 = str(_SOLDIR / "_unary_bf16.mlir")   # arithmetic / exp / maxnumf
-BINARY_BF16 = str(_SOLDIR / "_binary_bf16.mlir")   # 2-input, single-op elementwise
-REDUCE_ROWS = str(_SOLDIR / "_reduce_rows.mlir")   # block of R rows summed to one
+UNARY_BF16 = str(_SOLDIR / "_unary_bf16.mlir")  # arithmetic / exp / maxnumf
+BINARY_BF16 = str(_SOLDIR / "_binary_bf16.mlir")  # 2-input, single-op elementwise
+REDUCE_ROWS = str(_SOLDIR / "_reduce_rows.mlir")  # block of R rows summed to one
 
 EW_BLOCK = 16384
-EW_CHUNK = 1024 * EW_BLOCK    # elements per dispatch
+EW_CHUNK = 1024 * EW_BLOCK  # elements per dispatch
 
 # Block for streaming a whole EW_CHUNK through one unary/binary kernel.
 EW_STREAM_BLOCK = 65536
@@ -54,7 +55,11 @@ def _realize_output(args):
     if store in _SCRATCH_STORES:
         return
     for a in args:
-        if a is not out and torch.is_tensor(a) and a.untyped_storage().data_ptr() == store:
+        if (
+            a is not out
+            and torch.is_tensor(a)
+            and a.untyped_storage().data_ptr() == store
+        ):
             return
     out.zero_()
 
@@ -79,13 +84,16 @@ class CachedKernel:
             triton.runtime.driver.set_active(NPUDriver())
             kernel[grid](*args, **constexpr_kwargs)
             import triton.backends.amd_triton_npu.driver as drv
+
             self._cache[key] = drv._last_dispatched_module
             return
         gX = grid[0] if len(grid) > 0 else 1
         gY = grid[1] if len(grid) > 1 else 1
         gZ = grid[2] if len(grid) > 2 else 1
         _realize_output(args)
-        mod.launch(gX, gY, gZ, None, None, None, None, *args, *constexpr_kwargs.values())
+        mod.launch(
+            gX, gY, gZ, None, None, None, None, *args, *constexpr_kwargs.values()
+        )
 
 
 def reserve_slot(mod):
@@ -126,7 +134,7 @@ def _itemsize(dtype):
     return torch.empty(0, dtype=dtype).element_size()
 
 
-_NARROW_ONLY = set()   # kernels that failed to build at a widened block
+_NARROW_ONLY = set()  # kernels that failed to build at a widened block
 
 
 def _stream_block(dtypes):
@@ -151,9 +159,9 @@ class RowBroadcast:
         full = (sl.stop - sl.start - head) // w
         if head:
             buf[:head] = self.v[sl.start // w]
-        buf[head:head + full * w].view(full, w).copy_(self.v[r0:r0 + full, None])
+        buf[head : head + full * w].view(full, w).copy_(self.v[r0 : r0 + full, None])
         if head + full * w < buf.numel():
-            buf[head + full * w:] = self.v[r0 + full]
+            buf[head + full * w :] = self.v[r0 + full]
 
 
 class PadRows:
@@ -165,7 +173,7 @@ class PadRows:
     def fill(self, buf, sl):
         b = buf.view(-1, self.width)
         d = self.x.shape[1]
-        b[:, :d] = self.x[sl.start // self.width:sl.stop // self.width]
+        b[:, :d] = self.x[sl.start // self.width : sl.stop // self.width]
         b[:, d:] = 0
 
 
@@ -194,8 +202,17 @@ def _fill(t, buf, sl):
     return buf
 
 
-def chunked_apply(cached, kernel, out_flat, in_flats, block, chunk, in_dtype=None,
-                  out_div=1, **constexpr):
+def chunked_apply(
+    cached,
+    kernel,
+    out_flat,
+    in_flats,
+    block,
+    chunk,
+    in_dtype=None,
+    out_div=1,
+    **constexpr,
+):
     """Apply `kernel` over flattened tensors in `chunk`-sized slices.
 
     The kernel signature is (*inputs, out, <constexpr...>) and the grid is
@@ -211,19 +228,28 @@ def chunked_apply(cached, kernel, out_flat, in_flats, block, chunk, in_dtype=Non
 
         def job(base):
             sl = slice(base, base + chunk)
-            out = out_flat[base // out_div:(base + chunk) // out_div]
+            out = out_flat[base // out_div : (base + chunk) // out_div]
             mod = cached.module(kernel, grid, BLOCK_SIZE=block, **constexpr)
             slot = None if in_dtype is None else reserve_slot(mod)
             if slot is None:
-                ins = [_fill(t, torch.empty(chunk, dtype=in_dtype), sl) if hasattr(t, "fill")
-                       else t[sl] if in_dtype is None else t[sl].to(in_dtype)
-                       for t in in_flats]
-                return lambda: cached(kernel, grid, *ins, out, BLOCK_SIZE=block, **constexpr)
+                ins = [
+                    (
+                        _fill(t, torch.empty(chunk, dtype=in_dtype), sl)
+                        if hasattr(t, "fill")
+                        else t[sl] if in_dtype is None else t[sl].to(in_dtype)
+                    )
+                    for t in in_flats
+                ]
+                return lambda: cached(
+                    kernel, grid, *ins, out, BLOCK_SIZE=block, **constexpr
+                )
             # Cast straight into the device buffers of a reserved slot.
             ins = []
             for i, t in enumerate(in_flats):
-                buf = torch.frombuffer(mod.slot_buffer(slot, i, chunk * _itemsize(in_dtype)),
-                                       dtype=in_dtype)
+                buf = torch.frombuffer(
+                    mod.slot_buffer(slot, i, chunk * _itemsize(in_dtype)),
+                    dtype=in_dtype,
+                )
                 ins.append(_fill(t, buf, sl))
 
             def launch():
@@ -248,7 +274,9 @@ def chunked_apply(cached, kernel, out_flat, in_flats, block, chunk, in_dtype=Non
     return out_flat
 
 
-def tree_reduce_dim1(cached, kernel, x, keepdim=False, dtype=torch.bfloat16, first=None):
+def tree_reduce_dim1(
+    cached, kernel, x, keepdim=False, dtype=torch.bfloat16, first=None
+):
     """Reduce (B, K, N) over the middle axis with a pairwise tree of a binary op.
 
     `kernel` is (A, B, Out, BLOCK_SIZE) computing Out = op(A, B). `first`, if
@@ -267,17 +295,29 @@ def tree_reduce_dim1(cached, kernel, x, keepdim=False, dtype=torch.bfloat16, fir
             # A level smaller than a chunk is one launch of its own size.
             chunk = n if n < EW_CHUNK and n % (2 * EW_BLOCK) == 0 else EW_CHUNK
             npad = -(-n // chunk) * chunk
-            out = scratch(cached, ("tree", half), npad, dtype) if half > 1 else torch.empty(npad, dtype=dtype)
-            chunked_apply(cached, first if first is not None and cur is x else kernel, out,
-                          [Batches(cur[:, :half], Np), Batches(cur[:, half:], Np)],
-                          EW_BLOCK, chunk, in_dtype=dtype)
+            out = (
+                scratch(cached, ("tree", half), npad, dtype)
+                if half > 1
+                else torch.empty(npad, dtype=dtype)
+            )
+            chunked_apply(
+                cached,
+                first if first is not None and cur is x else kernel,
+                out,
+                [Batches(cur[:, :half], Np), Batches(cur[:, half:], Np)],
+                EW_BLOCK,
+                chunk,
+                in_dtype=dtype,
+            )
             cur = out[:n].view(B, half, Np)
             K = half
             continue
-        assert first is None or cur is not x, "first= needs the aligned path at level one"
+        assert (
+            first is None or cur is not x
+        ), "first= needs the aligned path at level one"
         cur = cur.to(dtype)
         a = cur[:, :half, :].contiguous().view(-1)
-        b = cur[:, half:2 * half, :].contiguous().view(-1)
+        b = cur[:, half : 2 * half, :].contiguous().view(-1)
         n = a.numel()
         npad = -(-n // EW_CHUNK) * EW_CHUNK
         if npad != n:
@@ -287,7 +327,7 @@ def tree_reduce_dim1(cached, kernel, x, keepdim=False, dtype=torch.bfloat16, fir
         chunked_apply(cached, kernel, out, [a, b], EW_BLOCK, EW_CHUNK)
         nxt = out[:n].view(B, half, cur.shape[2])
         if K % 2 == 1:  # odd leftover row folds in next level
-            tail = cur[:, 2 * half:, :]
+            tail = cur[:, 2 * half :, :]
             nxt = torch.cat([nxt, tail], dim=1)
         cur = nxt.contiguous()
         K = cur.shape[1]
@@ -312,10 +352,22 @@ def rows_reduce_dim1(cached, kernel, x, R=16):
     while k > 1:
         n = B * k * Np
         chunk = EW_CHUNK if n % EW_CHUNK == 0 else n
-        out = scratch(cached, ("rows", k), n // R, torch.bfloat16) if k > R \
+        out = (
+            scratch(cached, ("rows", k), n // R, torch.bfloat16)
+            if k > R
             else torch.empty(n // R, dtype=torch.bfloat16)
-        chunked_apply(cached, kernel, out, [cur], EW_STREAM_BLOCK, chunk,
-                      in_dtype=torch.bfloat16, out_div=R, R=R)
+        )
+        chunked_apply(
+            cached,
+            kernel,
+            out,
+            [cur],
+            EW_STREAM_BLOCK,
+            chunk,
+            in_dtype=torch.bfloat16,
+            out_div=R,
+            R=R,
+        )
         cur, k = out, k // R
     return cur.view(B, Np)[:, :N]
 
@@ -328,8 +380,10 @@ class Batches:
 
     def fill(self, buf, sl):
         per = self.view.shape[1] * self.width
-        v = self.view[sl.start // per:sl.stop // per]
-        buf.view(-1, self.view.shape[1], self.width)[:v.shape[0], :, :v.shape[2]].copy_(v)
+        v = self.view[sl.start // per : sl.stop // per]
+        buf.view(-1, self.view.shape[1], self.width)[
+            : v.shape[0], :, : v.shape[2]
+        ].copy_(v)
 
 
 class UnaryNPU(torch.nn.Module):
@@ -351,6 +405,13 @@ class UnaryNPU(torch.nn.Module):
     def forward(self, x):
         xf = x.contiguous().view(-1)
         y = torch.empty(xf.numel(), dtype=torch.bfloat16)
-        chunked_apply(self._ck, type(self).KERNEL, y, [xf], self.BLOCK, self.CHUNK,
-                      in_dtype=torch.bfloat16)
+        chunked_apply(
+            self._ck,
+            type(self).KERNEL,
+            y,
+            [xf],
+            self.BLOCK,
+            self.CHUNK,
+            in_dtype=torch.bfloat16,
+        )
         return y.view_as(x)

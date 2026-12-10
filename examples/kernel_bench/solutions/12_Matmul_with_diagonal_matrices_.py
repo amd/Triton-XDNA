@@ -5,6 +5,7 @@
 diag(A) @ B == A[:, None] * B. Materialize A broadcast to (N, M), then a binary
 elementwise multiply on the NPU.
 """
+
 import sys
 from pathlib import Path
 

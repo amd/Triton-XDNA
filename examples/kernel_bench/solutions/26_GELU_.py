@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: MIT
 """KernelBench level1 / 26_GELU (NPU). Exact GELU via tanh approximation:
 0.5*x*(1+tanh(sqrt(2/pi)*(x+0.044715*x^3))); tanh(z)=2*sigmoid(2z)-1."""
+
 import sys
 from pathlib import Path
 

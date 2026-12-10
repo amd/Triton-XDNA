@@ -1,6 +1,7 @@
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # SPDX-License-Identifier: MIT
 """KernelBench level1 / 3_Batched_matrix_multiplication (NPU). bmm over batch."""
+
 import sys
 from pathlib import Path
 

@@ -1,6 +1,7 @@
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # SPDX-License-Identifier: MIT
 """KernelBench level1 / 25_Swish (NPU). swish(x)=x*sigmoid(x)."""
+
 import sys
 from pathlib import Path
 

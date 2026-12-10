@@ -1,6 +1,7 @@
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # SPDX-License-Identifier: MIT
 """KernelBench level1 / 5_Matrix_scalar_multiplication (NPU). C = A * s."""
+
 import sys
 from pathlib import Path
 
@@ -31,6 +32,14 @@ class ModelNew(torch.nn.Module):
     def forward(self, A, s):
         xf = A.contiguous().view(-1)
         y = torch.empty(xf.numel(), dtype=torch.bfloat16)
-        chunked_apply(self._ck, _k, y, [xf], EW_BLOCK, EW_CHUNK,
-                      in_dtype=torch.bfloat16, s=float(s))
+        chunked_apply(
+            self._ck,
+            _k,
+            y,
+            [xf],
+            EW_BLOCK,
+            EW_CHUNK,
+            in_dtype=torch.bfloat16,
+            s=float(s),
+        )
         return y.view_as(A)

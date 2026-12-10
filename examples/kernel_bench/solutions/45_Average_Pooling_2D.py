@@ -4,6 +4,7 @@
 Uniform box filter over H and W (ConvNPU._avgpool_nd): the window sums and the
 1/(kh*kw) scale both run on the NPU. stride defaults to kernel_size when None.
 """
+
 import sys
 from pathlib import Path
 

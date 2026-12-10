@@ -5,6 +5,7 @@
 A 1x1 conv is W @ x[n] per sample, so the input is already the column matrix
 (ConvNPU._conv_pointwise) and the whole conv is one NPU matmul.
 """
+
 import sys
 from pathlib import Path
 

@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: MIT
 """KernelBench level1 / 27_SELU (NPU). Branchless:
 selu(x) = scale*(max(x,0) + alpha*(exp(min(x,0)) - 1))."""
+
 import sys
 from pathlib import Path
 
@@ -18,8 +19,9 @@ def _k(X, Y, BLOCK_SIZE: tl.constexpr):
     offs = pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
     x = tl.load(X + offs).to(tl.float32)
     neg = -tl.maximum(-x, 0.0)  # min(x,0) = -max(-x,0); minnumf unsupported
-    y = 1.0507009873554805 * (tl.maximum(x, 0.0)
-                              + 1.6732632423543772 * (tl.exp(neg) - 1.0))
+    y = 1.0507009873554805 * (
+        tl.maximum(x, 0.0) + 1.6732632423543772 * (tl.exp(neg) - 1.0)
+    )
     tl.store(Y + offs, y.to(tl.bfloat16))
 
 

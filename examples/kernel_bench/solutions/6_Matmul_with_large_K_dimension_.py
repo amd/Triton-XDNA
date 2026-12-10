@@ -5,6 +5,7 @@
 K is chunked into KCHUNK-wide matmuls on the NPU and the partial products are
 summed on the NPU with an f32 vector add.
 """
+
 import sys
 from pathlib import Path
 
@@ -42,13 +43,28 @@ class ModelNew(MatmulNPU):
 
         # 1. one partial product per K chunk
         def job(i):
-            a = A[:, i * KCHUNK:(i + 1) * KCHUNK].to(torch.bfloat16).contiguous()
-            b = B[i * KCHUNK:(i + 1) * KCHUNK].to(torch.bfloat16)
+            a = A[:, i * KCHUNK : (i + 1) * KCHUNK].to(torch.bfloat16).contiguous()
+            b = B[i * KCHUNK : (i + 1) * KCHUNK].to(torch.bfloat16)
             c = parts[i]
-            return lambda: self._ck(_mm, grid, a, b, c, M, N, KCHUNK,
-                                    a.stride(0), a.stride(1), b.stride(0), b.stride(1),
-                                    c.stride(0), c.stride(1),
-                                    BLOCK_SIZE_M=BM, BLOCK_SIZE_N=BN, BLOCK_SIZE_K=KCHUNK)
+            return lambda: self._ck(
+                _mm,
+                grid,
+                a,
+                b,
+                c,
+                M,
+                N,
+                KCHUNK,
+                a.stride(0),
+                a.stride(1),
+                b.stride(0),
+                b.stride(1),
+                c.stride(0),
+                c.stride(1),
+                BLOCK_SIZE_M=BM,
+                BLOCK_SIZE_N=BN,
+                BLOCK_SIZE_K=KCHUNK,
+            )
 
         run_overlapped(job(i) for i in range(nc))
 
@@ -57,7 +73,13 @@ class ModelNew(MatmulNPU):
         while parts.shape[0] > 1:
             h = parts.shape[0] // 2
             out = torch.empty(h * M * N, dtype=torch.float32)
-            chunked_apply(self._addck, _add_f32, out,
-                          [parts[:h].reshape(-1), parts[h:].reshape(-1)], EW_BLOCK, h * M * N)
+            chunked_apply(
+                self._addck,
+                _add_f32,
+                out,
+                [parts[:h].reshape(-1), parts[h:].reshape(-1)],
+                EW_BLOCK,
+                h * M * N,
+            )
             parts = out.view(h, M, N)
         return parts[0]

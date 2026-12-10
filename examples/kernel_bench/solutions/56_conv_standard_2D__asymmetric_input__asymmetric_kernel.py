@@ -5,6 +5,7 @@
 Conv2d as im2col columns built on the host plus an NPU matmul (ConvNPU._conv).
 Weights come from the reference model.
 """
+
 import sys
 from pathlib import Path
 

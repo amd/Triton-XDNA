@@ -5,6 +5,7 @@
 exp, per-row sum as a matvec against ones, log of the sum by a host-unrolled
 Newton iteration, broadcast subtract. All on the NPU; inputs assumed bounded.
 """
+
 import sys
 from pathlib import Path
 
@@ -15,8 +16,16 @@ from triton.backends.amd_triton_npu.config import set_config
 
 sys.path.append(str(Path(__file__).resolve().parent.parent))
 from matmul_util import MatmulNPU
-from npu_util import (CachedKernel, chunked_apply, scratch, RowBroadcast, UNARY_BF16, BINARY_BF16,
-                      EW_BLOCK, EW_CHUNK)
+from npu_util import (
+    CachedKernel,
+    chunked_apply,
+    scratch,
+    RowBroadcast,
+    UNARY_BF16,
+    BINARY_BF16,
+    EW_BLOCK,
+    EW_CHUNK,
+)
 
 B, D = 4096, 393216
 NEWTON_ITERS = 12
@@ -57,7 +66,9 @@ class ModelNew(MatmulNPU):
         # 1. e = exp(x)
         set_config(transform_tiling_script=UNARY_BF16)
         e = scratch(self, "exp", B * D, torch.bfloat16)
-        chunked_apply(self._eck, _exp, e, [xf], EW_BLOCK, EW_CHUNK, in_dtype=torch.bfloat16)
+        chunked_apply(
+            self._eck, _exp, e, [xf], EW_BLOCK, EW_CHUNK, in_dtype=torch.bfloat16
+        )
 
         # 2. per-row sum of exp
         S = self._rowsum_rows(e, B, band=B)
@@ -65,13 +76,15 @@ class ModelNew(MatmulNPU):
 
         # 3. lse = newton_log(S)
         set_config(transform_tiling_script=BINARY_BF16)
-        y0 = float(torch.log(S.mean()).item())      # scalar Newton start, on the host
+        y0 = float(torch.log(S.mean()).item())  # scalar Newton start, on the host
         y = torch.full((B,), y0, dtype=torch.bfloat16)
         Sb = S.to(torch.bfloat16)
         P = 2 * EW_BLOCK
         for _ in range(NEWTON_ITERS):
-            yp = torch.zeros(P, dtype=torch.bfloat16); yp[:B] = y
-            sp = torch.zeros(P, dtype=torch.bfloat16); sp[:B] = Sb
+            yp = torch.zeros(P, dtype=torch.bfloat16)
+            yp[:B] = y
+            sp = torch.zeros(P, dtype=torch.bfloat16)
+            sp[:B] = Sb
             y2 = torch.empty(P, dtype=torch.bfloat16)
             chunked_apply(self._nck, _newton_log_step, y2, [yp, sp], EW_BLOCK, P)
             y = y2[:B]
@@ -79,6 +92,13 @@ class ModelNew(MatmulNPU):
         # 4. out = x - lse (broadcast per row)
         set_config(transform_tiling_script=BINARY_BF16)
         out = torch.empty(B * D, dtype=torch.bfloat16)
-        chunked_apply(self._subck, _sub_bcast, out, [xf, RowBroadcast(y, D)], EW_BLOCK, EW_CHUNK,
-                      in_dtype=torch.bfloat16)
+        chunked_apply(
+            self._subck,
+            _sub_bcast,
+            out,
+            [xf, RowBroadcast(y, D)],
+            EW_BLOCK,
+            EW_CHUNK,
+            in_dtype=torch.bfloat16,
+        )
         return out.view(B, D)

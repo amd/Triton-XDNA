@@ -2,8 +2,10 @@
 # SPDX-License-Identifier: MIT
 """KernelBench level1 / 8_Matmul_with_irregular_shapes (NPU). C = A @ B.
 Zero-pad the unaligned shapes to tile multiples, matmul on the NPU, slice back."""
+
 import sys
 from pathlib import Path
+
 sys.path.append(str(Path(__file__).resolve().parent.parent))
 from matmul_util import MatmulNPU
 

@@ -5,6 +5,7 @@
 Sums are accumulated in f32 (f32 vector add is legal on AIE2P). The scan
 axis is laid out outermost so every operand is a contiguous slice.
 """
+
 import sys
 from pathlib import Path
 
@@ -31,7 +32,7 @@ def blocked_scan(ck, kernel, x, BS, dtype, identity, ew):
     rows, K = x.shape
     nb = K // BS
     st = x.view(rows, nb, BS).permute(2, 1, 0).reshape(BS, nb * rows).contiguous()
-    per = nb * rows                                  # elements in one position slice
+    per = nb * rows  # elements in one position slice
 
     # 1. sequential within blocks
     for i in range(1, BS):
@@ -65,7 +66,7 @@ def _hillis(ck, kernel, buf, n_rows, width, dtype, identity, ew):
     d = 1
     while d < n_rows:
         sh = d * width
-        ew(kernel, nxt[pad:], cur[pad:], cur[pad - sh:pad - sh + n], n)
+        ew(kernel, nxt[pad:], cur[pad:], cur[pad - sh : pad - sh + n], n)
         cur, nxt = nxt, cur
         d *= 2
     return cur[pad:]
@@ -86,13 +87,20 @@ class PrefixSumNPU(MatmulNPU):
         b = 256
         nblk = L // b
         M1, M2 = (1 << 25) // L, 65536
-        assert L % b == 0 and nblk <= 256 and Bn % M1 == 0 and (Bn * nblk) % M2 == 0, x.shape
+        assert (
+            L % b == 0 and nblk <= 256 and Bn % M1 == 0 and (Bn * nblk) % M2 == 0
+        ), x.shape
 
         k = torch.arange(L)[:, None]
         c = torch.arange(256)[None, :]
         before = (k >= (c + 1) * b) if reverse else (k < c * b)
-        O = self._matmul_rows(lambda a, j: a.copy_(x[j * M1:(j + 1) * M1]),
-                              Bn // M1, M1, L, (before & (c < nblk)).float())
+        O = self._matmul_rows(
+            lambda a, j: a.copy_(x[j * M1 : (j + 1) * M1]),
+            Bn // M1,
+            M1,
+            L,
+            (before & (c < nblk)).float(),
+        )
         O = O.view(Bn, 256)[:, :nblk].reshape(-1)
 
         K2 = b + 64
@@ -112,7 +120,7 @@ class PrefixSumNPU(MatmulNPU):
             o = O[s]
             for col in offs:
                 mant, e = torch.frexp(o)
-                t = torch.ldexp(torch.round(mant * 128) / 128, e)   # seven bits
+                t = torch.ldexp(torch.round(mant * 128) / 128, e)  # seven bits
                 a[:, col] = t
                 o = o - t
 

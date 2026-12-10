@@ -6,9 +6,9 @@ Inclusive suffix sum out[b,i] = sum_{j >= i} x[b,j] as two NPU matmul passes
 (``scan_util.PrefixSumNPU._cumsum_matmul``) with the step matrix and the
 triangle mirrored, so nothing is flipped on the host.
 """
+
 import sys
 from pathlib import Path
-
 
 sys.path.append(str(Path(__file__).resolve().parent.parent))
 from scan_util import PrefixSumNPU

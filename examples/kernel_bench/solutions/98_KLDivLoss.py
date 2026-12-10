@@ -6,6 +6,7 @@ sum(tgt * log(tgt/pred))/B. One fused NPU kernel forms the ratio and its
 exp-free log as a 6-term atanh series, then a staged ones-matmul global sum runs
 on the NPU; only the final divide by B is on the host.
 """
+
 import sys
 from pathlib import Path
 
@@ -16,7 +17,14 @@ from triton.backends.amd_triton_npu.config import set_config
 
 sys.path.append(str(Path(__file__).resolve().parent.parent))
 from matmul_util import MatmulNPU, MM_TRANSFORM
-from npu_util import CachedKernel, chunked_apply, scratch, BINARY_BF16, EW_BLOCK, EW_CHUNK
+from npu_util import (
+    CachedKernel,
+    chunked_apply,
+    scratch,
+    BINARY_BF16,
+    EW_BLOCK,
+    EW_CHUNK,
+)
 
 
 @triton.jit
@@ -45,10 +53,12 @@ class ModelNew(MatmulNPU):
     def forward(self, pred, tgt):
         B = pred.shape[0]
         n = pred.numel()
-        pb, tb = pred.reshape(-1), tgt.reshape(-1)   # cast as each stage streams them
+        pb, tb = pred.reshape(-1), tgt.reshape(-1)  # cast as each stage streams them
 
         set_config(transform_tiling_script=BINARY_BF16)
         w = scratch(self, "kl", n, torch.bfloat16)
-        chunked_apply(self._klck, _kl, w, [pb, tb], EW_BLOCK, EW_CHUNK, in_dtype=torch.bfloat16)
+        chunked_apply(
+            self._klck, _kl, w, [pb, tb], EW_BLOCK, EW_CHUNK, in_dtype=torch.bfloat16
+        )
         set_config(transform_tiling_script=MM_TRANSFORM)
         return self._global_sum(w.view(B, -1)) / B

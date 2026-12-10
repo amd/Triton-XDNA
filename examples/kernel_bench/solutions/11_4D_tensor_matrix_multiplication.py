@@ -2,8 +2,10 @@
 # SPDX-License-Identifier: MIT
 """KernelBench level1 / 11_4D_tensor_matrix_multiplication (NPU).
 einsum bijl,lk->bijk = reshape (b*i*j, l) @ (l, k), dispatched in row bands."""
+
 import sys
 from pathlib import Path
+
 sys.path.append(str(Path(__file__).resolve().parent.parent))
 from matmul_util import MatmulNPU
 

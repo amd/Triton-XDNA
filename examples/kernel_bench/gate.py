@@ -7,6 +7,7 @@
 3. At least one NPU dispatch must have occurred.
 4. An all-zeros output must fail, and enough elements must be constrained.
 """
+
 import copy
 
 import torch
@@ -183,7 +184,10 @@ def _f64_budget_ok(inputs, n_out, copies):
     """Whether `copies` f64 output-sized tensors plus f64 inputs fit in memory."""
     try:
         with open("/proc/meminfo") as fh:
-            avail = next(int(l.split()[1]) for l in fh if l.startswith("MemAvailable")) * 1024
+            avail = (
+                next(int(l.split()[1]) for l in fh if l.startswith("MemAvailable"))
+                * 1024
+            )
     except Exception:
         return False
     need = sum(t.numel() for t in inputs if torch.is_tensor(t)) * 8 + n_out * 8 * copies
@@ -196,8 +200,10 @@ def f64_reference(ref_model, inputs, n_out):
         return None
     try:
         m = copy.deepcopy(ref_model).double()
-        xs = [t.double() if torch.is_tensor(t) and t.is_floating_point() else t
-              for t in inputs]
+        xs = [
+            t.double() if torch.is_tensor(t) and t.is_floating_point() else t
+            for t in inputs
+        ]
         with torch.no_grad():
             out = m(*xs)
         del m, xs
@@ -207,7 +213,7 @@ def f64_reference(ref_model, inputs, n_out):
 
 
 # bf16 unit roundoff.
-BF16_EPS = 2.0 ** -8
+BF16_EPS = 2.0**-8
 
 
 def derive_tolerance_f64(ref64):
@@ -226,7 +232,9 @@ def reference_soundness(ref_model, inputs, ref_out, atol, rtol):
     n = ref_out.numel()
     try:
         with open("/proc/meminfo") as fh:
-            avail_kb = next(int(l.split()[1]) for l in fh if l.startswith("MemAvailable"))
+            avail_kb = next(
+                int(l.split()[1]) for l in fh if l.startswith("MemAvailable")
+            )
         budget = avail_kb * 1024 * 0.4
     except Exception:
         budget = 0
@@ -236,8 +244,10 @@ def reference_soundness(ref_model, inputs, ref_out, atol, rtol):
 
     try:
         f64_model = copy.deepcopy(ref_model).double()
-        f64_inputs = [t.double() if torch.is_tensor(t) and t.is_floating_point() else t
-                      for t in inputs]
+        f64_inputs = [
+            t.double() if torch.is_tensor(t) and t.is_floating_point() else t
+            for t in inputs
+        ]
         with torch.no_grad():
             ref64 = f64_model(*f64_inputs)
         del f64_model, f64_inputs
@@ -263,7 +273,7 @@ def compare(out, ref_out, atol, rtol):
         rr = r[s]
         e = (o[s] - rr).abs()
         allow = atol + rtol * rr.abs()
-        m = ~(e <= allow)              # ~<= also catches NaN
+        m = ~(e <= allow)  # ~<= also catches NaN
         c = int(m.sum())
         if c:
             bad += c
@@ -274,8 +284,10 @@ def compare(out, ref_out, atol, rtol):
     if not bad:
         return True, ""
     pct = 100.0 * bad / n
-    return False, (f"{bad}/{n} ({pct:.2f}%) elements outside atol={atol:.3e} "
-                   f"rtol={rtol:.3e}; worst exceeds by {worst:.3e} at flat index {worst_at}")
+    return False, (
+        f"{bad}/{n} ({pct:.2f}%) elements outside atol={atol:.3e} "
+        f"rtol={rtol:.3e}; worst exceeds by {worst:.3e} at flat index {worst_at}"
+    )
 
 
 def degenerate_passes(ref_out, atol, rtol):

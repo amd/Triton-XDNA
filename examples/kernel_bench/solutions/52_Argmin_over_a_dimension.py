@@ -5,9 +5,9 @@
 argmin over dim=1 as a tree of exact 8-bit bf16 compares and selects on the
 NPU (argmax_util.py). Ties break to the lowest index, as torch does.
 """
+
 import sys
 from pathlib import Path
-
 
 sys.path.append(str(Path(__file__).resolve().parent.parent))
 from argmax_util import ArgReduceNPU

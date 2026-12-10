@@ -4,6 +4,7 @@
 Uniform box filter over the length dim (ConvNPU._avgpool_nd): the window sums
 and the 1/k scale both run on the NPU.
 """
+
 import sys
 from pathlib import Path
 

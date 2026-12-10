@@ -5,6 +5,7 @@
 exp, per-row sum as a matvec against ones, reciprocal and broadcast multiply,
 all on the NPU. Inputs are assumed bounded, so the max-subtraction is skipped.
 """
+
 import sys
 from pathlib import Path
 
@@ -15,11 +16,18 @@ from triton.backends.amd_triton_npu.config import set_config
 
 sys.path.append(str(Path(__file__).resolve().parent.parent))
 from matmul_util import MatmulNPU
-from npu_util import (CachedKernel, chunked_apply, RowBroadcast, UNARY_BF16, BINARY_BF16,
-                      EW_BLOCK, EW_CHUNK)
+from npu_util import (
+    CachedKernel,
+    chunked_apply,
+    RowBroadcast,
+    UNARY_BF16,
+    BINARY_BF16,
+    EW_BLOCK,
+    EW_CHUNK,
+)
 
 B, D = 4096, 393216
-P = 2 * EW_BLOCK             # pad the per-row vector: single-program grids fail aircc
+P = 2 * EW_BLOCK  # pad the per-row vector: single-program grids fail aircc
 
 
 @triton.jit
@@ -33,7 +41,7 @@ def _exp(X, Y, BLOCK_SIZE: tl.constexpr):
 def _recip(S, Y, BLOCK_SIZE: tl.constexpr):
     o = tl.program_id(0) * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
     s = tl.load(S + o).to(tl.float32)
-    tl.store(Y + o, tl.math.rsqrt(s * s).to(tl.bfloat16))   # 1/s (s > 0)
+    tl.store(Y + o, tl.math.rsqrt(s * s).to(tl.bfloat16))  # 1/s (s > 0)
 
 
 @triton.jit
@@ -59,11 +67,13 @@ class ModelNew(MatmulNPU):
         # 1. e = exp(x)
         set_config(transform_tiling_script=UNARY_BF16)
         e = torch.empty(B * D, dtype=torch.bfloat16)
-        chunked_apply(self._expck, _exp, e, [xf], EW_BLOCK, EW_CHUNK, in_dtype=torch.bfloat16)
+        chunked_apply(
+            self._expck, _exp, e, [xf], EW_BLOCK, EW_CHUNK, in_dtype=torch.bfloat16
+        )
         del xf
 
         # 2. per-row sum of exp
-        s = self._rowsum(e)                                        # (B,)
+        s = self._rowsum(e)  # (B,)
 
         # 3. inv = 1/sum, broadcast per row, multiply
         set_config(transform_tiling_script=UNARY_BF16)
@@ -72,6 +82,13 @@ class ModelNew(MatmulNPU):
         invp = torch.empty(P, dtype=torch.bfloat16)
         chunked_apply(self._rcck, _recip, invp, [sp], EW_BLOCK, P)
         set_config(transform_tiling_script=BINARY_BF16)
-        chunked_apply(self._mulck, _mul, e, [e, RowBroadcast(invp[:B], D)], EW_BLOCK, EW_CHUNK,
-                      in_dtype=torch.bfloat16)
+        chunked_apply(
+            self._mulck,
+            _mul,
+            e,
+            [e, RowBroadcast(invp[:B], D)],
+            EW_BLOCK,
+            EW_CHUNK,
+            in_dtype=torch.bfloat16,
+        )
         return e.view(B, D)

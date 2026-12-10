@@ -5,6 +5,7 @@
 Dilated padded conv2d with an asymmetric kernel as host im2col plus an NPU
 matmul (ConvNPU._conv_nd).
 """
+
 import sys
 from pathlib import Path
 

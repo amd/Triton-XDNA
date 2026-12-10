@@ -6,6 +6,7 @@ mean(relu(||a-p||_2 - ||a-n||_2 + margin)). Squared differences, ones-matmul row
 sums, sqrt as s*rsqrt(s) (tl.sqrt on f32 crashes the backend), the relu and the
 global sum all run on the NPU; only the final divide by B is on the host.
 """
+
 import sys
 from pathlib import Path
 
@@ -16,8 +17,15 @@ from triton.backends.amd_triton_npu.config import set_config
 
 sys.path.append(str(Path(__file__).resolve().parent.parent))
 from matmul_util import MatmulNPU, MM_TRANSFORM
-from npu_util import (CachedKernel, chunked_apply, scratch, UNARY_BF16, BINARY_BF16,
-                      EW_BLOCK, EW_CHUNK)
+from npu_util import (
+    CachedKernel,
+    chunked_apply,
+    scratch,
+    UNARY_BF16,
+    BINARY_BF16,
+    EW_BLOCK,
+    EW_CHUNK,
+)
 
 B, D = 32768, 8192
 SMALL_CHUNK = B
@@ -65,13 +73,23 @@ class ModelNew(MatmulNPU):
         """||a - b||_2 per row as (B,) distances, all on NPU."""
         set_config(transform_tiling_script=BINARY_BF16)
         t = scratch(self, "sq", B * D, torch.bfloat16)
-        chunked_apply(self._sqdck, _sqdiff, t, [a.reshape(-1), b.reshape(-1)], EW_BLOCK, EW_CHUNK,
-                      in_dtype=torch.bfloat16)
-        s = self._matvec(t.view(B, D), torch.ones(D), band=4096, kchunk=D)   # (B,) row sums, f32
+        chunked_apply(
+            self._sqdck,
+            _sqdiff,
+            t,
+            [a.reshape(-1), b.reshape(-1)],
+            EW_BLOCK,
+            EW_CHUNK,
+            in_dtype=torch.bfloat16,
+        )
+        s = self._matvec(
+            t.view(B, D), torch.ones(D), band=4096, kchunk=D
+        )  # (B,) row sums, f32
         set_config(transform_tiling_script=UNARY_BF16)
         d = torch.empty(B, dtype=torch.bfloat16)
-        chunked_apply(self._sqrtck, _sqrt, d, [s.to(torch.bfloat16)],
-                      SMALL_BLOCK, SMALL_CHUNK)
+        chunked_apply(
+            self._sqrtck, _sqrt, d, [s.to(torch.bfloat16)], SMALL_BLOCK, SMALL_CHUNK
+        )
         return d
 
     def forward(self, anchor, positive, negative):
@@ -83,7 +101,14 @@ class ModelNew(MatmulNPU):
         chunked_apply(self._combck, _sub, e, [d_p, d_n], SMALL_BLOCK, SMALL_CHUNK)
         set_config(transform_tiling_script=UNARY_BF16)
         f = torch.empty_like(e)
-        chunked_apply(self._reluck, _relu_shift, f, [e], SMALL_BLOCK, SMALL_CHUNK,
-                      MARGIN=self.margin)
+        chunked_apply(
+            self._reluck,
+            _relu_shift,
+            f,
+            [e],
+            SMALL_BLOCK,
+            SMALL_CHUNK,
+            MARGIN=self.margin,
+        )
         set_config(transform_tiling_script=MM_TRANSFORM)
         return (self._global_sum(f.view(-1, SMALL_BLOCK)) / B).reshape(())
