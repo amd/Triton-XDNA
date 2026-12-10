@@ -68,20 +68,25 @@ def mul_f32_s(v1, s, N: tl.constexpr):
 
 @triton.jit
 def rms_norm(y, x, w, sq, D: tl.constexpr, EPS: tl.constexpr):
-    """rms_residual.cc rms_norm: y = bf16((x w) r), r = 1 / sqrt(mean(x^2) +
-    EPS) by the bit-level guess and two Newton steps. The squares summed
-    in 16 lanes, then the lanes; sq a buffer of 64 f32 (64-byte aligned)."""
+    """mlir-air's rms_norm (fused_decode/rms_core.py): y = bf16((x w) r),
+    r = 1 / sqrt(mean(x^2) + EPS) by the bit-level guess and two Newton
+    steps. The squares multiply-accumulated in 16 lanes, then the lanes; sq a
+    buffer of 64 f32 (64-byte aligned)."""
     k = tl.arange(0, 16)
     k32 = tl.arange(0, 32)
-    tl.store(sq + k, tl.zeros([16], tl.float32))
-    # 32 x a load (a 16-lane load at an odd 16 would be unaligned and read
-    # the 64-byte block below); its two halves added in turn, as the kernel
-    # adds its 16s
+    tl.store(sq + k32, tl.zeros([32], tl.float32))
+    # 32 x a load (a 16-lane bf16 load at an odd 16 would be unaligned and
+    # read the 64-byte block below), its halves into the 16-lane sum in
+    # turn, each with an fma, whose accumulate rounds unlike an add. sq
+    # holds the sum in both halves: an fma of all 32 lanes advances the low
+    # half by the low 16 x; that copied to the high half, a second fma
+    # advances it by the high 16.
     for c in range(D // 32):
         v = tl.load(x + c * 32 + k32).to(tl.float32)
-        tl.store(sq + 16 + k32, v * v)
-        a = tl.load(sq + k) + tl.load(sq + 16 + k)
-        tl.store(sq + k, a + tl.load(sq + 32 + k))
+        tl.store(sq + k32, tl.fma(v, v, tl.load(sq + k32)))
+        tl.store(sq + 16 + k, tl.load(sq + k))
+        tl.store(sq + k32, tl.fma(v, v, tl.load(sq + k32)))
+        tl.store(sq + k, tl.load(sq + 16 + k))
     # the 16 lanes' sum, halved as aie::reduce_add halves them (scalar adds
     # through sq instead read stale values in a second call)
     s = tl.sum(tl.load(sq + k))
