@@ -11,7 +11,6 @@
 #include <Python.h>
 #include <stdbool.h>
 
-#include <cstdlib>
 #include <cstring>
 #include <thread>
 #include <vector>
@@ -150,16 +149,9 @@ inline long getElementSizeInBytes(PyObject *obj) {
 }
 
 // Staging copy between a torch tensor and an XRT buffer, split across threads.
-//
-// The thread count scales with the copy size. TRITON_NPU_COPY_THREADS caps it;
-// 1 restores plain memcpy.
+// The thread count scales with the copy size, up to 16.
 inline int tritonNpuCopyThreadCap() {
   static int n = [] {
-    if (const char *e = getenv("TRITON_NPU_COPY_THREADS")) {
-      int v = atoi(e);
-      if (v > 0)
-        return v;
-    }
     unsigned hc = std::thread::hardware_concurrency();
     return (int)(hc ? (hc > 16 ? 16 : hc) : 4);
   }();

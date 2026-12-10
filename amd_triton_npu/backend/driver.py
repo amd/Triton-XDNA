@@ -1691,72 +1691,6 @@ def _get_transform_ir_string(matmul_info=None):
         """
 
 
-def _rewrite_divf_to_reciprocal(air_module):
-    """Rewrite ``a / b`` into ``a * (1.0 / b)`` throughout the module.
-
-    On AIE2P only the form ``1.0 / x`` becomes the hardware reciprocal; a
-    general ``arith.divf`` lowers to a software divide.
-
-    Not value-safe (two roundings; ``1.0 / b`` can overflow or underflow),
-    so it is gated by ``npu_config.reciprocal_divide``.
-    """
-    import air.ir as ir
-
-    targets = []
-
-    def _visit(op):
-        if op.operation.name == "arith.divf":
-            targets.append(op.operation)
-        return ir.WalkResult.ADVANCE
-
-    air_module.operation.walk(_visit)
-
-    rewritten = 0
-    for op in targets:
-        lhs, rhs = op.operands[0], op.operands[1]
-        ty = op.results[0].type
-        # Already of the form 1.0 / b: leave it alone, it is the fast case.
-        owner = getattr(lhs, "owner", None)
-        if owner is not None and getattr(owner, "name", "") == "arith.constant":
-            continue
-        try:
-            with ir.InsertionPoint(op), ir.Location.unknown(air_module.context):
-                one = ir.Operation.create(
-                    "arith.constant",
-                    results=[ty],
-                    attributes={"value": _splat_one(ty)},
-                )
-                recip = ir.Operation.create(
-                    "arith.divf", results=[ty], operands=[one.results[0], rhs]
-                )
-                mul = ir.Operation.create(
-                    "arith.mulf", results=[ty], operands=[lhs, recip.results[0]]
-                )
-            op.results[0].replace_all_uses_with(mul.results[0])
-            op.erase()
-            rewritten += 1
-        except Exception as e:  # never let an optimisation break a build
-            logger.debug("reciprocal rewrite skipped: %s", e)
-    if rewritten:
-        logger.debug("rewrote %d divf to reciprocal-multiply", rewritten)
-    return rewritten
-
-
-def _splat_one(ty):
-    """A constant 1.0 attribute matching a scalar or vector float type.
-
-    These bindings have no ``VectorType.isinstance``, so the shaped case is
-    detected by trying to construct one.
-    """
-    import air.ir as ir
-
-    try:
-        vt = ir.VectorType(ty)
-    except Exception:
-        return ir.FloatAttr.get(ty, 1.0)
-    return ir.DenseElementsAttr.get_splat(ty, ir.FloatAttr.get(vt.element_type, 1.0))
-
-
 def _ttshared_to_air(mod, gridX, gridY, gridZ, actual_sizes=None, matmul_info=None):
     # Get Triton-Shared-MLIR as string
     with tempfile.TemporaryDirectory() as tmpdir:
@@ -1775,8 +1709,6 @@ def _ttshared_to_air(mod, gridX, gridY, gridZ, actual_sizes=None, matmul_info=No
         )
         air_context = air.ir.Context()
         air_module = Module.parse(mod, context=air_context)
-        if npu_config.reciprocal_divide:
-            _rewrite_divf_to_reciprocal(air_module)
         pm = air.passmanager.PassManager.parse(pipeline, context=air_context)
         pm.run(air_module.operation)
         # MLIR-AIR compilation step 2: tiling the launch body

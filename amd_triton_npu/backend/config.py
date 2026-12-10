@@ -66,7 +66,6 @@ class _NPUConfig:
         self._shared_cache = MISSING
         self._shared_cache_bytes = MISSING
         self._core_stack_size = MISSING
-        self._reciprocal_divide = MISSING
         self._skip_write_only_upload = MISSING
 
     # ---- compile_only ----
@@ -349,37 +348,17 @@ class _NPUConfig:
         self._shared_cache_bytes = int(value)
 
     @property
-    def reciprocal_divide(self) -> bool:
-        """Rewrite ``a / b`` to ``a * (1.0 / b)`` before lowering.
-
-        On AIE2P only ``1.0 / x`` reaches the hardware reciprocal. Off by
-        default: it rounds twice, and ``1.0 / b`` can overflow or underflow
-        (the ``-freciprocal-math`` trade).
-
-        Env var fallback: ``AMD_TRITON_NPU_RECIPROCAL_DIVIDE`` (``"1"``).
-        """
-        if self._reciprocal_divide is not MISSING:
-            return self._reciprocal_divide
-        return os.getenv("AMD_TRITON_NPU_RECIPROCAL_DIVIDE", "0") == "1"
-
-    @reciprocal_divide.setter
-    def reciprocal_divide(self, value: bool):
-        self._reciprocal_divide = bool(value)
-
-    @property
     def skip_write_only_upload(self) -> bool:
         """Do not stage an argument the kernel only writes into device memory.
 
         Off by default: an output then no longer keeps its previous value where
         the kernel does not store. Enable for kernels that write every element
         of their output. Only arguments proven unread
-        (`codegen.write_only_pointer_args`) are skipped.
-
-        Env var fallback: ``AMD_TRITON_NPU_SKIP_WRITE_ONLY_UPLOAD`` (``"1"``).
+        (`arg_access.write_only_args`) are skipped.
         """
         if self._skip_write_only_upload is not MISSING:
             return self._skip_write_only_upload
-        return os.getenv("AMD_TRITON_NPU_SKIP_WRITE_ONLY_UPLOAD", "0") == "1"
+        return False
 
     @skip_write_only_upload.setter
     def skip_write_only_upload(self, value: bool):
@@ -390,12 +369,10 @@ class _NPUConfig:
         """AIE core stack size in bytes, passed to aircc as ``--stack-size``.
 
         Raise it when aircc reports ``stack_size = N is insufficient``.
-
-        Env var fallback: ``AMD_TRITON_NPU_CORE_STACK_SIZE``.
         """
         if self._core_stack_size is not MISSING:
             return self._core_stack_size
-        return int(os.getenv("AMD_TRITON_NPU_CORE_STACK_SIZE", 2048))
+        return 2048
 
     @core_stack_size.setter
     def core_stack_size(self, value: int):
@@ -417,7 +394,6 @@ class _NPUConfig:
         self._shared_cache = MISSING
         self._shared_cache_bytes = MISSING
         self._core_stack_size = MISSING
-        self._reciprocal_divide = MISSING
         self._skip_write_only_upload = MISSING
 
 
@@ -453,7 +429,6 @@ def set_config(**kwargs):
         "shared_cache",
         "shared_cache_bytes",
         "core_stack_size",
-        "reciprocal_divide",
         "skip_write_only_upload",
     }
     for key, value in kwargs.items():
