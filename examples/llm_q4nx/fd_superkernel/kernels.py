@@ -1,58 +1,26 @@
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # SPDX-License-Identifier: MIT
 """The models' own core functions: SiLU's GLU, the q/k/v bias or per-head
-qk-norm and half-split RoPE, q padded with zero heads. The
-rest (Q4 products, norms, attention, GELU's GLU) are the Gemma4
-superkernel's.
+qk-norm and half-split RoPE, q padded with zero heads, and attention as
+mlir-air's attn_qk.cc and attn_kv.cc compute it. The rest (Q4 products,
+norms, GELU's GLU) are the Gemma4 superkernel's.
 """
 
 import triton
 import triton.language as tl
+from fp_superkernel.gemm import _c, _silu, exp2_fit
 
 from gemma4_superkernel.kernels import (
     add_bf,
-    bf_parts,
     copy_n,
-    exp2_f32,
     f32_key,
     key_f32,
     kv_chunk_mm,
+    rbf,
     rms_norm,
+    sbf,
     splat,
 )
-
-
-@triton.jit
-def silu(gb):
-    """silu of 32 bf16 lanes gb, as bf16: g sigmoid(g); with e = exp(-|g|),
-    sigmoid(-|g|) = e / (1 + e), which keeps its precision where 1 - e /
-    (1 + e) would cancel."""
-    L2EH: tl.constexpr = 1.4453125
-    L2EM: tl.constexpr = -0.00262451171875
-    g = gb.to(tl.float32)
-    one = tl.full([32], 1.0, tl.bfloat16)
-    sgn = tl.where(g < 0, one, -one).to(tl.float32)
-    # exp(-|g|) = 2^t, t to f32 precision
-    ah, am = bf_parts(g * sgn)
-    t = (am * L2EH + ah * L2EM) + ah * L2EH
-    e = exp2_f32(t, 32)
-    d = 1.0 + e
-    # 1 / d for d in (1, 2]: a linear first guess, then two Newton steps
-    r = 1.4571 - 0.5 * d
-    r = r * (2.0 - d * r)
-    r = r * (2.0 - d * r)
-    sn = e * r
-    return gb * tl.where(g < 0, sn, 1.0 - sn)
-
-
-@triton.jit
-def glu_silu(y, x, N: tl.constexpr):
-    """y[i] = silu(gate[i]) up[i], x = [up (N) | gate (N)]."""
-    k = tl.arange(0, 32)
-    for c in range(N // 32):
-        gb = tl.load(x + N + c * 32 + k)
-        u = tl.load(x + c * 32 + k)
-        tl.store(y + c * 32 + k, silu(gb) * u)
 
 
 @triton.jit
@@ -105,14 +73,15 @@ def rope(
     v as it is. q comes out QPAD heads a kv head: its own, then zero heads,
     as air-FLM pads them; a head rotated on its first RD dims. w: [cos RD/2
     | sin RD/2] then [q_norm DH | k_norm DH] or the biases [q | k | v]. The
-    heads are normed in place."""
+    heads are normed in place, as rope.cc's qk_norm (rms_norm, its eps
+    1e-6 written in)."""
     G: tl.constexpr = NQ // NKV  # q heads a kv head
     if BIAS:
         add_bf(qkv, w + DH, (NQ + 2 * NKV) * DH)
     if G == QPAD:
         for h in range(NQ):
             if QKNORM:
-                rms_norm(qkv + h * DH, qkv + h * DH, w + DH, sq, DH, EPS)
+                rms_norm(qkv + h * DH, qkv + h * DH, w + DH, sq, DH, 1e-6)
             rotate(q + h * DH, qkv + h * DH, w, DH, RD)
     else:
         k = tl.arange(0, 32)
@@ -120,7 +89,7 @@ def rope(
             for j in range(G):
                 o = (h * G + j) * DH
                 if QKNORM:
-                    rms_norm(qkv + o, qkv + o, w + DH, sq, DH, EPS)
+                    rms_norm(qkv + o, qkv + o, w + DH, sq, DH, 1e-6)
                 rotate(q + (h * QPAD + j) * DH, qkv + o, w, DH, RD)
             for c in range((QPAD - G) * DH // 32):
                 tl.store(
@@ -129,7 +98,7 @@ def rope(
     for h in range(NKV):
         o = NQ * DH + h * DH
         if QKNORM:
-            rms_norm(qkv + o, qkv + o, w + 2 * DH, sq, DH, EPS)
+            rms_norm(qkv + o, qkv + o, w + 2 * DH, sq, DH, 1e-6)
         rotate(kk + h * DH, qkv + o, w, DH, RD)
     copy_n(v, qkv + (NQ + NKV) * DH, NKV * DH)
 
@@ -199,64 +168,53 @@ def q40_groups(xq, w, acc, t):
 
 
 @triton.jit
-def kv_block(vb, pc, yb, l, ct, NCH: tl.constexpr):
-    """attn_kv_block_mm with l kept as [4][8], a head's partial sums across
-    its row of 8 (its keys k and k + 8 a lane), added as vectors, not key by
-    key; `kv_fin` sums the row."""
-    r4 = tl.arange(0, 4)
-    r8 = tl.arange(0, 8)
-    r32 = tl.arange(0, 32)
-    # each head's c across its row of 8 (through ct: a broadcast read does
-    # not lower)
-    for h in tl.static_range(4):
-        tl.store(ct + h * 8 + r8, splat(tl.load(pc + 64 + h), 8))
-    # (c is bf16: so the multiplies below are bf16's)
-    cv = tl.load(ct + r32).to(tl.bfloat16).to(tl.float32)
-    moved = 0
-    for h in tl.static_range(4):
-        cb = tl.load(pc + 64 + h).to(tl.int16, bitcast=True)
-        moved += tl.where(cb != 16256, 1, 0)
-    # p as attn_qk_block_mm leaves it, [half][head][8]
-    p0 = tl.load(pc + r4[:, None] * 8 + r8[None, :])
-    p1 = tl.load(pc + 32 + r4[:, None] * 8 + r8[None, :])
-    # l rescaled only if a head's max moved: in three bf16 parts, whose
-    # products with c are exact, so l keeps f32's precision as a scalar
-    # multiply keeps it (the cores multiply f32 vectors only by bf16 ones)
-    for _ in range(tl.where(moved > 0, 1, 0)):
-        lv = tl.load(l + r32)
-        lh, lm = bf_parts(lv)
-        lr = ((lv - lh) - lm).to(tl.bfloat16).to(tl.float32)
-        tl.store(l + r32, lh * cv + lm * cv + lr * cv)
-    # each lane's sum of its two halves' p: a head's l the sum of its row
-    pa = tl.load(pc + r32).to(tl.float32)
-    pb = tl.load(pc + 32 + r32).to(tl.float32)
-    tl.store(l + r32, tl.load(l + r32) + (pa + pb))
-    for _ in range(tl.where(moved > 0, 1, 0)):
-        for ch in range(NCH):
-            yh, ym = bf_parts(tl.load(yb + ch * 32 + r32))
-            a = tl.reshape(yh * cv + ym * cv, [4, 8])
-            kv_chunk_mm(vb, yb, a, p0, p1, ch, NCH)
-    for _ in range(tl.where(moved > 0, 0, 1)):
-        for ch in range(NCH):
-            a = tl.reshape(tl.load(yb + ch * 32 + r32), [4, 8])
-            kv_chunk_mm(vb, yb, a, p0, p1, ch, NCH)
+def glu_silu(y, x, N: tl.constexpr):
+    """glu.cc: y[i] = silu(gate[i]) up[i], x = [up (N) | gate (N)], SiLU as
+    the fused prefill's drain (mm_aie2p.cc f32_to_bf16_silu_mn)."""
+    k = tl.arange(0, 32)
+    for c in range(N // 32):
+        gb = tl.load(x + N + c * 32 + k)
+        u = tl.load(x + c * 32 + k)
+        tl.store(y + c * 32 + k, _silu(gb.to(tl.float32)) * u)
+
+
+# attn_qk.cc exp_hw's log2(e) as a bf16 pair
+A2E_HI = tl.constexpr(_c(1.4453125))
+A2E_LO = tl.constexpr(_c(-0.002617459))
+# the scores' clamp in update(), and the score a masked key gets
+CLAMP_LO = tl.constexpr(-87.0)
+CLAMP_HI = tl.constexpr(88.0)
+# bf16's -max: the score a masked key gets, as the C++ masks it (a real score
+# can lie below any smaller sentinel), and the running max's start
+MASKED = tl.constexpr(-3.3895313892515355e38)
 
 
 @triton.jit
-def kv_fin(o, yb, l, ct, NCH: tl.constexpr):
-    """attn_kv_fin_mm on kv_block's l, a head's the sum of its row."""
-    r8 = tl.arange(0, 8)
-    r32 = tl.arange(0, 32)
-    for h in tl.static_range(4):
-        lh = tl.load(l + h * 8)
-        for j in tl.static_range(1, 8):
-            lh += tl.load(l + h * 8 + j)
-        tl.store(ct + h * 8 + r8, tl.full([8], 1.0 / lh, tl.float32))
-    rh, rl = bf_parts(tl.load(ct + r32))
-    for ch in range(NCH):
-        yh, ym = bf_parts(tl.load(yb + ch * 32 + r32))
-        v = ym * rh + yh * rl + yh * rh
-        tl.store(o + ch * 32 + r32, v.to(tl.bfloat16))
+def exp_hw(x):
+    """attn_qk.cc exp_hw for f32 x holding bf16 values: exp2_fit of
+    x log2(e) (a bf16 pair, its two exact products rounded once); bf16.
+    Exactly 1 at x = 0, so a block that leaves the running max where it was
+    keeps the earlier keys' weight."""
+    bf = tl.bfloat16
+    e = exp2_fit(tl.fma(x, A2E_LO, x * A2E_HI))
+    # (compared in bf16: an f32 compare's mask does not select bf16 lanes)
+    xb = x.to(bf)
+    return tl.where(xb == tl.zeros_like(e), tl.full(e.shape, 1.0, bf), e)
+
+
+@triton.jit
+def exp_clamped(d):
+    """update()'s exp of a difference d (f32) rounded to bf16 and clamped to
+    [-87, 88] in bf16: selects on bf16 (a min / max is widened to f32 and its
+    unordered compares do not lower; a bf16 compare's mask does not select
+    f32 lanes), widened for exp_hw (its fmas lower only on a widened bf16)."""
+    b = d.to(tl.bfloat16)
+    b = tl.where(b != b, tl.zeros_like(b), b)  # else extf(truncf(d)) folds to d
+    lo = tl.full(b.shape, CLAMP_LO, tl.bfloat16)
+    hi = tl.full(b.shape, CLAMP_HI, tl.bfloat16)
+    b = tl.where(b < lo, lo, b)
+    b = tl.where(b > hi, hi, b)
+    return exp_hw(b.to(tl.float32))
 
 
 @triton.jit
@@ -275,67 +233,48 @@ def qk_block(
     NCH: tl.constexpr,
     SCALE: tl.constexpr,
 ):
-    """attn_qk_block_mm, its running max taken as `qk_softmax` takes it.
-    One 16-key block of 4 heads' attention scores, as 4x8x8 matrix
-    products: q blocked [NCH][4][8] (8 columns of the 4 heads, NCH = head
-    dim / 8), the keys [2][NCH][8][8] (8 keys by 8 columns). The scores are
-    scaled by SCALE in bf16, as air-FLM's are. Keys outside [LO, L) are
-    masked.
-    Updates the running max mst [4] (f32) and writes to pc: p = exp(s - m)
-    as bf16 [half][head][8], then c [4] = exp(m_old - m_new), the factor that
-    rescales the sums so far."""
+    """attn_qk.cc _attn_qk (2x4x1) + update() for one group of 4 heads on
+    one 16-key block: q.k in BFP16 products summed in f32 over the head dim,
+    rounded to bf16, times the bf16 scale rounded to bf16; keys outside
+    [LO, L) masked. p and c to pc as qk_block writes them."""
     r4 = tl.arange(0, 4)
     r8 = tl.arange(0, 8)
-    # the two halves' sums in buffers of their own (acc, tmp)
     a0 = acc + r4[:, None] * 8 + r8[None, :]
     a1 = tmp + r4[:, None] * 8 + r8[None, :]
     tl.store(a0, tl.zeros([4, 8], tl.float32))
     tl.store(a1, tl.zeros([4, 8], tl.float32))
-    # the sums in tmp across the chunks (a loop, not unrolled: a product's
-    # code is large)
     for c in range(NCH):
-        # K read [key][column]: the transpose folds into the contraction
         qc = tl.load(qb + c * 32 + r4[:, None] * 8 + r8[None, :])
         k0 = tl.load(kb + c * 64 + r8[:, None] * 8 + r8[None, :])
         k1 = tl.load(kb + NCH * 64 + c * 64 + r8[:, None] * 8 + r8[None, :])
         tl.store(a0, tl.dot(qc, tl.trans(k0), tl.load(a0)))
         tl.store(a1, tl.dot(qc, tl.trans(k1), tl.load(a1)))
-    # the scores as the products leave them, [half][head][8]
     r32 = tl.arange(0, 32)
-    tl.store(sb + r32, tl.load(acc + r32))
-    tl.store(sb + 32 + r32, tl.load(tmp + r32))
-    if SCALE != 1.0:
-        for hp in tl.static_range(2):
-            s = tl.load(sb + hp * 32 + r32).to(tl.bfloat16).to(tl.float32) * SCALE
-            tl.store(sb + hp * 32 + r32, s.to(tl.bfloat16).to(tl.float32))
-    # a block the window's ends cut: its keys outside [LO, L) masked, a
-    # scalar at a time (a lane mask would be kept in memory)
+    tl.store(sb + r32, rbf(rbf(tl.load(acc + r32)) * SCALE))
+    tl.store(sb + 32 + r32, rbf(rbf(tl.load(tmp + r32)) * SCALE))
     for _ in range(tl.where((blk * 16 < LO) | (blk * 16 + 16 > L), 1, 0)):
         for hh in range(4):
             for key in range(16):
                 pos = blk * 16 + key
                 at = sb + (key // 8) * 32 + hh * 8 + key % 8
-                tl.store(at, tl.where((pos < L) & (pos >= LO), tl.load(at), -1.0e4))
+                tl.store(at, tl.where((pos < L) & (pos >= LO), tl.load(at), MASKED))
     qk_softmax(mst, pc, tmp, sb, mb)
 
 
 @triton.jit
 def qk_softmax(mst, pc, tmp, sb, mb):
-    """qk_softmax_mm with the two halves' keys maxed as vectors of integer
-    keys first (in mb, before mb takes the maxima), so that a head's
-    max is over 8 lanes, not 16."""
+    """update(): each head's new max m over its unmasked keys and the old;
+    p = exp(bf16(s - m)) (clamped), 0 at a masked key; c = exp(bf16(m_old -
+    m))."""
     k = tl.arange(0, 32)
     r8 = tl.arange(0, 8)
-    tl.store(tmp + k, tl.full([32], -1.0e4, tl.float32))
+    tl.store(tmp + k, tl.full([32], MASKED, tl.float32))
     tl.store(tmp + 32 + k, tl.zeros([32], tl.float32))
-    # 16 lanes at a time: 32 lanes of i32 do not compare
     k16 = tl.arange(0, 16)
     for c in tl.static_range(2):
         o = c * 16 + k16
         km = tl.maximum(f32_key(tl.load(sb + o)), f32_key(tl.load(sb + 32 + o)))
         tl.store(mb + o, km.to(tl.float32, bitcast=True))
-    # each head's max over its 8, then its row of mb the new max (its 8 read
-    # before they are written)
     for h in range(4):
         m = tl.load(mb + h * 8).to(tl.int32, bitcast=True)
         for key in range(1, 8):
@@ -348,14 +287,212 @@ def qk_softmax(mst, pc, tmp, sb, mb):
         row = tl.full([8], mn, tl.float32)
         tl.store(mb + h * 8 + r8, row)
         tl.store(mb + 32 + h * 8 + r8, row)
-    L2EH: tl.constexpr = 1.4453125
-    L2EM: tl.constexpr = -0.00262451171875
     for hp in range(2):
-        d = tl.load(sb + hp * 32 + k) - tl.load(mb + hp * 32 + k)
-        dh, dm = bf_parts(d)
-        t = (dm * L2EH + dh * L2EM) + dh * L2EH
-        tl.store(pc + hp * 32 + k, exp2_f32(t, 32))
-    d = tl.load(tmp + k) - tl.load(tmp + 32 + k)
-    dh, dm = bf_parts(d)
-    t = (dm * L2EH + dh * L2EM) + dh * L2EH
-    tl.store(pc + 64 + k, exp2_f32(t, 32))
+        s = tl.load(sb + hp * 32 + k)
+        p = exp_clamped(s - tl.load(mb + hp * 32 + k))
+        p = tl.where(s == MASKED, tl.zeros_like(p), p)
+        tl.store(pc + hp * 32 + k, p)
+    tl.store(pc + 64 + k, exp_clamped(tl.load(tmp + k) - tl.load(tmp + 32 + k)))
+
+
+@triton.jit
+def mul_bf_f32(cb, y):
+    """aie_api's f32 multiply (mul_elem_*_accuracy_safe) of c y, for c bf16
+    values at cb ([32]): c's other two parts are 0, so of the nine products
+    only c times y's three parts remain, summed in that function's order
+    (low, mid, high), each exact. As fmas of widened bf16s, which are the
+    cores' bf16 macs (c * y is an f32 product, which the cores emulate in
+    nine); c read here, as a widened bf16 (a value handed into an outlined
+    region is an f32 there)."""
+    c = tl.load(cb + tl.arange(0, 32)).to(tl.float32)
+    yh = rbf(y)
+    ym = rbf(y - yh)
+    yl = rbf((y - yh) - ym)
+    # c yl + c ym is exact (c times y - yh, 16 bits); the one rounding is
+    # the add of c yh, an add as aie_api's (the cores' mac rounds its
+    # accumulate otherwise)
+    t = tl.fma(c, yl, tl.zeros_like(y))
+    t = tl.fma(c, ym, t)
+    return t + tl.fma(c, yh, tl.zeros_like(y))
+
+
+@triton.jit
+def kv_block(vb, pc, yb, l, ct, zb, NCH: tl.constexpr):
+    """attn_kv.cc calculate_l + attn_fv (2x4x1) for one group of 4 heads:
+    l = sum + l c (the sum a BFP16 product of p with ones, l c aie_api's f32
+    multiply), y = (p.v from zero) + y c. l [4][8], a head's l in each of its
+    row's 8 lanes. Every block multiplies by c, as the cores do, though
+    c is 1 where a head's max did not move. The products start from zb's
+    zeros, read from memory: a dot on a constant zero lowers to the cores'
+    bf16 matmul, not the BFP16 one aie::mmul's are."""
+    r4 = tl.arange(0, 4)
+    r8 = tl.arange(0, 8)
+    r32 = tl.arange(0, 32)
+    # each head's c across its row, through ct (bf16, so that read back it
+    # is a widened bf16, which the cores multiply by in bf16)
+    for h in tl.static_range(4):
+        tl.store(ct + h * 8 + r8, tl.full([8], tl.load(pc + 64 + h), tl.bfloat16))
+    p0 = tl.load(pc + r4[:, None] * 8 + r8[None, :])
+    p1 = tl.load(pc + 32 + r4[:, None] * 8 + r8[None, :])
+    ones = tl.full([8, 8], 1.0, tl.bfloat16)
+    zacc = tl.load(zb + r4[:, None] * 8 + r8[None, :])
+    sm = tl.dot(p0, ones, zacc)
+    sm = tl.reshape(tl.dot(p1, ones, sm), [32])
+    tl.store(l + r32, sm + mul_bf_f32(ct, tl.load(l + r32)))
+    for ch in range(NCH):
+        v0 = tl.load(vb + ch * 64 + r8[:, None] * 8 + r8[None, :])
+        v1 = tl.load(vb + NCH * 64 + ch * 64 + r8[:, None] * 8 + r8[None, :])
+        z = tl.dot(p0, v0, tl.load(zb + r4[:, None] * 8 + r8[None, :]))
+        z = tl.reshape(tl.dot(p1, v1, z), [32])
+        # (c read at an offset that is 0 but varies with ch to MLIR: hoisted
+        # out of the loop, c would reach the outlined body as an f32)
+        y = mul_bf_f32(ct + (ch // NCH) * 32, tl.load(yb + ch * 32 + r32))
+        tl.store(yb + ch * 32 + r32, z + y)
+
+
+@triton.jit
+def kv_fin(o, yb, l, ct, NCH: tl.constexpr):
+    """attn_kv_fin: o = bf16(bf16(y) bf16(inv(l))), inv the cores' 1/x."""
+    r32 = tl.arange(0, 32)
+    rv = rbf(1.0 / tl.load(l + r32))
+    for ch in range(NCH):
+        v = rbf(tl.load(yb + ch * 32 + r32)) * rv
+        tl.store(o + ch * 32 + r32, v.to(tl.bfloat16))
+
+
+# -- Qwen2.5's 1x8x1 attention (HAS_QKV_BIAS): attn_qk.cc update_split, and
+# attn_fv's accumulator seeded with the rescaled sums ---------------------------
+
+
+@triton.jit
+def qk_block_split(
+    qb,
+    kb,
+    mst,
+    pc,
+    acc,
+    tmp,
+    sb,
+    mb,
+    lb,
+    blk,
+    L,
+    LO,
+    NCH: tl.constexpr,
+    SCALE: tl.constexpr,
+):
+    """qk_block for update_split: each raw score as hi = bf16(s) and
+    lo = bf16(s - hi) (sb, lb), unscaled, keys outside [LO, L) hi = MASKED,
+    lo = 0."""
+    r4 = tl.arange(0, 4)
+    r8 = tl.arange(0, 8)
+    a0 = acc + r4[:, None] * 8 + r8[None, :]
+    a1 = tmp + r4[:, None] * 8 + r8[None, :]
+    tl.store(a0, tl.zeros([4, 8], tl.float32))
+    tl.store(a1, tl.zeros([4, 8], tl.float32))
+    for c in range(NCH):
+        qc = tl.load(qb + c * 32 + r4[:, None] * 8 + r8[None, :])
+        k0 = tl.load(kb + c * 64 + r8[:, None] * 8 + r8[None, :])
+        k1 = tl.load(kb + NCH * 64 + c * 64 + r8[:, None] * 8 + r8[None, :])
+        tl.store(a0, tl.dot(qc, tl.trans(k0), tl.load(a0)))
+        tl.store(a1, tl.dot(qc, tl.trans(k1), tl.load(a1)))
+    r32 = tl.arange(0, 32)
+    s = tl.load(acc + r32)
+    h = rbf(s)
+    tl.store(sb + r32, h)
+    tl.store(lb + r32, rbf(s - h))
+    s = tl.load(tmp + r32)
+    h = rbf(s)
+    tl.store(sb + 32 + r32, h)
+    tl.store(lb + 32 + r32, rbf(s - h))
+    for _ in range(tl.where((blk * 16 < LO) | (blk * 16 + 16 > L), 1, 0)):
+        for hh in range(4):
+            for key in range(16):
+                pos = blk * 16 + key
+                at = (key // 8) * 32 + hh * 8 + key % 8
+                keep = (pos < L) & (pos >= LO)
+                tl.store(sb + at, tl.where(keep, tl.load(sb + at), MASKED))
+                tl.store(lb + at, tl.where(keep, tl.load(lb + at), 0.0))
+    qk_softmax_split(mst, pc, tmp, sb, lb, mb, SCALE)
+
+
+@triton.jit
+def head_max(b, h):
+    """The max of head h's 16 values at b ([half][head][8], f32), on
+    integer keys."""
+    m = f32_key(tl.load(b + h * 8))
+    for key in range(1, 16):  # a loop, not unrolled: the qk core's code is tight
+        m = tl.maximum(m, f32_key(tl.load(b + (key // 8) * 32 + h * 8 + key % 8)))
+    return key_f32(m)
+
+
+@triton.jit
+def qk_softmax_split(mst, pc, tmp, sb, lb, mb, SCALE: tl.constexpr):
+    """update_split for 4 heads. mst: m_hi [0:4], m_lo [16:20] (and scratch:
+    the block's hi max [4:8], its d max [8:12], the scaled correction
+    [12:16], raised [20:24])."""
+    k = tl.arange(0, 32)
+    r8 = tl.arange(0, 8)
+    for h in range(4):
+        vmax = head_max(sb, h)
+        tl.store(mst + 4 + h, vmax)
+        tl.store(mb + h * 8 + r8, tl.full([8], vmax, tl.float32))
+        tl.store(mb + 32 + h * 8 + r8, tl.full([8], vmax, tl.float32))
+    # d = (hi - vmax) + lo, each step bf16
+    for hp in range(2):
+        o = hp * 32 + k
+        tl.store(tmp + o, rbf(rbf(tl.load(sb + o) - tl.load(mb + o)) + tl.load(lb + o)))
+    for h in range(4):
+        dmax = head_max(tmp, h)
+        mh = tl.load(mst + h)
+        ml = tl.load(mst + 16 + h)
+        vmax = tl.load(mst + 4 + h)
+        rise = sbf(sbf(vmax - mh) + sbf(dmax - ml))
+        raised = rise.to(tl.int32, bitcast=True) > 0
+        nh = tl.where(raised, vmax, mh)
+        nl = tl.where(raised, dmax, ml)
+        corr = sbf(sbf(mh - nh) + sbf(ml - nl))
+        tl.store(mst + 12 + h, sbf(corr * SCALE))
+        tl.store(mst + 20 + h, tl.where(raised, 1.0, 0.0))
+        tl.store(mst + h, nh)
+        tl.store(mst + 16 + h, nl)
+        tl.store(mb + h * 8 + r8, tl.full([8], nh, tl.float32))
+        tl.store(mb + 32 + h * 8 + r8, tl.full([8], nh, tl.float32))
+        tl.store(tmp + h * 8 + r8, tl.full([8], nl, tl.float32))
+        tl.store(tmp + 32 + h * 8 + r8, tl.full([8], nl, tl.float32))
+    for hp in range(2):
+        o = hp * 32 + k
+        hi = tl.load(sb + o)
+        x = rbf(rbf(hi - tl.load(mb + o)) + rbf(tl.load(lb + o) - tl.load(tmp + o)))
+        p = exp_clamped(x * SCALE)
+        p = tl.where(hi == MASKED, tl.zeros_like(p), p)
+        tl.store(pc + o, p)
+    # c: exp of the scaled correction where the max rose, else exactly 1
+    tl.store(tmp + k, tl.zeros([32], tl.float32))
+    tl.store(tmp + 32 + k, tl.zeros([32], tl.float32))
+    for h in range(4):  # a loop, not unrolled: the qk core's code is tight
+        tl.store(tmp + h, tl.load(mst + 12 + h))
+        tl.store(tmp + 32 + h, tl.load(mst + 20 + h))
+    e = exp_clamped(tl.load(tmp + k))
+    up = tl.load(tmp + 32 + k)
+    tl.store(pc + 64 + k, tl.where(up != 0.0, e, tl.full([32], 1.0, tl.bfloat16)))
+
+
+@triton.jit
+def kv_block_1x8(vb, pc, yb, l, ct, zb, NCH: tl.constexpr):
+    """kv_block as attn_kv.cc's 1x8x1 attn_fv forms y: the mmul's
+    accumulator seeded with y c, then p . v added in it."""
+    r4 = tl.arange(0, 4)
+    r8 = tl.arange(0, 8)
+    r32 = tl.arange(0, 32)
+    for h in tl.static_range(4):
+        tl.store(ct + h * 8 + r8, tl.full([8], tl.load(pc + 64 + h), tl.bfloat16))
+    p0 = tl.load(pc + r4[:, None] * 8 + r8[None, :])
+    p1 = tl.load(pc + 32 + r4[:, None] * 8 + r8[None, :])
+    ones = tl.full([8, 8], 1.0, tl.bfloat16)
+    sm = tl.dot(p0, ones, tl.load(zb + r4[:, None] * 8 + r8[None, :]))
+    sm = tl.reshape(tl.dot(p1, ones, sm), [32])
+    tl.store(l + r32, sm + mul_bf_f32(ct, tl.load(l + r32)))
+    for ch in range(NCH):
+        a = mul_bf_f32(ct + (ch // NCH) * 32, tl.load(yb + ch * 32 + r32))
+        kv_chunk_mm(vb, yb, tl.reshape(a, [4, 8]), p0, p1, ch, NCH)
