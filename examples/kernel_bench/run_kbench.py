@@ -165,12 +165,16 @@ def run_problem(stem, verbose=False, seeds=SEEDS, timed=True):
     constrained = gate.constrained_fraction(ref_out, atol, rtol)
     # If the f32 reference is unsound, grade against an f64 recomputation and
     # report a distinct status.
-    ref_ok, ref_why = gate.reference_soundness(ref_model, inputs, ref_out, atol, rtol)
+    ref_ok, ref_why = gate.reference_soundness(
+        ref_model, inputs, ref_out, atol, rtol, stem
+    )
+    # Said in the result's detail when the f32 reference could not be checked.
+    unchecked = f"{ref_why}; " if ref_ok and ref_why else ""
     f64_ref = False
     if not ref_ok:
         n_out = ref_out.numel()
         del ref_out
-        alt = gate.f64_reference(ref_model, inputs, n_out)
+        alt = gate.f64_reference(ref_model, inputs, n_out, stem)
         if alt is None:
             ref_model, inputs, ref_out = _draw(prob, init_inputs, seeds[0])
             return {
@@ -192,7 +196,7 @@ def run_problem(stem, verbose=False, seeds=SEEDS, timed=True):
     if not f64_ref and constrained < gate.MIN_CONSTRAINED:
         # A mostly-underflowed output: grade against f64 at the format's
         # resolution rather than at an atol scaled to the output's maximum.
-        alt = gate.f64_reference(ref_model, inputs, ref_out.numel())
+        alt = gate.f64_reference(ref_model, inputs, ref_out.numel(), stem)
         if alt is not None and gate.mostly_underflow(alt):
             ref_out = alt.float()
             atol, rtol, tol_note = gate.derive_tolerance_underflow(rtol)
@@ -227,7 +231,7 @@ def run_problem(stem, verbose=False, seeds=SEEDS, timed=True):
             if seed != seeds[0]:
                 ref_model, inputs, ref_out = _draw(prob, init_inputs, seed)
                 if f64_ref:
-                    alt = gate.f64_reference(ref_model, inputs, ref_out.numel())
+                    alt = gate.f64_reference(ref_model, inputs, ref_out.numel(), stem)
                     if alt is None:
                         return {
                             "stem": stem,
@@ -338,7 +342,10 @@ def run_problem(stem, verbose=False, seeds=SEEDS, timed=True):
         "runtime_ms": f"{avg*1e3:.4f}" if timed else "",
         "kb_bf16": kb_bf16,
         "detail": (
-            graded + timing + f"disp={n_disp} con={constrained*100:.1f}% tol={tol_note}"
+            graded
+            + unchecked
+            + timing
+            + f"disp={n_disp} con={constrained*100:.1f}% tol={tol_note}"
         ),
         "atol": atol,
         "rtol": rtol,

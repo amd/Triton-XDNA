@@ -180,7 +180,10 @@ work. CPU is the stock reference under torch eager, f32, 16 threads.
 | 100 | HingeLoss | 260 | 639 | correct | pass | 1 - a*b, max with 0, sum | target repeat, final divide by n |
 
 [1] `37_FrobeniusNorm`: the stock f32 reference saturates at this input size, so
-the output is graded against the same model recomputed in f64.
+the output is graded against the same model recomputed in f64. Its 1.9e9-element
+input has no room for an f64 copy on a 64 GB machine, so the f64 reference is
+computed a slice at a time (`gate.STREAMED_F64`), on every machine; the process
+peaks at 45 GB.
 
 [2] `90_cumprod`: the product of `rand[0,1)` values falls below the f32 min
 normal after about 88 of the 32768 elements of a row, so 99.7% of the output is

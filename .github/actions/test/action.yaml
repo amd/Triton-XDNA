@@ -229,8 +229,9 @@ runs:
         # (gate.py: three seeds, derived tolerance). ci_gate.sh fetches
         # KernelBench at the pinned revision and fails unless all 100 are
         # correct; a failed fetch fails too. run_tests.py skips that directory,
-        # whose entry points take problem names. ~34 min on Strix Halo; the
-        # largest problem peaks near 19 GiB of host memory. npu2-only.
+        # whose entry points take problem names. ~73 min on this runner (~35 on
+        # Strix Halo); the largest problem (37) peaks near 45 GB of host
+        # memory. npu2-only.
         if [ "$DEVICE" = "aie2p" ]; then
           ( cd examples/kernel_bench \
               && CUDA_VISIBLE_DEVICES="" HIP_VISIBLE_DEVICES="" ROCR_VISIBLE_DEVICES="" \

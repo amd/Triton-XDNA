@@ -9,6 +9,7 @@
 """
 
 import copy
+import math
 
 import torch
 
@@ -216,8 +217,31 @@ def _f64_budget_ok(inputs, n_out, copies):
     return need < avail * 0.5
 
 
-def f64_reference(ref_model, inputs, n_out):
+def _frobenius_f64(inputs):
+    """x / ||x||_F with the norm summed in f64, a slice at a time: the output of
+    37_FrobeniusNorm_ without an f64 copy of its 1.9e9-element input."""
+    (x,) = inputs
+    f = x.reshape(-1)
+    ss = sum(float(f[s].double().square().sum()) for s in _slices(f.numel()))
+    norm = math.sqrt(ss)
+    out = torch.empty_like(x)
+    o = out.reshape(-1)
+    for s in _slices(f.numel()):
+        o[s] = (f[s].double() / norm).float()
+    return out
+
+
+#: f64 references computed a slice at a time, for problems whose f64 copy of
+#: the model and inputs does not fit on every machine CI runs on. Used on every
+#: machine, so the grade does not depend on its memory.
+STREAMED_F64 = {"37_FrobeniusNorm_": _frobenius_f64}
+
+
+def f64_reference(ref_model, inputs, n_out, stem=None):
     """Recompute the reference in f64, or None if it will not fit in memory."""
+    if stem in STREAMED_F64:
+        with torch.no_grad():
+            return STREAMED_F64[stem](inputs)
     if not _f64_budget_ok(inputs, n_out, copies=1):
         return None
     try:
@@ -293,36 +317,15 @@ def constrained_fraction_underflow(ref64, atol, rtol):
     return hits / n if n else 0.0
 
 
-def reference_soundness(ref_model, inputs, ref_out, atol, rtol):
+def reference_soundness(ref_model, inputs, ref_out, atol, rtol, stem=None):
     """Check the f32 reference against an f64 recomputation. Returns ``(ok, detail)``.
 
-    Skipped, and reported as unchecked, when the f64 copies do not fit in memory.
+    Skipped, and reported as unchecked in the detail, when the f64 recomputation
+    does not fit in memory or fails.
     """
-    n = ref_out.numel()
-    try:
-        with open("/proc/meminfo") as fh:
-            avail_kb = next(
-                int(l.split()[1]) for l in fh if l.startswith("MemAvailable")
-            )
-        budget = avail_kb * 1024 * 0.4
-    except Exception:
-        budget = 0
-    need = sum(t.numel() for t in inputs if torch.is_tensor(t)) * 8 + n * 8
-    if need > budget:
-        return True, f"reference unchecked (f64 needs {need/2**30:.1f} GiB)"
-
-    try:
-        f64_model = copy.deepcopy(ref_model).double()
-        f64_inputs = [
-            t.double() if torch.is_tensor(t) and t.is_floating_point() else t
-            for t in inputs
-        ]
-        with torch.no_grad():
-            ref64 = f64_model(*f64_inputs)
-        del f64_model, f64_inputs
-    except Exception as e:
-        return True, f"reference unchecked ({type(e).__name__})"
-
+    ref64 = f64_reference(ref_model, inputs, ref_out.numel(), stem)
+    if ref64 is None:
+        return True, "f32 reference unchecked against f64 (does not fit or fails)"
     ok, why = compare(ref_out, ref64.float(), atol, rtol)
     if ok:
         return True, ""
