@@ -341,6 +341,18 @@ EXAMPLES = [
             "whose soft tokens are projected to D 2560."
         ),
     },
+    {
+        "kind": "model",
+        "name": "Hy-Memory-30B-A3B",
+        "path": "hy_memory_30b_a3b_q4nx",
+        "datatypes": "q4_k decode",
+        "description": (
+            "A mixture-of-experts model (48 layers, 128 experts, 8 a token). "
+            "The decode as Triton superkernels: the 48 layers in one dispatch "
+            "with the router fetching each token's experts on the device, and "
+            "the LM head; each token checked against mlir-air's CPU reference."
+        ),
+    },
 ]
 
 # Directories under examples/ that are not examples. Keep in step with
