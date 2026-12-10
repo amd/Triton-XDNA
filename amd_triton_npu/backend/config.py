@@ -454,6 +454,7 @@ def set_config(**kwargs):
         "shared_cache_bytes",
         "core_stack_size",
         "reciprocal_divide",
+        "skip_write_only_upload",
     }
     for key, value in kwargs.items():
         if key not in valid_keys:

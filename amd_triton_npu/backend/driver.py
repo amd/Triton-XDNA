@@ -3082,6 +3082,9 @@ def compile_module(
             + f"_link_{link_profile}"
             + f"_npu_{npu_version}"
             + f"_bf16emu_{effective_bf16}"
+            # Passed to aircc after the IR above is fixed, so it does not show
+            # in the IR: without it a changed stack size reuses the old ELF.
+            + f"_stack_{npu_config.core_stack_size}"
             # Which build of the shared HSA runtime this launcher links. That
             # directory is content-addressed, so naming it here rebuilds the
             # launcher whenever the runtime changes -- and a launcher must not
