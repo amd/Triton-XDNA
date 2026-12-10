@@ -223,6 +223,48 @@ runs:
 
         echo ""
         echo "=========================================="
+        echo "STEP 9a: KernelBench Level 1 smoke"
+        echo "=========================================="
+        # One problem per family from examples/kernel_bench, correctness only
+        # (check_correct.py: one seed, no timing). run_tests.py skips that
+        # directory, whose entry points take problem names and need a
+        # KernelBench checkout. One process per problem, as sweep.sh runs them.
+        # The largest of these peaks near 19 GiB of host memory. If the
+        # KernelBench repository is unreachable the step is a skip. npu2-only.
+        if [ "$DEVICE" = "aie2p" ]; then
+          KB_REV=423217d9fda91e0c2d67e4a43bf62f96f6d104f1
+          KB_DIR="${RUNNER_TEMP:-/tmp}/KernelBench"
+          rm -rf "$KB_DIR"
+          if git init -q "$KB_DIR" \
+              && git -C "$KB_DIR" fetch -q --depth 1 \
+                   https://github.com/ScalingIntelligence/KernelBench.git "$KB_REV" \
+              && git -C "$KB_DIR" checkout -q FETCH_HEAD; then
+            kb_fail=0
+            # matmul, elementwise, norm, pooling, reduction, conv, scan, loss
+            for kb in 1 88 40 44 49 50 89 95; do
+              rc=0
+              ( cd examples/kernel_bench && KBENCH_ROOT="$KB_DIR/KernelBench" \
+                  CUDA_VISIBLE_DEVICES="" HIP_VISIBLE_DEVICES="" ROCR_VISIBLE_DEVICES="" \
+                  timeout 1200 python check_correct.py "$kb" ) || rc=$?
+              if [ "$rc" -ne 0 ]; then
+                echo "   ❌ FAIL: check_correct.py $kb (exit code $rc)"
+                kb_fail=1
+              fi
+            done
+            if [ "$kb_fail" -ne 0 ]; then
+              echo "❌ KernelBench smoke failed"
+              exit 1
+            fi
+            echo "🎉 KernelBench smoke passed!"
+          else
+            echo "   ⏭️  SKIP: could not fetch KernelBench at $KB_REV"
+          fi
+        else
+          echo "Skipping KernelBench smoke: npu2-only (device=$DEVICE)."
+        fi
+
+        echo ""
+        echo "=========================================="
         echo "STEP 9b: Q4NX gates"
         echo "=========================================="
         # Invoked directly rather than through run_tests.py, which would run the

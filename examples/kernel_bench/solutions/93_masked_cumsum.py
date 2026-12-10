@@ -17,7 +17,7 @@ from triton.backends.amd_triton_npu.config import set_config
 
 sys.path.append(str(Path(__file__).resolve().parent.parent))
 from scan_util import PrefixSumNPU
-from npu_util import chunked_apply, BINARY_BF16, EW_BLOCK, EW_CHUNK
+from npu_util import CachedKernel, chunked_apply, BINARY_BF16, EW_BLOCK, EW_CHUNK
 
 
 @triton.jit
@@ -30,6 +30,7 @@ class ModelNew(PrefixSumNPU):
     def __init__(self, dim=1):
         super().__init__()
         self.dim = dim
+        self._scan_ck = CachedKernel()
 
     def forward(self, x, mask):
         assert self.dim == 1
