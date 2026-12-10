@@ -64,6 +64,8 @@ def check(name, ok, detail=""):
 # Gemma3 with six layers, so that both its attention ops run
 DESC = PF.DESC._replace(layers=1, vocab=D.MAX_N + 500)
 GEMMA3 = AM.MODELS["gemma3_4b_q4nx"]._replace(layers=6, vocab=D.MAX_N + 500)
+# Qwen2.5-3B: q / k / v bias, split scores, an untied head
+QWEN25 = AM.MODELS["qwen25_3b_q4"]._replace(layers=1, vocab=D.MAX_N + 500)
 
 
 # ---- the device build puts together, compiling nothing ----
@@ -259,6 +261,15 @@ def ops_agree(e, tag):
         "attention ints: rounds, window in K blocks, kvn the K block pairs' records",
         True,
     )
+    # each attention op's cores: the model's head dim, block and split scores
+    for op in attn:
+        g = cfg.attn[D.attn_ops(cfg)[op][0]]
+        kind = built[op][1]["KINDS"][0]
+        check(
+            f"attention op {op}: kind (dh, lk, split) the model's",
+            (kind[0], kind[1], kind[5]) == (g.dh, g.lkp, int(g.split_scores)),
+            str(kind),
+        )
 
 
 # ---- gemm_rt against gemm's parameters ----
@@ -450,6 +461,7 @@ def main():
     launch_reuses()
     ops_agree(DESC, "Llama-3.2-1B")
     ops_agree(GEMMA3, "Gemma3-4B")
+    ops_agree(QWEN25, "Qwen2.5-3B")
     window_agrees()
     attention_kinds_agree()
     q_blocks_are_q_tiles()

@@ -46,6 +46,8 @@ TRITON_FUSED_DENSE = (
     "qwen3_4b_q4nx",
     "qwen3_8b_q4nx",
     "gemma3_4b_q4nx",
+    "qwen25_3b_q4",
+    "qwen25_7b_q4nx",
 )
 
 
@@ -929,7 +931,7 @@ def build_parser(doc, backends=("cpu", "npu", "hetero")):
         "--ops and --profile do not apply to it and are refused. "
         "triton-fused (Gemma4, and the dense models mlir-air's fused prefill "
         "runs: Llama-3.2-1B/3B, Llama-3.1-8B, Phi-4-mini, Qwen3-4B/8B, "
-        "Gemma3-4B): a one-device chunked prefill "
+        "Gemma3-4B, Qwen2.5-3B/7B): a one-device chunked prefill "
         "whose ops all come from Triton (gemma4_triton_fused, "
         "fp_superkernel), run by Triton-XDNA "
         "with its host math as Triton kernels on the CPU. igpu: the "
