@@ -9,17 +9,17 @@
 set -euo pipefail
 
 # The KernelBench revision the solutions and the README's results are for.
-KBENCH_REVISION=423217d9
+KBENCH_REVISION=423217d9fda91e0c2d67e4a43bf62f96f6d104f1
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 WORK="${1:-$(mktemp -d)}"
 mkdir -p "$WORK"
 
-if [[ ! -d "$WORK/KernelBench/.git" ]]; then
-    git clone -q --filter=blob:none https://github.com/ScalingIntelligence/KernelBench.git \
-        "$WORK/KernelBench"
-fi
-git -C "$WORK/KernelBench" checkout -q "$KBENCH_REVISION"
+rm -rf "$WORK/KernelBench"
+git init -q "$WORK/KernelBench"
+git -C "$WORK/KernelBench" fetch -q --depth 1 \
+    https://github.com/ScalingIntelligence/KernelBench.git "$KBENCH_REVISION"
+git -C "$WORK/KernelBench" checkout -q FETCH_HEAD
 export KBENCH_ROOT="$WORK/KernelBench/KernelBench"
 
 TSV="$WORK/kernel_bench.tsv"

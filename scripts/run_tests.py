@@ -51,8 +51,8 @@ DEFAULT_SKIPPED_EXAMPLES = {
     # libraries, and the two with a __main__ are build steps -- running
     # decode_build.py as a "test" lowers the whole decode.
     "llm_q4nx",
-    # Its .py files are a harness and libraries, not examples to run without
-    # arguments. CI runs the whole level in its own step (kernel_bench/ci_gate.sh).
+    # A benchmark harness and its libraries: the entry points take problem
+    # names and need a KernelBench checkout (KBENCH_ROOT).
     "kernel_bench",
 }
 

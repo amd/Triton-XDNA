@@ -1,6 +1,9 @@
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # SPDX-License-Identifier: MIT
-"""Correctness-only check: one seed, one forward, no timing. Same gate as run_kbench.py."""
+"""Correctness-only check: one seed, one forward, no timing. Same gate as run_kbench.py.
+
+Exits non-zero unless every problem given is ``correct``.
+"""
 
 import sys
 from pathlib import Path
@@ -55,8 +58,9 @@ def check(stem):
         )
     else:
         print(f"[     correct] {stem}  disp={n} con={constrained*100:.1f}% tol={note}")
+        return True
 
 
 if __name__ == "__main__":
-    for s in sys.argv[1:]:
-        check(s)
+    # Non-zero when any problem is not verified correct.
+    sys.exit(0 if all([check(s) for s in sys.argv[1:]]) else 1)

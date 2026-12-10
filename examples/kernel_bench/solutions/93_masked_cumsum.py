@@ -30,14 +30,14 @@ class ModelNew(PrefixSumNPU):
     def __init__(self, dim=1):
         super().__init__()
         self.dim = dim
-        self._mul_ck = CachedKernel()
+        self._scan_ck = CachedKernel()
 
     def forward(self, x, mask):
         assert self.dim == 1
         set_config(transform_tiling_script=BINARY_BF16)
         gate = torch.empty(x.numel(), dtype=torch.bfloat16)
         chunked_apply(
-            self._mul_ck,
+            self._scan_ck,
             _mul,
             gate,
             [x.reshape(-1), mask.reshape(-1)],
