@@ -8,6 +8,7 @@ Same problem file, seeded draw and timing loop as run_kbench.py.
     python cpu_reference.py --tsv cpu.tsv 1_Square_matrix_multiplication_
     python cpu_reference.py --tsv cpu.tsv --all
 """
+
 import argparse
 import sys
 from pathlib import Path
@@ -38,8 +39,11 @@ def time_problem(stem):
             avg, mn = run_kbench._timed(lambda: model(*inputs))
     except Exception as e:
         return {"stem": stem, "cpu_ms": "", "detail": f"{type(e).__name__}: {e}"}
-    return {"stem": stem, "cpu_ms": f"{avg*1e3:.4f}",
-            "detail": f"min={mn*1e3:.4f}ms threads={torch.get_num_threads()}"}
+    return {
+        "stem": stem,
+        "cpu_ms": f"{avg*1e3:.4f}",
+        "detail": f"min={mn*1e3:.4f}ms threads={torch.get_num_threads()}",
+    }
 
 
 def main():
@@ -49,8 +53,11 @@ def main():
     ap.add_argument("--tsv")
     args = ap.parse_args()
 
-    stems = (sorted(p.stem for p in (run_kbench.KBENCH_ROOT / run_kbench.LEVEL).glob("*.py"))
-             if args.all else args.problems)
+    stems = (
+        sorted(p.stem for p in (run_kbench.KBENCH_ROOT / run_kbench.LEVEL).glob("*.py"))
+        if args.all
+        else args.problems
+    )
     if not stems:
         ap.error("pass problem stems or --all")
 

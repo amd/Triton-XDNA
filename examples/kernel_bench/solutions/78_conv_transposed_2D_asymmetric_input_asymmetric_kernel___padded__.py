@@ -6,6 +6,7 @@ Transposed conv as a forward conv on a zero-inserted, asymmetrically padded
 input with a flipped and transposed weight (ConvNPU._conv_transpose); the conv
 itself is an NPU matmul.
 """
+
 import sys
 from pathlib import Path
 

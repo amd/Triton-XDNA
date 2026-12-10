@@ -6,6 +6,7 @@ The kernel computes C[BM,BN] = A[BM,K] @ B[K,BN] with full K; the transform
 (_matmul_bf16.mlir) tiles K and maps M/N sub-tiles onto the herd. Transposes
 are expressed through strides.
 """
+
 import sys
 from functools import partial
 from pathlib import Path
@@ -28,7 +29,12 @@ def _rows_sum(X, Y, BLOCK_SIZE: tl.constexpr, R: tl.constexpr):
     # The trailing add gives the transform a last elementwise op to allocate for.
     pid = tl.program_id(0)
     cols = tl.arange(0, BLOCK_SIZE // R)
-    x = tl.load(X + pid * BLOCK_SIZE + tl.arange(0, R)[:, None] * (BLOCK_SIZE // R) + cols[None, :])
+    x = tl.load(
+        X
+        + pid * BLOCK_SIZE
+        + tl.arange(0, R)[:, None] * (BLOCK_SIZE // R)
+        + cols[None, :]
+    )
     tl.store(Y + pid * (BLOCK_SIZE // R) + cols, tl.sum(x.to(tl.float32), axis=0) + 0.0)
 
 
@@ -36,15 +42,35 @@ def _rows_sum(X, Y, BLOCK_SIZE: tl.constexpr, R: tl.constexpr):
 def _rows_sumsq(X, Y, BLOCK_SIZE: tl.constexpr, R: tl.constexpr):
     pid = tl.program_id(0)
     cols = tl.arange(0, BLOCK_SIZE // R)
-    x = tl.load(X + pid * BLOCK_SIZE + tl.arange(0, R)[:, None] * (BLOCK_SIZE // R) + cols[None, :])
-    tl.store(Y + pid * (BLOCK_SIZE // R) + cols, tl.sum((x * x).to(tl.float32), axis=0) + 0.0)
+    x = tl.load(
+        X
+        + pid * BLOCK_SIZE
+        + tl.arange(0, R)[:, None] * (BLOCK_SIZE // R)
+        + cols[None, :]
+    )
+    tl.store(
+        Y + pid * (BLOCK_SIZE // R) + cols, tl.sum((x * x).to(tl.float32), axis=0) + 0.0
+    )
 
 
 @triton.jit
-def _mm(A, B, C, M: tl.constexpr, N: tl.constexpr, K: tl.constexpr,
-        sam: tl.constexpr, sak: tl.constexpr, sbk: tl.constexpr, sbn: tl.constexpr,
-        scm: tl.constexpr, scn: tl.constexpr,
-        BLOCK_SIZE_M: tl.constexpr, BLOCK_SIZE_N: tl.constexpr, BLOCK_SIZE_K: tl.constexpr):
+def _mm(
+    A,
+    B,
+    C,
+    M: tl.constexpr,
+    N: tl.constexpr,
+    K: tl.constexpr,
+    sam: tl.constexpr,
+    sak: tl.constexpr,
+    sbk: tl.constexpr,
+    sbn: tl.constexpr,
+    scm: tl.constexpr,
+    scn: tl.constexpr,
+    BLOCK_SIZE_M: tl.constexpr,
+    BLOCK_SIZE_N: tl.constexpr,
+    BLOCK_SIZE_K: tl.constexpr,
+):
     pid_m = tl.program_id(0)
     pid_n = tl.program_id(1)
     offs_m = pid_m * BLOCK_SIZE_M + tl.arange(0, BLOCK_SIZE_M)
@@ -82,14 +108,31 @@ class MatmulNPU(torch.nn.Module):
         assert M % BM == 0 and N % BN == 0, f"M={M} N={N} not multiples of {BM}/{BN}"
         c = torch.empty((M, N), dtype=torch.float32)
         grid = (M // BM, N // BN)
-        self._ck(_mm, grid, a, b, c, M, N, K, sam, sak, sbk, sbn,
-                 c.stride(0), c.stride(1),
-                 BLOCK_SIZE_M=BM, BLOCK_SIZE_N=BN, BLOCK_SIZE_K=K)
+        self._ck(
+            _mm,
+            grid,
+            a,
+            b,
+            c,
+            M,
+            N,
+            K,
+            sam,
+            sak,
+            sbk,
+            sbn,
+            c.stride(0),
+            c.stride(1),
+            BLOCK_SIZE_M=BM,
+            BLOCK_SIZE_N=BN,
+            BLOCK_SIZE_K=K,
+        )
         return c
 
     def _run_padded(self, A, B):
         """Matmul for unaligned M/N/K: zero-pad to tile multiples, slice the result."""
         import torch.nn.functional as F
+
         M, K = A.shape
         N = B.shape[1]
         Mp = -(-M // BM) * BM
@@ -107,6 +150,7 @@ class MatmulNPU(torch.nn.Module):
         and N % BN == 0.
         """
         import torch.nn.functional as F
+
         M, K = A.shape
         N = B.shape[1]
         assert M % band == 0 and N % BN == 0, f"M={M} N={N} band={band}"
@@ -117,11 +161,26 @@ class MatmulNPU(torch.nn.Module):
         grid = (band // BM, N // BN)
 
         def one(m0):
-            ablk, cblk = a[m0:m0 + band], c[m0:m0 + band]
-            self._ck(_mm, grid, ablk, b, cblk, band, N, Kp,
-                     ablk.stride(0), ablk.stride(1), b.stride(0), b.stride(1),
-                     cblk.stride(0), cblk.stride(1),
-                     BLOCK_SIZE_M=BM, BLOCK_SIZE_N=BN, BLOCK_SIZE_K=Kp)
+            ablk, cblk = a[m0 : m0 + band], c[m0 : m0 + band]
+            self._ck(
+                _mm,
+                grid,
+                ablk,
+                b,
+                cblk,
+                band,
+                N,
+                Kp,
+                ablk.stride(0),
+                ablk.stride(1),
+                b.stride(0),
+                b.stride(1),
+                cblk.stride(0),
+                cblk.stride(1),
+                BLOCK_SIZE_M=BM,
+                BLOCK_SIZE_N=BN,
+                BLOCK_SIZE_K=Kp,
+            )
 
         run_overlapped(partial(one, m0) for m0 in range(0, M, band))
         return c
@@ -146,8 +205,9 @@ class MatmulNPU(torch.nn.Module):
             if slot is None:
                 bi = torch.empty((Kp, g * Np), dtype=torch.bfloat16)
             else:
-                bi = torch.frombuffer(mod.slot_buffer(slot, 1, Kp * g * Np * 2),
-                                      dtype=torch.bfloat16).view(Kp, g * Np)
+                bi = torch.frombuffer(
+                    mod.slot_buffer(slot, 1, Kp * g * Np * 2), dtype=torch.bfloat16
+                ).view(Kp, g * Np)
             bv = bi.view(Kp, g, Np)
             for j in range(g):
                 bv[:K, j, :N] = x[i + j]
@@ -158,10 +218,24 @@ class MatmulNPU(torch.nn.Module):
             def launch():
                 if slot is not None:
                     mod.use_slot(slot)
-                self._ck(_mm, grid, ones, bi, ct, RM, g * Np, Kp,
-                         ones.stride(0), ones.stride(1), bi.stride(0), bi.stride(1),
-                         ct.stride(0), ct.stride(1), **kw)
-                out[i:i + g] = ct[0].view(g, Np)[:, :N]
+                self._ck(
+                    _mm,
+                    grid,
+                    ones,
+                    bi,
+                    ct,
+                    RM,
+                    g * Np,
+                    Kp,
+                    ones.stride(0),
+                    ones.stride(1),
+                    bi.stride(0),
+                    bi.stride(1),
+                    ct.stride(0),
+                    ct.stride(1),
+                    **kw,
+                )
+                out[i : i + g] = ct[0].view(g, Np)[:, :N]
 
             return launch
 
@@ -188,23 +262,38 @@ class MatmulNPU(torch.nn.Module):
         kw = dict(BLOCK_SIZE_M=BM, BLOCK_SIZE_N=BN, BLOCK_SIZE_K=kchunk)
 
         def job(m0, i):
-            src = A[m0:m0 + band, i * kchunk:(i + 1) * kchunk]
+            src = A[m0 : m0 + band, i * kchunk : (i + 1) * kchunk]
             mod = self._ck.module(_mm, grid, **kw)
             slot = reserve_slot(mod)
             if slot is None:
                 a = src.to(torch.bfloat16).contiguous()
             else:
-                a = torch.frombuffer(mod.slot_buffer(slot, 0, band * kchunk * 2),
-                                     dtype=torch.bfloat16).view(band, kchunk)
+                a = torch.frombuffer(
+                    mod.slot_buffer(slot, 0, band * kchunk * 2), dtype=torch.bfloat16
+                ).view(band, kchunk)
                 a.copy_(src)
-            bi, c = b[i * kchunk:(i + 1) * kchunk], parts[i, m0:m0 + band]
+            bi, c = b[i * kchunk : (i + 1) * kchunk], parts[i, m0 : m0 + band]
 
             def launch():
                 if slot is not None:
                     mod.use_slot(slot)
-                self._ck(_mm, grid, a, bi, c, band, BN, kchunk,
-                         a.stride(0), a.stride(1), bi.stride(0), bi.stride(1),
-                         c.stride(0), c.stride(1), **kw)
+                self._ck(
+                    _mm,
+                    grid,
+                    a,
+                    bi,
+                    c,
+                    band,
+                    BN,
+                    kchunk,
+                    a.stride(0),
+                    a.stride(1),
+                    bi.stride(0),
+                    bi.stride(1),
+                    c.stride(0),
+                    c.stride(1),
+                    **kw,
+                )
 
             return launch
 
@@ -220,7 +309,8 @@ class MatmulNPU(torch.nn.Module):
         pp = torch.zeros(ncp, M, dtype=torch.float32)
         pp[:nc] = parts[:, :, 0]
         return self._reduce_sum_dim1(
-            pp.view(ncp, M // BN, BN).permute(1, 0, 2).contiguous()).reshape(M)
+            pp.view(ncp, M // BN, BN).permute(1, 0, 2).contiguous()
+        ).reshape(M)
 
     def _matmul_rows(self, fill, nbands, M, K, Bm):
         """out[j] = A_j (M, K) @ Bm (K, N) for j < nbands, as (nbands, M, N) f32.
@@ -241,17 +331,32 @@ class MatmulNPU(torch.nn.Module):
             if slot is None:
                 a = torch.empty((M, K), dtype=torch.bfloat16)
             else:
-                a = torch.frombuffer(mod.slot_buffer(slot, 0, M * K * 2),
-                                     dtype=torch.bfloat16).view(M, K)
+                a = torch.frombuffer(
+                    mod.slot_buffer(slot, 0, M * K * 2), dtype=torch.bfloat16
+                ).view(M, K)
             fill(a, j)
             c = out[j]
 
             def launch():
                 if slot is not None:
                     mod.use_slot(slot)
-                self._ck(_mm, grid, a, b, c, M, N, K,
-                         a.stride(0), a.stride(1), b.stride(0), b.stride(1),
-                         c.stride(0), c.stride(1), **kw)
+                self._ck(
+                    _mm,
+                    grid,
+                    a,
+                    b,
+                    c,
+                    M,
+                    N,
+                    K,
+                    a.stride(0),
+                    a.stride(1),
+                    b.stride(0),
+                    b.stride(1),
+                    c.stride(0),
+                    c.stride(1),
+                    **kw,
+                )
 
             return launch
 
@@ -267,10 +372,20 @@ class MatmulNPU(torch.nn.Module):
         `kernel(*ins, Y, BLOCK_SIZE, R)` stores the f32 sum of each R rows.
         """
         from npu_util import chunked_apply, REDUCE_ROWS, EW_STREAM_BLOCK, EW_CHUNK
+
         part = torch.empty(n // R, dtype=torch.float32)
         set_config(transform_tiling_script=REDUCE_ROWS)
-        chunked_apply(eck, kernel, part, [t if hasattr(t, "fill") else t.reshape(-1) for t in ins],
-                      EW_STREAM_BLOCK, EW_CHUNK, in_dtype=torch.bfloat16, out_div=R, R=R)
+        chunked_apply(
+            eck,
+            kernel,
+            part,
+            [t if hasattr(t, "fill") else t.reshape(-1) for t in ins],
+            EW_STREAM_BLOCK,
+            EW_CHUNK,
+            in_dtype=torch.bfloat16,
+            out_div=R,
+            R=R,
+        )
         set_config(transform_tiling_script=MM_TRANSFORM)
         return part
 
@@ -279,6 +394,7 @@ class MatmulNPU(torch.nn.Module):
         cks = self.__dict__.setdefault("_rows_cks", {})
         if kernel not in cks:
             from npu_util import CachedKernel
+
             cks[kernel] = CachedKernel()
         n = flat.numel()
         k = n // rows // 64
@@ -323,10 +439,25 @@ class MatmulNPU(torch.nn.Module):
 
         def one(i):
             ai, bi, ci = a[i], b[i], c[i]
-            self._ck(_mm, grid, ai, bi, ci, M, N, K,
-                     ai.stride(0), ai.stride(1), bi.stride(0), bi.stride(1),
-                     ci.stride(0), ci.stride(1),
-                     BLOCK_SIZE_M=BM, BLOCK_SIZE_N=BN, BLOCK_SIZE_K=K)
+            self._ck(
+                _mm,
+                grid,
+                ai,
+                bi,
+                ci,
+                M,
+                N,
+                K,
+                ai.stride(0),
+                ai.stride(1),
+                bi.stride(0),
+                bi.stride(1),
+                ci.stride(0),
+                ci.stride(1),
+                BLOCK_SIZE_M=BM,
+                BLOCK_SIZE_N=BN,
+                BLOCK_SIZE_K=K,
+            )
 
         run_overlapped(partial(one, i) for i in range(Bsz))
         return c

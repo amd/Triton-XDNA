@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: MIT
 """KernelBench level1 / 31_ELU (NPU). Branchless:
 elu(x) = max(x,0) + alpha*(exp(min(x,0)) - 1)."""
+
 import sys
 from pathlib import Path
 

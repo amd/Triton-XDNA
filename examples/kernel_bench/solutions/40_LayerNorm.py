@@ -5,6 +5,7 @@ The learnable weight and bias are untrained, so y = (x - mean)/sqrt(var + eps)
 per batch element. Sum and sum of squares via two-stage ones-matmul reductions,
 then per-row stats and the normalize, all on the NPU.
 """
+
 import sys
 from pathlib import Path
 
@@ -15,14 +16,20 @@ from triton.backends.amd_triton_npu.config import set_config
 
 sys.path.append(str(Path(__file__).resolve().parent.parent))
 from matmul_util import MatmulNPU, MM_TRANSFORM
-from npu_util import (CachedKernel, chunked_apply, UNARY_BF16, BINARY_BF16,
-                      EW_BLOCK, EW_CHUNK)
+from npu_util import (
+    CachedKernel,
+    chunked_apply,
+    UNARY_BF16,
+    BINARY_BF16,
+    EW_BLOCK,
+    EW_CHUNK,
+)
 
 BN, C, H, W = 16, 64, 256, 256
-M = C * H * W                 # 4194304 = 1024 * 4096
+M = C * H * W  # 4194304 = 1024 * 4096
 K1, K2 = 1024, 4096
 # the per-row stats run on a padded vector: single-program grids fail aircc
-P = 2 * EW_BLOCK             # grid 2
+P = 2 * EW_BLOCK  # grid 2
 
 
 @triton.jit
@@ -72,19 +79,19 @@ class ModelNew(MatmulNPU):
     def _rowsum(self, flat):
         """(BN*M,) flat -> per-row sums (BN,), 2-stage middle-axis reduction."""
         set_config(transform_tiling_script=MM_TRANSFORM)
-        v = self._reduce_sum_dim1(flat.view(BN, K1, K2))       # (BN, K2)
+        v = self._reduce_sum_dim1(flat.view(BN, K1, K2))  # (BN, K2)
         v = self._reduce_sum_dim1(v.t().contiguous().view(1, K2, BN))  # (1, BN)
-        return v.reshape(-1)                                    # (BN,)
+        return v.reshape(-1)  # (BN,)
 
     def forward(self, x):
-        xf = x.to(torch.bfloat16).contiguous().view(-1)         # (BN*M,)
+        xf = x.to(torch.bfloat16).contiguous().view(-1)  # (BN*M,)
 
         # 1. sum and sumsq
-        s = self._rowsum(xf)                                    # (BN,)
+        s = self._rowsum(xf)  # (BN,)
         set_config(transform_tiling_script=UNARY_BF16)
         sq = torch.empty_like(xf)
         chunked_apply(self._sqck, _sq, sq, [xf], EW_BLOCK, EW_CHUNK)
-        ssq = self._rowsum(sq)                                  # (BN,)
+        ssq = self._rowsum(sq)  # (BN,)
         del sq
 
         # 2. per-row stats on padded blocks; multi-op binary kernels do not place
@@ -92,6 +99,7 @@ class ModelNew(MatmulNPU):
             p = torch.zeros(P, dtype=torch.bfloat16)
             p[:BN] = t.to(torch.bfloat16)
             return p
+
         set_config(transform_tiling_script=UNARY_BF16)
         sump, sumsqp = pad(s), pad(ssq)
         mean = torch.empty(P, dtype=torch.bfloat16)

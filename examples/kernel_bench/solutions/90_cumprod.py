@@ -5,6 +5,7 @@
 cumprod over dim=1 as a blocked prefix scan (``scan_util.blocked_scan``), with
 every product done by a bf16 NPU kernel: AIE2P has no f32 vector multiply.
 """
+
 import sys
 from pathlib import Path
 
@@ -47,7 +48,13 @@ class ModelNew(torch.nn.Module):
         out = torch.empty(B, K, dtype=torch.bfloat16)
         for r0 in range(0, B, ROWS):
             rows = min(ROWS, B - r0)
-            out[r0:r0 + rows] = blocked_scan(
-                self._ck, _mul, x[r0:r0 + rows].to(torch.bfloat16).contiguous(),
-                BLOCK_ROWS, torch.bfloat16, 1.0, self._ew)
+            out[r0 : r0 + rows] = blocked_scan(
+                self._ck,
+                _mul,
+                x[r0 : r0 + rows].to(torch.bfloat16).contiguous(),
+                BLOCK_ROWS,
+                torch.bfloat16,
+                1.0,
+                self._ew,
+            )
         return out

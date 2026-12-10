@@ -5,9 +5,9 @@
 Exclusive cumsum out[b,i] = sum_{j < i} x[b,j] as two NPU matmul passes
 (``scan_util.PrefixSumNPU._cumsum_matmul``) with a strict triangle in the second.
 """
+
 import sys
 from pathlib import Path
-
 
 sys.path.append(str(Path(__file__).resolve().parent.parent))
 from scan_util import PrefixSumNPU

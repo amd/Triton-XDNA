@@ -9,6 +9,7 @@ and times the NPU forward.
     python run_kbench.py 19_ReLU
     python run_kbench.py --all
 """
+
 import argparse
 import importlib.util
 import os
@@ -30,6 +31,7 @@ def _retain_large_blocks():
     cpu_reference.py imports this module so both timings see the same setting.
     """
     import ctypes
+
     try:
         libc = ctypes.CDLL("libc.so.6")
     except OSError:
@@ -108,7 +110,12 @@ def run_problem(stem, verbose=False):
     """Returns a dict: {stem, status, runtime_ms, detail, ...gate fields}."""
     prob_path = _stem_to_problem(stem)
     if prob_path is None:
-        return {"stem": stem, "status": "no-problem", "runtime_ms": "", "detail": "problem file not found"}
+        return {
+            "stem": stem,
+            "status": "no-problem",
+            "runtime_ms": "",
+            "detail": "problem file not found",
+        }
     stem = prob_path.stem
 
     try:
@@ -116,12 +123,21 @@ def run_problem(stem, verbose=False):
         init_inputs = prob.get_init_inputs()
         ref_model, inputs, ref_out = _draw(prob, init_inputs, SEEDS[0])
     except Exception as e:
-        return {"stem": stem, "status": "ref-crash", "runtime_ms": "",
-                "detail": f"{type(e).__name__}: {e}"}
+        return {
+            "stem": stem,
+            "status": "ref-crash",
+            "runtime_ms": "",
+            "detail": f"{type(e).__name__}: {e}",
+        }
 
     sol_path = SOLUTIONS_DIR / f"{stem}.py"
     if not sol_path.exists():
-        return {"stem": stem, "status": "unsolved", "runtime_ms": "", "detail": "no solution file"}
+        return {
+            "stem": stem,
+            "status": "unsolved",
+            "runtime_ms": "",
+            "detail": "no solution file",
+        }
 
     # Tolerance is derived from the reference alone, before the solution loads.
     atol, rtol, tol_note = gate.derive_tolerance(ref_model, inputs, ref_out)
@@ -137,9 +153,15 @@ def run_problem(stem, verbose=False):
         alt = gate.f64_reference(ref_model, inputs, n_out)
         if alt is None:
             ref_model, inputs, ref_out = _draw(prob, init_inputs, SEEDS[0])
-            return {"stem": stem, "status": "ref-unsound", "runtime_ms": "",
-                    "detail": f"{ref_why}; f64 fallback did not fit in memory",
-                    "atol": atol, "rtol": rtol, "constrained": f"{constrained:.4f}"}
+            return {
+                "stem": stem,
+                "status": "ref-unsound",
+                "runtime_ms": "",
+                "detail": f"{ref_why}; f64 fallback did not fit in memory",
+                "atol": atol,
+                "rtol": rtol,
+                "constrained": f"{constrained:.4f}",
+            }
         ref_out = alt.float()
         del alt
         atol, rtol, tol_note = gate.derive_tolerance_f64(ref_out)
@@ -155,8 +177,14 @@ def run_problem(stem, verbose=False):
     except Exception as e:
         if verbose:
             traceback.print_exc()
-        return {"stem": stem, "status": "sol-crash", "runtime_ms": "",
-                "detail": f"{type(e).__name__}: {e}", "atol": atol, "rtol": rtol}
+        return {
+            "stem": stem,
+            "status": "sol-crash",
+            "runtime_ms": "",
+            "detail": f"{type(e).__name__}: {e}",
+            "atol": atol,
+            "rtol": rtol,
+        }
 
     # Replay several draws against the one compiled solution.
     gate.reset_dispatches()
@@ -168,9 +196,14 @@ def run_problem(stem, verbose=False):
                 if f64_ref:
                     alt = gate.f64_reference(ref_model, inputs, ref_out.numel())
                     if alt is None:
-                        return {"stem": stem, "status": "ref-unsound", "runtime_ms": "",
-                                "detail": f"f64 fallback did not fit at seed {seed}",
-                                "atol": atol, "rtol": rtol}
+                        return {
+                            "stem": stem,
+                            "status": "ref-unsound",
+                            "runtime_ms": "",
+                            "detail": f"f64 fallback did not fit at seed {seed}",
+                            "atol": atol,
+                            "rtol": rtol,
+                        }
                     ref_out = alt.float()
                     del alt
             # Learnable parameters are random in Model.__init__, so ModelNew
@@ -183,49 +216,91 @@ def run_problem(stem, verbose=False):
         except Exception as e:
             if verbose:
                 traceback.print_exc()
-            return {"stem": stem, "status": "sol-crash", "runtime_ms": "",
-                    "detail": f"seed {seed}: {type(e).__name__}: {e}",
-                    "atol": atol, "rtol": rtol}
+            return {
+                "stem": stem,
+                "status": "sol-crash",
+                "runtime_ms": "",
+                "detail": f"seed {seed}: {type(e).__name__}: {e}",
+                "atol": atol,
+                "rtol": rtol,
+            }
         ok, why = gate.compare(out, ref_out, atol, rtol)
         if not ok:
-            return {"stem": stem, "status": "wrong", "runtime_ms": "",
-                    "detail": f"seed {seed}: {why} [tol {tol_note}]",
-                    "atol": atol, "rtol": rtol, "dispatches": gate.dispatches(),
-                    "constrained": f"{constrained:.4f}"}
+            return {
+                "stem": stem,
+                "status": "wrong",
+                "runtime_ms": "",
+                "detail": f"seed {seed}: {why} [tol {tol_note}]",
+                "atol": atol,
+                "rtol": rtol,
+                "dispatches": gate.dispatches(),
+                "constrained": f"{constrained:.4f}",
+            }
         del out
 
     n_disp = gate.dispatches()
     if n_disp == 0:
-        return {"stem": stem, "status": "no-npu", "runtime_ms": "",
-                "detail": "matched the reference without dispatching to the NPU",
-                "atol": atol, "rtol": rtol, "dispatches": 0}
+        return {
+            "stem": stem,
+            "status": "no-npu",
+            "runtime_ms": "",
+            "detail": "matched the reference without dispatching to the NPU",
+            "atol": atol,
+            "rtol": rtol,
+            "dispatches": 0,
+        }
     if vacuous:
-        return {"stem": stem, "status": "vacuous-gate", "runtime_ms": "",
-                "detail": f"all-zeros also passes at atol={atol:.2e} rtol={rtol:.2e}; "
-                          f"gate proves nothing", "atol": atol, "rtol": rtol,
-                "dispatches": n_disp, "constrained": f"{constrained:.4f}"}
+        return {
+            "stem": stem,
+            "status": "vacuous-gate",
+            "runtime_ms": "",
+            "detail": f"all-zeros also passes at atol={atol:.2e} rtol={rtol:.2e}; "
+            f"gate proves nothing",
+            "atol": atol,
+            "rtol": rtol,
+            "dispatches": n_disp,
+            "constrained": f"{constrained:.4f}",
+        }
     if constrained < gate.MIN_CONSTRAINED:
-        return {"stem": stem, "status": "weak-gate", "runtime_ms": "",
-                "detail": f"only {constrained*100:.2f}% of output elements are "
-                          f"constrained at atol={atol:.2e}; the rest are "
-                          f"indistinguishable from not-computed",
-                "atol": atol, "rtol": rtol, "dispatches": n_disp,
-                "constrained": f"{constrained:.4f}"}
+        return {
+            "stem": stem,
+            "status": "weak-gate",
+            "runtime_ms": "",
+            "detail": f"only {constrained*100:.2f}% of output elements are "
+            f"constrained at atol={atol:.2e}; the rest are "
+            f"indistinguishable from not-computed",
+            "atol": atol,
+            "rtol": rtol,
+            "dispatches": n_disp,
+            "constrained": f"{constrained:.4f}",
+        }
 
     try:
         avg, mn = _timed(lambda: new_model(*sol_inputs))
     except Exception as e:
-        return {"stem": stem, "status": "correct-notime", "runtime_ms": "",
-                "detail": f"timing failed: {type(e).__name__}: {e}",
-                "atol": atol, "rtol": rtol, "dispatches": n_disp}
+        return {
+            "stem": stem,
+            "status": "correct-notime",
+            "runtime_ms": "",
+            "detail": f"timing failed: {type(e).__name__}: {e}",
+            "atol": atol,
+            "rtol": rtol,
+            "dispatches": n_disp,
+        }
 
-    return {"stem": stem,
-            "status": "correct-f64ref" if f64_ref else "correct",
-            "runtime_ms": f"{avg*1e3:.4f}",
-            "detail": (("graded against f64, the f32 reference is unsound; " if f64_ref else "")
-                       + f"min={mn*1e3:.4f}ms disp={n_disp} con={constrained*100:.1f}% tol={tol_note}"),
-            "atol": atol, "rtol": rtol, "dispatches": n_disp,
-            "constrained": f"{constrained:.4f}"}
+    return {
+        "stem": stem,
+        "status": "correct-f64ref" if f64_ref else "correct",
+        "runtime_ms": f"{avg*1e3:.4f}",
+        "detail": (
+            ("graded against f64, the f32 reference is unsound; " if f64_ref else "")
+            + f"min={mn*1e3:.4f}ms disp={n_disp} con={constrained*100:.1f}% tol={tol_note}"
+        ),
+        "atol": atol,
+        "rtol": rtol,
+        "dispatches": n_disp,
+        "constrained": f"{constrained:.4f}",
+    }
 
 
 def main():
@@ -248,18 +323,36 @@ def main():
         fresh = not Path(args.tsv).exists()
         tsv = open(args.tsv, "a", buffering=1)
         if fresh:
-            tsv.write("stem\tstatus\truntime_ms\tdispatches\tatol\trtol\tconstrained\tdetail\n")
+            tsv.write(
+                "stem\tstatus\truntime_ms\tdispatches\tatol\trtol\tconstrained\tdetail\n"
+            )
 
     results = []
     for stem in stems:
         r = run_problem(stem, verbose=args.verbose)
         results.append(r)
-        print(f"[{r['status']:>14}] {r['stem']:<45} "
-              f"{r['runtime_ms']:>10}  {r['detail']}", flush=True)
+        print(
+            f"[{r['status']:>14}] {r['stem']:<45} "
+            f"{r['runtime_ms']:>10}  {r['detail']}",
+            flush=True,
+        )
         if tsv:
-            tsv.write("\t".join(str(r.get(k, "")) for k in
-                                ("stem", "status", "runtime_ms", "dispatches",
-                                 "atol", "rtol", "constrained", "detail")) + "\n")
+            tsv.write(
+                "\t".join(
+                    str(r.get(k, ""))
+                    for k in (
+                        "stem",
+                        "status",
+                        "runtime_ms",
+                        "dispatches",
+                        "atol",
+                        "rtol",
+                        "constrained",
+                        "detail",
+                    )
+                )
+                + "\n"
+            )
     if tsv:
         tsv.close()
 

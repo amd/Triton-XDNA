@@ -5,6 +5,7 @@
 The vector is padded with zero columns to one N tile, so this is an ordinary
 NPU matmul whose result keeps column 0.
 """
+
 import sys
 from pathlib import Path
 

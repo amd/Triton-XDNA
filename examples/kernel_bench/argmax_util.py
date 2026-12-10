@@ -11,6 +11,7 @@ The index k is split as k = g + 16*p (g < 16, p < 256) so both parts are
 exact in bf16; ties resolve to the lowest index. The reduction axis is laid
 out outermost, (K, M), so tree levels pair contiguous slices.
 """
+
 import sys
 from pathlib import Path
 
@@ -20,7 +21,15 @@ import triton.language as tl
 from triton.backends.amd_triton_npu.config import set_config
 
 sys.path.append(str(Path(__file__).resolve().parent))
-from npu_util import CachedKernel, Repeat, chunked_apply, run_overlapped, BINARY_BF16, EW_BLOCK, EW_CHUNK
+from npu_util import (
+    CachedKernel,
+    Repeat,
+    chunked_apply,
+    run_overlapped,
+    BINARY_BF16,
+    EW_BLOCK,
+    EW_CHUNK,
+)
 
 BINARY_F32 = str(Path(__file__).resolve().parent / "solutions" / "_binary_f32.mlir")
 
@@ -80,8 +89,7 @@ class ArgReduceNPU(torch.nn.Module):
     def __init__(self):
         super().__init__()
         self._ck = CachedKernel()
-        self._pv = {}      # cached per-shape index-value panels
-
+        self._pv = {}  # cached per-shape index-value panels
 
     def _ew(self, kernel, out, a, b, n, dtype, chunk=None):
         """Elementwise over n contiguous elements.
@@ -91,12 +99,22 @@ class ArgReduceNPU(torch.nn.Module):
         """
         chunk = min(EW_CHUNK, n) if chunk is None else chunk
         if chunk == EW_CHUNK:
-            return chunked_apply(self._ck, kernel, out[:n], [a[:n], b[:n]], EW_BLOCK, EW_CHUNK,
-                                 in_dtype=dtype)
+            return chunked_apply(
+                self._ck,
+                kernel,
+                out[:n],
+                [a[:n], b[:n]],
+                EW_BLOCK,
+                EW_CHUNK,
+                in_dtype=dtype,
+            )
         grid = (chunk // EW_BLOCK,)
+
         def job(base):
             s = slice(base, base + chunk)
-            return lambda: self._ck(kernel, grid, a[s], b[s], out[s], BLOCK_SIZE=EW_BLOCK)
+            return lambda: self._ck(
+                kernel, grid, a[s], b[s], out[s], BLOCK_SIZE=EW_BLOCK
+            )
 
         run_overlapped(job(base) for base in range(0, n, chunk))
         return out
@@ -105,12 +123,22 @@ class ArgReduceNPU(torch.nn.Module):
         """Elementwise where the second operand is a row pre-tiled to one chunk."""
         chunk = row_tile.numel()
         if chunk == EW_CHUNK:
-            return chunked_apply(self._ck, kernel, out[:n], [a[:n], Repeat(row_tile)], EW_BLOCK,
-                                 EW_CHUNK, in_dtype=row_tile.dtype)
+            return chunked_apply(
+                self._ck,
+                kernel,
+                out[:n],
+                [a[:n], Repeat(row_tile)],
+                EW_BLOCK,
+                EW_CHUNK,
+                in_dtype=row_tile.dtype,
+            )
         grid = (chunk // EW_BLOCK,)
+
         def job(base):
             s = slice(base, base + chunk)
-            return lambda: self._ck(kernel, grid, a[s], row_tile, out[s], BLOCK_SIZE=EW_BLOCK)
+            return lambda: self._ck(
+                kernel, grid, a[s], row_tile, out[s], BLOCK_SIZE=EW_BLOCK
+            )
 
         run_overlapped(job(base) for base in range(0, n, chunk))
         return out
@@ -131,19 +159,18 @@ class ArgReduceNPU(torch.nn.Module):
             nxt = torch.empty(ln, dtype=dtype)
             # Two chunk sizes only, so each kernel compiles at most two grids.
             chunk = EW_CHUNK if ln % EW_CHUNK == 0 else M
-            self._ew(kernel, nxt, cur[:ln], cur[ln:2 * ln], ln, dtype, chunk=chunk)
+            self._ew(kernel, nxt, cur[:ln], cur[ln : 2 * ln], ln, dtype, chunk=chunk)
             cur = nxt
             rows = half
             out[rows] = cur
         return out
-
 
     def _argmax_panel(self, panel, largest, K, M):
         """panel: f32 (K*M,). Returns (M,) f32: index of the max (min if not largest)
         along K, ties to the lowest index."""
         n = K * M
         by = panel.view(torch.uint8).view(n, 4)
-        flip = (by[:, 3] >> 7) * 255            # 0xFF where the float is negative
+        flip = (by[:, 3] >> 7) * 255  # 0xFF where the float is negative
         alive = torch.ones(n, dtype=torch.bfloat16)
         masked = torch.empty(n, dtype=torch.bfloat16)
 
@@ -164,15 +191,15 @@ class ArgReduceNPU(torch.nn.Module):
         sel = torch.empty(n, dtype=torch.bfloat16)
         self._ew(_sel, sel, alive, pv, n, torch.bfloat16)
         tree = self._tree(_min2, sel, K, M, torch.bfloat16)
-        pmin = tree[16]                      # (16, M): min p within each group
-        pstar = self._tree(_min2, pmin, 16, M, torch.bfloat16)[1]   # (M,)
+        pmin = tree[16]  # (16, M): min p within each group
+        pstar = self._tree(_min2, pmin, 16, M, torch.bfloat16)[1]  # (M,)
 
         # chunk == M keeps the same grid as the tree
         hit = torch.empty(16 * M, dtype=torch.bfloat16)
         self._ew_row(_eq, hit, pmin, pstar, 16 * M)
         sel2 = torch.empty(16 * M, dtype=torch.bfloat16)
         self._ew(_sel, sel2, hit, gv, 16 * M, torch.bfloat16, chunk=M)
-        gstar = self._tree(_min2, sel2, 16, M, torch.bfloat16)[1]   # (M,)
+        gstar = self._tree(_min2, sel2, 16, M, torch.bfloat16)[1]  # (M,)
 
         # k = g* + 16*p* in f32; x16 as four doublings (no f32 multiply).
         set_config(transform_tiling_script=BINARY_F32)
@@ -220,9 +247,9 @@ class ArgReduceNPU(torch.nn.Module):
         for b0 in range(0, B, BATCH):
             nb = BATCH
             panel = torch.empty((K, nb, Np), dtype=torch.float32)
-            panel[:, :, :N] = x[b0:b0 + nb].permute(1, 0, 2)
+            panel[:, :, :N] = x[b0 : b0 + nb].permute(1, 0, 2)
             panel[:, :, N:] = -float("inf") if largest else float("inf")
             idx = self._argmax_panel(panel.view(-1), largest, K, nb * Np)
             del panel
-            out[b0:b0 + nb] = idx.view(nb, Np)[:, :N].round().to(torch.int64)
+            out[b0 : b0 + nb] = idx.view(nb, Np)[:, :N].round().to(torch.int64)
         return out

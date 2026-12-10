@@ -1,6 +1,7 @@
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # SPDX-License-Identifier: MIT
 """KernelBench level1 / 21_Sigmoid (NPU). sigmoid(x)=1/(1+exp(-x))."""
+
 import sys
 from pathlib import Path
 

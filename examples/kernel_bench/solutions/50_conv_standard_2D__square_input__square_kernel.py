@@ -4,6 +4,7 @@
 im2col on the host, conv matmul on the NPU, with the bias folded into the matmul
 as a ones column.
 """
+
 import sys
 from pathlib import Path
 

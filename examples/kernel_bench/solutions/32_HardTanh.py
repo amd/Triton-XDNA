@@ -1,6 +1,7 @@
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # SPDX-License-Identifier: MIT
 """KernelBench level1 / 32_HardTanh (NPU). hardtanh(x)=clamp(x,-1,1)."""
+
 import sys
 from pathlib import Path
 

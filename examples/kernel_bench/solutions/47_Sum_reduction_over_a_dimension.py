@@ -2,8 +2,10 @@
 # SPDX-License-Identifier: MIT
 """KernelBench level1 / 47_Sum_reduction_over_a_dimension (NPU).
 sum over dim=1 of (B,K,N) = ones(1,K) @ x[b] (linear reduction as matmul)."""
+
 import sys
 from pathlib import Path
+
 sys.path.append(str(Path(__file__).resolve().parent.parent))
 from matmul_util import MatmulNPU
 

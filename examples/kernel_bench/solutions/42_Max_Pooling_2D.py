@@ -4,6 +4,7 @@
 Shifted window slices reduced with elementwise bf16 max on the NPU
 (ConvNPU._maxpool_nd). Padding is -inf, matching PyTorch MaxPool.
 """
+
 import sys
 from pathlib import Path
 

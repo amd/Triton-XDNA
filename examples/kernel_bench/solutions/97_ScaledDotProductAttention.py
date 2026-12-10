@@ -6,6 +6,7 @@ Per head: S = (Q @ K^T) * 1/sqrt(E), P = softmax(S) row-wise with no max
 subtraction, O = P @ V. Both matmuls run on the NPU one launch per head, and so
 does the softmax (exp, matvec row sum, reciprocal, broadcast multiply).
 """
+
 import sys
 import math
 from pathlib import Path
@@ -17,8 +18,16 @@ from triton.backends.amd_triton_npu.config import set_config
 
 sys.path.append(str(Path(__file__).resolve().parent.parent))
 from matmul_util import MatmulNPU, MM_TRANSFORM, _mm, BM, BN
-from npu_util import (CachedKernel, chunked_apply, run_overlapped, RowBroadcast, UNARY_BF16, BINARY_BF16,
-                      EW_BLOCK, EW_CHUNK)
+from npu_util import (
+    CachedKernel,
+    chunked_apply,
+    run_overlapped,
+    RowBroadcast,
+    UNARY_BF16,
+    BINARY_BF16,
+    EW_BLOCK,
+    EW_CHUNK,
+)
 
 
 @triton.jit
@@ -38,7 +47,7 @@ def _scale(X, Y, SC: tl.constexpr, BLOCK_SIZE: tl.constexpr):
 def _recip(S, Y, BLOCK_SIZE: tl.constexpr):
     o = tl.program_id(0) * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
     s = tl.load(S + o).to(tl.float32)
-    tl.store(Y + o, tl.math.rsqrt(s * s).to(tl.bfloat16))     # 1/s (s > 0)
+    tl.store(Y + o, tl.math.rsqrt(s * s).to(tl.bfloat16))  # 1/s (s > 0)
 
 
 @triton.jit
@@ -60,8 +69,15 @@ class ModelNew(MatmulNPU):
         R, C = S.shape
         set_config(transform_tiling_script=UNARY_BF16)
         e = torch.empty(R * C, dtype=torch.bfloat16)
-        chunked_apply(self._expck, _exp, e, [S.reshape(-1)], EW_BLOCK, EW_CHUNK,
-                      in_dtype=torch.bfloat16)
+        chunked_apply(
+            self._expck,
+            _exp,
+            e,
+            [S.reshape(-1)],
+            EW_BLOCK,
+            EW_CHUNK,
+            in_dtype=torch.bfloat16,
+        )
         # per-row sum: a matvec against ones
         s = self._matvec(e.view(R, C), torch.ones(C), band=(1 << 25) // C, kchunk=C)
         # inv = 1/sum, broadcast per row
@@ -69,8 +85,15 @@ class ModelNew(MatmulNPU):
         inv = torch.empty(R, dtype=torch.bfloat16)
         chunked_apply(self._rcck, _recip, inv, [s.to(torch.bfloat16)], EW_BLOCK, R)
         set_config(transform_tiling_script=BINARY_BF16)
-        chunked_apply(self._mulck, _mul, e, [e, RowBroadcast(inv, C)], EW_BLOCK, EW_CHUNK,
-                      in_dtype=torch.bfloat16)
+        chunked_apply(
+            self._mulck,
+            _mul,
+            e,
+            [e, RowBroadcast(inv, C)],
+            EW_BLOCK,
+            EW_CHUNK,
+            in_dtype=torch.bfloat16,
+        )
         return e.view(R, C)
 
     def _matmul_each(self, A, Bt, out):
@@ -83,10 +106,25 @@ class ModelNew(MatmulNPU):
         def job(i):
             a, c = A[i], out[i]
             b = Bt(i).to(torch.bfloat16).contiguous()
-            return lambda: self._ck(_mm, grid, a, b, c, M, N, K,
-                                    a.stride(0), a.stride(1), b.stride(0), b.stride(1),
-                                    c.stride(0), c.stride(1),
-                                    BLOCK_SIZE_M=BM, BLOCK_SIZE_N=BN, BLOCK_SIZE_K=K)
+            return lambda: self._ck(
+                _mm,
+                grid,
+                a,
+                b,
+                c,
+                M,
+                N,
+                K,
+                a.stride(0),
+                a.stride(1),
+                b.stride(0),
+                b.stride(1),
+                c.stride(0),
+                c.stride(1),
+                BLOCK_SIZE_M=BM,
+                BLOCK_SIZE_N=BN,
+                BLOCK_SIZE_K=K,
+            )
 
         run_overlapped(job(i) for i in range(n))
 
@@ -98,8 +136,16 @@ class ModelNew(MatmulNPU):
         # fold the 1/sqrt(E) scale into Q once
         set_config(transform_tiling_script=UNARY_BF16)
         qsc = torch.empty(Q.numel(), dtype=torch.bfloat16)
-        chunked_apply(self._scck, _scale, qsc, [Q.reshape(-1)], EW_BLOCK, EW_CHUNK,
-                      in_dtype=torch.bfloat16, SC=float(scale))
+        chunked_apply(
+            self._scck,
+            _scale,
+            qsc,
+            [Q.reshape(-1)],
+            EW_BLOCK,
+            EW_CHUNK,
+            in_dtype=torch.bfloat16,
+            SC=float(scale),
+        )
 
         # S = Q_scaled @ K^T per head. K^T is materialized contiguously because
         # the AIE dma_bd rejects the 2-byte inner stride of a bf16 transpose.

@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: MIT
 """KernelBench level1 / 10_3D_tensor_matrix_multiplication (NPU).
 (N,M,K) @ (K,L) -> (N,M,L); collapse the leading dims into one 2D matmul (view)."""
+
 import sys
 from pathlib import Path
 

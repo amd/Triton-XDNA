@@ -5,6 +5,7 @@
 3D conv as im2col columns built per kernel tap on the host plus an NPU matmul
 (ConvNPU._conv3d). Weights come from the reference model.
 """
+
 import sys
 from pathlib import Path
 

@@ -6,6 +6,7 @@ Depthwise conv with an asymmetric kernel run as a dense conv whose weight is
 zero outside each channel's own block (ConvNPU._conv_nd), one NPU matmul per
 sample.
 """
+
 import sys
 from pathlib import Path
 

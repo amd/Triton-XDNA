@@ -5,6 +5,7 @@
 One kernel is compiled for a fixed CHUNK and the flattened tensor is streamed
 through it on the NPU.
 """
+
 import sys
 from pathlib import Path
 
@@ -38,6 +39,7 @@ class ModelNew(torch.nn.Module):
     def forward(self, x):
         xf = x.contiguous().view(-1)
         y = torch.empty(xf.numel(), dtype=torch.bfloat16)
-        chunked_apply(self._ck, _relu_kernel, y, [xf], BLOCK, CHUNK,
-                      in_dtype=torch.bfloat16)
+        chunked_apply(
+            self._ck, _relu_kernel, y, [xf], BLOCK, CHUNK, in_dtype=torch.bfloat16
+        )
         return y.view_as(x)

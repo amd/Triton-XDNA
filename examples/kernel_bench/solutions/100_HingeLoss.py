@@ -5,9 +5,11 @@
 mean(max(1 - a*b, 0)): one NPU kernel for the loss and a partial row sum, then
 a staged ones-matmul global sum on the NPU.
 """
+
 import sys
 from pathlib import Path
 import triton, triton.language as tl
+
 sys.path.append(str(Path(__file__).resolve().parent.parent))
 import torch
 

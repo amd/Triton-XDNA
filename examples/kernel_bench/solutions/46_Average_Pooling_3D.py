@@ -4,6 +4,7 @@
 Uniform box filter over D, H and W (ConvNPU._avgpool_nd): the window sums and
 the 1/(kd*kh*kw) scale both run on the NPU.
 """
+
 import sys
 from pathlib import Path
 

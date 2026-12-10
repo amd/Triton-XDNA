@@ -5,6 +5,7 @@
 Dilated strided conv1d as host im2col (F.unfold) plus an NPU matmul
 (ConvNPU._conv_nd).
 """
+
 import sys
 from pathlib import Path
 

@@ -6,6 +6,7 @@ gate = x * mask in a bf16 NPU kernel (AIE2P has no f32 vector multiply), then
 the prefix sum as two NPU matmul passes
 (``scan_util.PrefixSumNPU._cumsum_matmul``).
 """
+
 import sys
 from pathlib import Path
 
@@ -34,7 +35,13 @@ class ModelNew(PrefixSumNPU):
         assert self.dim == 1
         set_config(transform_tiling_script=BINARY_BF16)
         gate = torch.empty(x.numel(), dtype=torch.bfloat16)
-        chunked_apply(self._scan_ck, _mul, gate,
-                      [x.reshape(-1), mask.reshape(-1)], EW_BLOCK, EW_CHUNK,
-                      in_dtype=torch.bfloat16)
+        chunked_apply(
+            self._scan_ck,
+            _mul,
+            gate,
+            [x.reshape(-1), mask.reshape(-1)],
+            EW_BLOCK,
+            EW_CHUNK,
+            in_dtype=torch.bfloat16,
+        )
         return self._cumsum_matmul(gate.view_as(x))

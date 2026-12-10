@@ -1,6 +1,7 @@
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # SPDX-License-Identifier: MIT
 """KernelBench level1 / 28_HardSigmoid (NPU). hardsigmoid(x)=clamp(x/6+0.5,0,1)."""
+
 import sys
 from pathlib import Path
 

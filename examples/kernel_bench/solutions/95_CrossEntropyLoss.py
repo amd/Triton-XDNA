@@ -6,6 +6,7 @@ mean_i(logsumexp(x_i) - x_i[target_i]). exp, ones-matmul row sums and the global
 sum run on the NPU; log uses a Newton iteration in exp/mul/sub because math.log
 does not legalize on the AIE vector path. The target gather is host indexing.
 """
+
 import sys
 from pathlib import Path
 
@@ -16,13 +17,19 @@ from triton.backends.amd_triton_npu.config import set_config
 
 sys.path.append(str(Path(__file__).resolve().parent.parent))
 from matmul_util import MatmulNPU, MM_TRANSFORM
-from npu_util import (CachedKernel, chunked_apply, UNARY_BF16, BINARY_BF16,
-                      EW_BLOCK, EW_CHUNK)
+from npu_util import (
+    CachedKernel,
+    chunked_apply,
+    UNARY_BF16,
+    BINARY_BF16,
+    EW_BLOCK,
+    EW_CHUNK,
+)
 
 B, C = 32768, 4096
-BSZ, N = 8, 4096            # B = BSZ * N
+BSZ, N = 8, 4096  # B = BSZ * N
 NEWTON_ITERS = 10
-Y0 = 9.0                    # Newton start point, near log(sum exp) for these inputs
+Y0 = 9.0  # Newton start point, near log(sum exp) for these inputs
 
 
 @triton.jit
@@ -64,7 +71,7 @@ class ModelNew(MatmulNPU):
         nc = C // KCHUNK
         parts = []
         for c in range(nc):
-            blk = e2d[:, c * KCHUNK:(c + 1) * KCHUNK].contiguous()
+            blk = e2d[:, c * KCHUNK : (c + 1) * KCHUNK].contiguous()
             b3 = blk.view(BSZ, N, KCHUNK).permute(0, 2, 1).contiguous()
             parts.append(self._reduce_sum_dim1(b3).reshape(-1))
         if nc == 1:
@@ -73,7 +80,8 @@ class ModelNew(MatmulNPU):
         pp = torch.zeros(ncp, B, dtype=torch.float32)
         pp[:nc] = torch.stack(parts)
         return self._reduce_sum_dim1(
-            pp.view(ncp, BSZ, N).permute(1, 0, 2).contiguous()).reshape(-1)
+            pp.view(ncp, BSZ, N).permute(1, 0, 2).contiguous()
+        ).reshape(-1)
 
     def _newton_log(self, S):
         """log(S) via host-unrolled Newton steps (each a cached NPU dispatch)."""
@@ -88,8 +96,8 @@ class ModelNew(MatmulNPU):
 
     def forward(self, x, target):
         xf = x.to(torch.bfloat16).contiguous().view(-1)
-        S = self._rowsum_exp(xf)                       # (B,)
-        lse = self._newton_log(S)                      # (B,) bf16
+        S = self._rowsum_exp(xf)  # (B,)
+        lse = self._newton_log(S)  # (B,) bf16
         # gather x[i, target_i] on the host
         xt = x[torch.arange(B), target].to(torch.bfloat16)
         set_config(transform_tiling_script=BINARY_BF16)
