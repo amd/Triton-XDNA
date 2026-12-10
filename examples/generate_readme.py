@@ -345,12 +345,13 @@ EXAMPLES = [
         "kind": "model",
         "name": "Hy-Memory-30B-A3B",
         "path": "hy_memory_30b_a3b_q4nx",
-        "datatypes": "q4_k decode",
+        "datatypes": "q4_k prefill and decode",
         "description": (
-            "A mixture-of-experts model (48 layers, 128 experts, 8 a token). "
-            "The decode as Triton superkernels: the 48 layers in one dispatch "
-            "with the router fetching each token's experts on the device, and "
-            "the LM head; each token checked against mlir-air's CPU reference."
+            "A mixture-of-experts model (48 layers, 128 experts, 8 a token), "
+            "as Triton superkernels: the superkernel prefill with the experts' "
+            "GEMMs on runs of expert blocks, then the decode's 48 layers in one "
+            "dispatch with the router fetching each token's experts on the "
+            "device; each token checked against mlir-air's CPU reference."
         ),
     },
 ]

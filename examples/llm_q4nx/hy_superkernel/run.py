@@ -39,6 +39,7 @@ class HyDecoder:
         self.w, self.rows = w, rows
         self.nl = W.N_LAYERS
         self._stack = contextlib.ExitStack()
+        self._kv_dirty = False
 
     def __enter__(self):
         from triton.backends.amd_triton_npu.config import config_context
@@ -75,6 +76,18 @@ class HyDecoder:
         self._stack.close()
         return False
 
+    def seed_kv(self, k, v, n):
+        """Positions 0..n-1 of the cache from a prefill: `k[j]`, `v[j]` the
+        layer's rows as bf16 bits (uint16, n x DK). They go to the device
+        with the next step."""
+        kv = self.dec.tensors[5].view(self.nl, 2, self.rows, G.DK)
+        for j in range(self.nl):
+            for h, r in enumerate((k[j], v[j])):
+                kv[j, h, :n] = torch.from_numpy(np.ascontiguousarray(r)).view(
+                    torch.bfloat16
+                )
+        self._kv_dirty = True
+
     def head(self, x, pos):
         """The greedy token after the hidden state x (bf16, D) at pos."""
         self.lm.tensors[0].copy_(x)
@@ -90,7 +103,8 @@ class HyDecoder:
         dec.tensors[1][self.x_in : self.x_in + G.D] = x
         dec.tensors[4].copy_(self.inp.rw(pos))
         # buffers: WE, X, WD, M, RW, KV
-        dec.run(pos, to=[1, 4], back=[1])
+        dec.run(pos, to=[1, 4, 5] if self._kv_dirty else [1, 4], back=[1])
+        self._kv_dirty = False
         if not head:
             return None
         self.xl.copy_(dec.tensors[1][self.x_out : self.x_out + G.D])
@@ -98,11 +112,15 @@ class HyDecoder:
 
 
 def main(doc=None):
-    """The example's driver, as mlir-air's hy_memory_30b_a3b_q4nx_inference.py
-    without its fused prefill: the prompt a token at a time through the
-    decode, then --gen greedy tokens, each checked against mlir-air's CPU
-    reference given the same tokens before it (unless --no-ref)."""
+    """The example's driver, as mlir-air's hy_memory_30b_a3b_q4nx_inference.py:
+    with --fused-dir, the prompt through the prefill (`prefill.HyPrefill`), its
+    K and V into the decode's cache and the LM head on its last row for the
+    first token; otherwise the prompt a token at a time through the decode.
+    Then --gen greedy tokens, each checked against mlir-air's CPU reference
+    given the same tokens before it (unless --no-ref)."""
     import argparse
+    import json
+    import sys
     import time
 
     ap = argparse.ArgumentParser(
@@ -111,6 +129,13 @@ def main(doc=None):
     ap.add_argument("--prompt", default="The capital of France")
     ap.add_argument(
         "--prompt-len", type=int, default=0, help="repeat the prompt to N tokens"
+    )
+    ap.add_argument(
+        "--fused-dir",
+        help="prefill on this build (python -m hy_superkernel.prefill build)",
+    )
+    ap.add_argument(
+        "--warm", action="store_true", help="prefill once untimed before timing"
     )
     ap.add_argument("--gen", type=int, default=8, help="tokens to generate")
     ap.add_argument("--maxl", type=int, default=64, help="context the build holds")
@@ -125,6 +150,16 @@ def main(doc=None):
     rows = (a.maxl + 15) // 16 * 16
     if n + a.gen > rows:
         ap.error(f"{n} prompt tokens and {a.gen} more exceed --maxl {a.maxl}")
+    pf = None
+    if a.fused_dir:
+        from .prefill import HyPrefill
+
+        manifest = os.path.join(a.fused_dir, "manifest.json")
+        if not os.path.isfile(manifest):
+            sys.exit(f"{a.fused_dir}: no prefill build (hy_superkernel.prefill build)")
+        with open(manifest) as f:
+            if n <= json.load(f)["max_len"]:
+                pf = HyPrefill(a.fused_dir, w, None, "resident")
     ref = None
     if not a.no_ref:
         from reference import Reference
@@ -143,7 +178,23 @@ def main(doc=None):
     t0 = time.time()
     with HyDecoder(w, rows) as dec:
         print(f"compiled and loaded in {time.time() - t0:.0f}s", flush=True)
-        for i in range(n + a.gen - 1):
+        first, t_prefill = 0, 0.0
+        if pf is not None:
+            if a.warm:
+                pf.prefill(ids)
+            t1 = time.perf_counter()
+            x = pf.prefill(ids)
+            dec.seed_kv(*pf.kv_rows(), n)
+            nxt = dec.head(bf16_tensor(x[-1]), n - 1)
+            t_prefill = time.perf_counter() - t1
+            # its hw context slows the decode's dispatches; prefill() resumes it
+            pf.suspend()
+            first = n
+            print(f"prefill of {n} tokens: {t_prefill:.3f}s")
+            check(n - 1, nxt, ids)
+            if a.gen > 0:
+                toks.append(nxt)
+        for i in range(first, n + a.gen - 1):
             t1 = time.perf_counter()
             nxt = dec.step(toks[i], i)
             times.append(time.perf_counter() - t1)
@@ -151,8 +202,8 @@ def main(doc=None):
             if i + 1 >= n:
                 toks.append(nxt)
     print(repr(a.prompt), "->", repr(tok.decode(toks[n:])))
-    n_prompt = n
-    print(f"Time to first token (TTFT): {sum(times[:n_prompt]):.3f}s")
+    n_prompt = n - first
+    print(f"Time to first token (TTFT): {t_prefill + sum(times[:n_prompt]):.3f}s")
     if len(times) > n_prompt:
         gen = np.median(times[n_prompt:]) * 1e3
         print(f"Decode: median {gen:.2f} ms ({1e3 / gen:.2f} tok/s)")
