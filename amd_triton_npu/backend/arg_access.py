@@ -38,6 +38,15 @@ def read_args(ttir, names):
     return _accessed_args(ttir, names, _READS)
 
 
+def write_only_args(ttir, names):
+    """The kernel arguments it writes through and never reads, by name. Empty
+    when either analysis gives up. `names` as for `written_args`."""
+    written, read = written_args(ttir, names), read_args(ttir, names)
+    if written is None or read is None:
+        return set()
+    return set(written) - set(read)
+
+
 def _accessed_args(ttir, names, ops):
     from triton._C.libtriton import ir
 

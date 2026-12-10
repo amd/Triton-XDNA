@@ -13,7 +13,11 @@ import numpy as np
 import triton
 import triton.language as tl
 
-from triton.backends.amd_triton_npu.arg_access import read_args, written_args
+from triton.backends.amd_triton_npu.arg_access import (
+    read_args,
+    write_only_args,
+    written_args,
+)
 from triton.backends.amd_triton_npu.driver_scope import driver_scope
 
 failures = []
@@ -96,6 +100,13 @@ def in_place(X, Y, B: tl.constexpr):
     tl.store(X + i, tl.load(X + i) + tl.load(Y + i))
 
 
+@triton.jit
+def store_at_loaded(P, V, B: tl.constexpr):
+    """P[P[i]] = V[i]: P is read in the store's own address."""
+    i = tl.arange(0, B)
+    tl.store(P + tl.load(P + i).to(tl.int32), tl.load(V + i))
+
+
 def names(kernel, ck, analysis=written_args):
     ps = [p.name for p in kernel.params if not p.is_constexpr]
     w = analysis(ck.asm["ttir"], ps)
@@ -128,6 +139,25 @@ def main():
             ck = kernel.warmup(*args, B=16, grid=(1,))
             got = names(kernel, ck, read_args)
             check(got == want, f"{kernel.fn.__name__} reads: {got} (want {want})")
+        # Written and never read: what a launch need not stage to the device.
+        write_only = [
+            (copy, (Ptr(f), Ptr(f)), ["Y"]),
+            (through_helper, (Ptr(f), Ptr(f), Ptr(f)), ["Z"]),
+            (gather, (Ptr(f), Ptr(idx), Ptr(f)), ["OUT"]),
+            (accumulate, (Ptr(f), Ptr(f)), []),
+            (in_place, (Ptr(f), Ptr(f)), []),
+            (store_at_loaded, (Ptr(f), Ptr(f)), []),
+            (loop_carried, (Ptr(f), Ptr(f), 4), []),
+        ]
+        for kernel, args, want in write_only:
+            ck = kernel.warmup(*args, B=16, grid=(1,))
+            got = sorted(
+                write_only_args(
+                    ck.asm["ttir"],
+                    [p.name for p in kernel.params if not p.is_constexpr],
+                )
+            )
+            check(got == want, f"{kernel.fn.__name__} write-only: {got} (want {want})")
     if failures:
         print(f"FAIL: {len(failures)} check(s)")
         return 1

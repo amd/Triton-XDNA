@@ -32,7 +32,6 @@ import air.passmanager
 
 from .config import npu_config, _VALID_RUNTIMES
 from .codegen import (
-    write_only_pointer_args,
     written_pointer_args,
     extract_actual_sizes,
     extract_signature_and_constants,
@@ -3330,6 +3329,21 @@ def compile_module(
     return launch
 
 
+def _write_only_args(src, metadata):
+    """Positional indices of the pointer arguments the kernel writes and never
+    reads, from its TTIR in Triton's cache (`arg_access.write_only_args`)."""
+    from triton.runtime.cache import get_cache_manager
+
+    from .arg_access import write_only_args
+
+    path = get_cache_manager(metadata.hash).get_file(f"{metadata.name}.ttir")
+    if path is None:
+        return set()
+    params = [p.name for p in src.fn.params if not p.is_constexpr]
+    names = write_only_args(Path(path).read_text(), params)
+    return {i for i, n in enumerate(src.fn.arg_names) if n in names}
+
+
 class NPULauncher(object):
     # Placeholder replaced with the real kernel name at compile time.
     kernel_placeholder_name = "KERNEL_NAME_PLACEHOLDER"
@@ -3380,7 +3394,7 @@ class NPULauncher(object):
                     signature,
                     self.kernel_placeholder_name,
                     write_only=(
-                        write_only_pointer_args(src)
+                        _write_only_args(src, metadata)
                         if npu_config.skip_write_only_upload
                         else ()
                     ),
