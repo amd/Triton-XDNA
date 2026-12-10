@@ -279,6 +279,18 @@ def gemm_core_gelu(nr, kq, kp, kb, kbp, actp, plain, actp2, plain2):
     _gemm_core(nr, kq, kp, kb, kbp, actp, plain, actp2, plain2, "gelu")
 
 
+@triton.jit
+def _gemm_herd(nr, kq, kp, kb, kbp, actp, plain, actp2, plain2, S: tl.constexpr, ACT: tl.constexpr):  # fmt: skip
+    """The GEMM's 6 x 4 herd of cores, whose drain applies ACT ("silu" or
+    "gelu") where its rounds ask for the activation."""
+    if ACT == "gelu":
+        air.herd(gemm_core_gelu, (nr, kq, kp, kb, kbp, actp, plain, actp2, plain2),
+                 (6, 4), S, name="gemm", at=(1, 2))  # fmt: skip
+    else:
+        air.herd(gemm_core, (nr, kq, kp, kb, kbp, actp, plain, actp2, plain2),
+                 (6, 4), S, name="gemm", at=(1, 2))  # fmt: skip
+
+
 @triton.jit(
     do_not_specialize=[
         "nr",
@@ -361,24 +373,7 @@ def gemm(
             air.ChannelGet("gBIn", tb1, indices=[c], offsets=[0], sizes=[5120])
             air.ChannelPut("gB2L1", tb0, indices=[c, 0], offsets=[0], sizes=[5120])
             air.ChannelPut("gB2L1", tb1, indices=[c, 0], offsets=[0], sizes=[5120])
-        if ACT == "gelu":
-            air.herd(
-                gemm_core_gelu,
-                (nr, kq, kp, kb, kbp, actp, plain, actp2, plain2),
-                (6, 4),
-                S,
-                name="gemm",
-                at=(1, 2),
-            )
-        else:
-            air.herd(
-                gemm_core,
-                (nr, kq, kp, kb, kbp, actp, plain, actp2, plain2),
-                (6, 4),
-                S,
-                name="gemm",
-                at=(1, 2),
-            )
+        _gemm_herd(nr, kq, kp, kb, kbp, actp, plain, actp2, plain2, S, ACT)
         for c in tl.static_range(6):
             tc = air.alloc([8192], tl.bfloat16, memory_space=air.L2, memtile_col=c + 1)
             # a core's blocks [8 nb][4 mb][8][8] to its rows [32][64]
@@ -401,3 +396,155 @@ def gemm(
                 sizes=[R, P, 128, 64],
                 strides=[384, 128 * R * 384, R * 384, 1],
             )
+
+
+#: the expert blocks an xgemm dispatch takes at most (one run-time expert
+#: index each)
+XMAX = 32
+
+
+@triton.jit(
+    do_not_specialize=[
+        "nr",
+        "kq",
+        "kp",
+        "kb",
+        "kbp",
+        "actp",
+        "plain",
+        "actp2",
+        "plain2",
+        "a0",
+        "c0",
+    ]
+    + [f"e{i}" for i in range(XMAX)]
+)
+def xgemm(
+    A,
+    W,
+    C,
+    nr,
+    kq,
+    kp,
+    kb,
+    kbp,
+    actp,
+    plain,
+    actp2,
+    plain2,
+    a0,
+    c0,
+    e0,
+    e1,
+    e2,
+    e3,
+    e4,
+    e5,
+    e6,
+    e7,
+    e8,
+    e9,
+    e10,
+    e11,
+    e12,
+    e13,
+    e14,
+    e15,
+    e16,
+    e17,
+    e18,
+    e19,
+    e20,
+    e21,
+    e22,
+    e23,
+    e24,
+    e25,
+    e26,
+    e27,
+    e28,
+    e29,
+    e30,
+    e31,
+    R: tl.constexpr,
+    KS: tl.constexpr,
+    S: tl.constexpr,
+    NB: tl.constexpr,
+    ES: tl.constexpr,
+    ACT: tl.constexpr = "silu",
+):
+    """The GEMM on NB expert blocks of 128 rows (mlir-air's fused prefill "x"
+    op, a block a chunk): block b is A's block a0 + b (bfp16 tiles
+    [4][KS][4608] a block) times expert e_b's packets, W's bytes from
+    e_b ES (int4 packets [R 6][KS][5120] an expert), into C's block c0 + b
+    ([128, R 384] bf16 a block). nr is NB R: the cores run the blocks'
+    rounds one after another, as gemm's."""
+    air.backend(stack_size=4096)
+    air.Channel("gAIn", size=[4])
+    air.Channel("gBIn", size=[6])
+    air.Channel("gA2L1", size=[1, 4], broadcast_shape=[6, 4])
+    air.Channel("gB2L1", size=[6, 1], broadcast_shape=[6, 4])
+    air.Channel("gC2L2", size=[6, 4])
+    air.Channel("gCOut", size=[6])
+    es = (e0, e1, e2, e3, e4, e5, e6, e7, e8, e9, e10, e11, e12, e13, e14, e15,
+          e16, e17, e18, e19, e20, e21, e22, e23, e24, e25, e26, e27, e28, e29,
+          e30, e31)  # fmt: skip
+    for wave in range(1):
+        # host: each block's A tiles a row each round, its expert's packets
+        # a column each round
+        for b in tl.static_range(NB):
+            for i in tl.static_range(4):
+                air.ChannelPut(
+                    "gAIn",
+                    A,
+                    indices=[i],
+                    offsets=[0, ((a0 + b) * 4 + i) * KS * 4608],
+                    sizes=[R, KS * 4608],
+                    strides=[0, 1],
+                )
+            for rd in range(R):
+                for c in tl.static_range(6):
+                    air.ChannelPut(
+                        "gBIn",
+                        W,
+                        indices=[c],
+                        offsets=[es[b] * ES + (rd * 6 + c) * KS * 5120],
+                        sizes=[KS * 5120],
+                    )
+        for i in tl.static_range(4):
+            ta0 = air.alloc([4608], tl.int8, memory_space=air.L2, memtile_col=i + 1)
+            ta1 = air.alloc([4608], tl.int8, memory_space=air.L2, memtile_col=i + 1)
+            air.ChannelGet("gAIn", ta0, indices=[i], offsets=[0], sizes=[4608])
+            air.ChannelGet("gAIn", ta1, indices=[i], offsets=[0], sizes=[4608])
+            air.ChannelPut("gA2L1", ta0, indices=[0, i], offsets=[0], sizes=[4608])
+            air.ChannelPut("gA2L1", ta1, indices=[0, i], offsets=[0], sizes=[4608])
+        for c in tl.static_range(6):
+            tb0 = air.alloc([5120], tl.int8, memory_space=air.L2, memtile_col=c + 1)
+            tb1 = air.alloc([5120], tl.int8, memory_space=air.L2, memtile_col=c + 1)
+            air.ChannelGet("gBIn", tb0, indices=[c], offsets=[0], sizes=[5120])
+            air.ChannelGet("gBIn", tb1, indices=[c], offsets=[0], sizes=[5120])
+            air.ChannelPut("gB2L1", tb0, indices=[c, 0], offsets=[0], sizes=[5120])
+            air.ChannelPut("gB2L1", tb1, indices=[c, 0], offsets=[0], sizes=[5120])
+        _gemm_herd(nr, kq, kp, kb, kbp, actp, plain, actp2, plain2, S, ACT)
+        for c in tl.static_range(6):
+            tc = air.alloc([8192], tl.bfloat16, memory_space=air.L2, memtile_col=c + 1)
+            for rr in tl.static_range(4):
+                air.ChannelGet(
+                    "gC2L2",
+                    tc,
+                    indices=[c, rr],
+                    offsets=[0, rr * 4, 0, 0],
+                    sizes=[8, 4, 8, 8],
+                    strides=[8, 512, 64, 1],
+                )
+            air.ChannelPut("gCOut", tc, indices=[c], offsets=[0], sizes=[8192])
+        for b in tl.static_range(NB):
+            for c in tl.static_range(6):
+                air.ChannelGet(
+                    "gCOut",
+                    C,
+                    indices=[c],
+                    offsets=[c0 + b, 0, 0, c * 64],
+                    sizes=[1, R, 128, 64],
+                    strides=[128 * R * 384, 384, R * 384, 1],
+                )
