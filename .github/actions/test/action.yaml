@@ -320,6 +320,14 @@ runs:
           # pyxrt's own wait, which holds it, without saying so.
           python3 scripts/test_npu_wait.py
 
+          # The ELF launcher's buffer slots come back on every path: a slot
+          # left busy makes the fifth reserve() wait for good.
+          python3 scripts/test_launcher_slots.py
+
+          # NPU kernels may use block shapes that are not powers of two; other
+          # backends still reject them.
+          python3 scripts/test_non_pow2.py
+
           # Calling a fused device's ops as Triton kernels: which op a call
           # reaches, and that the host and the device see each other's writes.
           python3 scripts/test_fused_program.py

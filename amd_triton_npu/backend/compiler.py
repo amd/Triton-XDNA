@@ -167,6 +167,9 @@ class NPUOptions:
     sanitize_overflow: bool = True
     instrumentation_mode: str = ""
     fpsan_homomorphic_casts: bool = False
+    # Block shapes need not be powers of two: that rule is a GPU layout
+    # assumption (third_party/triton.patch).
+    allow_non_pow2: bool = True
 
     def __post_init__(self):
         pass
