@@ -15,6 +15,7 @@ compiled through Triton-XDNA for `aie2p` and run on the NPU.
 | `run_kbench.py`, `gate.py` | Harness and correctness gate |
 | `check_correct.py` | Correctness only, one seed, no timing |
 | `sweep.sh` | Whole level, one process per problem |
+| `ci_gate.sh` | CI gate: fetches KernelBench, runs `sweep.sh`, fails unless every problem is correct |
 | `cpu_reference.py` | Times the stock reference on the CPU |
 
 ## Running
@@ -28,6 +29,7 @@ cd examples/kernel_bench
 python run_kbench.py 19_ReLU            # one problem; '19' also resolves
 python check_correct.py 19_ReLU         # correctness only
 ./sweep.sh out.tsv 900                  # whole level, resumable
+./ci_gate.sh [workdir]                  # what CI runs: fetch, sweep, fail on any non-correct
 python cpu_reference.py --tsv cpu.tsv --all
 ```
 
@@ -44,14 +46,28 @@ f32-vs-bf16 gap on the host (`gate.py`); integer outputs must match exactly.
 An all-zeros output must fail, and at least 5% of the output elements must be
 distinguishable from zero at that tolerance.
 
+Two cases are graded against the reference recomputed in f64, and reported
+with their own status:
+
+- `correct-f64ref`: the f32 reference disagrees with f64 beyond the tolerance.
+- `correct-underflow`: at least 95% of the f64 reference is below the f32 min
+  normal, so an atol scaled to the output's maximum constrains almost nothing.
+  The atol is the f32 min normal instead (bf16 has the same exponent range)
+  and the rtol is the derived one. An element below that atol counts as
+  constrained, since the output there must be within twice the min normal.
+
+CI runs `ci_gate.sh`, which fails unless every problem is `correct`,
+`correct-f64ref` or `correct-underflow`.
+
 ## Results
 
-Measured 2026-12-09 on Strix Halo. Times are the best `forward()` wall time
-of three after one warmup, including all host-side work. CPU is the stock
-reference under torch eager, f32, 16 threads.
+Measured 2026-12-09 on Strix Halo (90 and 93: 2026-12-10). Times are the
+mean `forward()` wall time of three after one warmup, including all host-side
+work. CPU is the stock reference under torch eager, f32, 16 threads.
 
-- 98 correct, 1 correct against an f64 reference, 1 not verified.
-- The NPU path is at or under the CPU time on 36 of the 99 timed problems.
+- 98 correct, 1 correct against an f64 reference [1], 1 correct against an
+  f64 reference at the f32 min normal [2].
+- The NPU path is at or under the CPU time on 36 of the 100 problems.
 
 | # | Problem | NPU ms | CPU ms | Status | On NPU | On host CPU |
 | --- | --- | ---: | ---: | --- | --- | --- |
@@ -144,10 +160,10 @@ reference under torch eager, f32, 16 threads.
 | 87 | conv_pointwise_2D | 936 | 1534 | correct | matmul | reshape, cast |
 | 88 | MinGPTNewGelu | 47 | 134 | correct | whole expression | reshape |
 | 89 | cumsum | 713 | 252 | correct | two matmul passes | constant matrices, block offsets split into 7-bit terms |
-| 90 | cumprod | n/a | 255 | not verified [2] | all products (blocked scan, bf16) | permute, reshape |
+| 90 | cumprod | 27425 | 255 | correct-underflow [2] | all products (blocked scan, bf16) | permute, reshape |
 | 91 | cumsum_reverse | 692 | 661 | correct | two matmul passes | constant matrices, block offsets split into 7-bit terms |
 | 92 | cumsum_exclusive | 690 | 462 | correct | two matmul passes | constant matrices, block offsets split into 7-bit terms |
-| 93 | masked_cumsum | 972 | 671 | correct | mask multiply, two matmul passes | constant matrices, block offsets split into 7-bit terms |
+| 93 | masked_cumsum | 771 | 671 | correct | mask multiply, two matmul passes | constant matrices, block offsets split into 7-bit terms |
 | 94 | MSELoss | 240 | 461 | correct | subtract, square, sum | final divide by n |
 | 95 | CrossEntropyLoss | 205 | 32 | correct | exp, row sums, Newton log, subtract, sum | gather of the target logit, final divide |
 | 96 | HuberLoss | 399 | 286 | correct | Huber expression, sum | final divide by n |
@@ -159,9 +175,11 @@ reference under torch eager, f32, 16 threads.
 [1] `37_FrobeniusNorm`: the stock f32 reference saturates at this input size, so
 the output is graded against the same model recomputed in f64.
 
-[2] `90_cumprod`: 0.03% of the reference output is distinguishable from zero
-(the product of `rand[0,1)` values underflows), so the result is not verified
-and not timed.
+[2] `90_cumprod`: the product of `rand[0,1)` values falls below the f32 min
+normal after about 88 of the 32768 elements of a row, so 99.7% of the output is
+zero. It is graded against f64 with an atol of the f32 min normal
+(`correct-underflow`, see Correctness gate). Each forward takes about 27 s: the
+blocked scan runs 1088 NPU dispatches.
 
 ### Solutions that pass but are not general
 
