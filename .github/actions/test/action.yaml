@@ -259,6 +259,14 @@ runs:
         # fused device's calls sync back. No NPU.
         python3 scripts/test_arg_access.py
 
+        # The TTIR loop-invariant code motion: what leaves a loop and what
+        # stays. No NPU.
+        python3 scripts/test_npu_licm.py
+
+        # tl.extra.air.bfp16 and the backend's rewrite of its loads into a
+        # copy of bfp16 blocks and a decode. No NPU.
+        python3 scripts/test_bfp16_storage.py
+
         # The host side of the NPU prefills, as Triton kernels on triton-cpu,
         # against numpy at Gemma4-E2B's shapes. No NPU, no weights.
         ( cd examples/llm_q4nx && python3 test_host_kernels.py )
@@ -330,6 +338,15 @@ runs:
             echo "SKIP: Q4NX examples (mlir-air sources unavailable)"
           else
             q_fail=0
+
+            # The Llama prefill's host side (fp_superkernel/host.py) against
+            # mlir-air's hostops.c, byte for byte. Needs gcc; no NPU, no
+            # weights.
+            ( cd examples/llm_q4nx && python3 test_fp_superkernel_host.py ) || q_fail=1
+
+            # What the Llama prefill's device build, its launches and its host
+            # launcher must agree on. No NPU, no weights.
+            ( cd examples/llm_q4nx && python3 test_fp_superkernel_prefill.py ) || q_fail=1
 
             # Every prefill/decode placement of each model; see the script for
             # which models and cases each scope runs.

@@ -29,17 +29,6 @@ module attributes {transform.with_named_sequence} {
     transform.match.param.cmpi gt %d, %c8 : !transform.param<i64>
     transform.yield %op : !transform.any_op
   }
-  // A matrix product of a transpose.
-  transform.named_sequence @match_mm_trans_rhs(%op: !transform.any_op {transform.readonly}) -> !transform.any_op {
-    transform.match.operation_name %op ["linalg.matmul"] : !transform.any_op
-    %p = transform.get_producer_of_operand %op[1] : (!transform.any_op) -> !transform.any_op
-    transform.match.operation_name %p ["linalg.transpose"] : !transform.any_op
-    transform.yield %op : !transform.any_op
-  }
-  transform.named_sequence @read_rhs_transposed(%op: !transform.any_op {transform.consumed}) {
-    %t = transform.structured.transpose_matmul %op <rhs> : (!transform.any_op) -> !transform.any_op
-    transform.yield
-  }
   // A 1-D linalg op, to be computed 32 elements at a time.
   transform.named_sequence @match_rank1(%op: !transform.any_op {transform.readonly}) -> !transform.any_op {
     transform.match.operation_name %op ["linalg.generic", "linalg.fill", "linalg.copy"] : !transform.any_op
@@ -70,7 +59,7 @@ module attributes {transform.with_named_sequence} {
     %t, %l = transform.structured.tile_using_for %op tile_sizes [1, 0] : (!transform.any_op) -> (!transform.any_op, !transform.any_op)
     transform.yield
   }
-  transform.named_sequence @__transform_main(%arg1: !transform.any_op {transform.readonly},
+  transform.named_sequence @__transform_main(%arg1: !transform.any_op {transform.consumed},
       %cores_x: !transform.param<i64>, %cores_y: !transform.param<i64>) {
     // A masked load's fill and box copy as tensor ops: the box gets a buffer
     // of its own, so no DMA writes a buffer the core also fills.
@@ -114,9 +103,8 @@ module attributes {transform.with_named_sequence} {
     %fb2 = transform.air.remove_uninitialized_copy %fb : (!transform.any_op) -> !transform.any_op
     // (a one-trip parallel canonicalizes away: made only now, and taken to
     // a herd at once)
-    %f2 = transform.structured.match ops{["func.func"]} in %arg1 : (!transform.any_op) -> !transform.any_op
     %f3 = transform.apply_registered_pass "air-wrap-func-with-parallel"
-        with options = { "loop-bounds" = "1,1" } to %f2
+        with options = { "loop-bounds" = "1,1" } to %arg1
         : (!transform.any_op) -> !transform.any_op
     %p = transform.structured.match ops{["scf.parallel"]} in %f3 : (!transform.any_op) -> !transform.any_op
     %h = transform.air.par_to_herd %p : (!transform.any_op) -> !transform.any_op
@@ -129,7 +117,7 @@ module attributes {transform.with_named_sequence} {
       %dm = transform.air.copy_to_dma %c : (!transform.any_op) -> !transform.any_op
     }
     %h1q = transform.foreach_match in %h1 @match_rank2_wide -> @tile_rows, @match_rank1 -> @tile_32 : (!transform.any_op) -> !transform.any_op
-    %h1r = transform.structured.match ops{["air.herd"]} in %arg1 : (!transform.any_op) -> !transform.any_op
+    %h1r = transform.structured.match ops{["air.herd"]} in %f3 : (!transform.any_op) -> !transform.any_op
     transform.apply_patterns to %h1r {
       transform.apply_patterns.linalg.tiling_canonicalization
       transform.apply_patterns.scf.for_loop_canonicalization
@@ -143,7 +131,7 @@ module attributes {transform.with_named_sequence} {
       transform.include @vectorize_one failures(suppress) (%v) : (!transform.any_op) -> ()
     }
     // a matrix product's transposed operand read by the contraction itself
-    %hk = transform.structured.match ops{["air.herd"]} in %arg1 : (!transform.any_op) -> !transform.any_op
+    %hk = transform.structured.match ops{["air.herd"]} in %f3 : (!transform.any_op) -> !transform.any_op
     transform.apply_patterns to %hk {
       transform.apply_patterns.vector.transfer_permutation_patterns
       transform.apply_patterns.canonicalization
@@ -153,10 +141,10 @@ module attributes {transform.with_named_sequence} {
       transform.apply_patterns.vector.fold_arith_extension
       transform.apply_patterns.canonicalization
     } : !transform.any_op
-    %hc = transform.structured.match ops{["air.herd"]} in %arg1 : (!transform.any_op) -> !transform.any_op
+    %hc = transform.structured.match ops{["air.herd"]} in %f3 : (!transform.any_op) -> !transform.any_op
     transform.include @post_vectorize_reduce_cleanup failures(propagate) (%hc) : (!transform.any_op) -> ()
     // a reduction to a scalar as a vector.reduction
-    %hm = transform.structured.match ops{["air.herd"]} in %arg1 : (!transform.any_op) -> !transform.any_op
+    %hm = transform.structured.match ops{["air.herd"]} in %f3 : (!transform.any_op) -> !transform.any_op
     transform.apply_patterns to %hm {
       transform.apply_patterns.vector.multi_reduction_flattening lowering_strategy = "innerreduction"
       transform.apply_patterns.vector.multi_reduction_unrolling lowering_strategy = "innerreduction"
@@ -166,21 +154,21 @@ module attributes {transform.with_named_sequence} {
     // operands and sums), so a product adds into its sums itself, which then
     // stay in registers across the loop. (Not elsewhere: a transfer's block
     // copy must stay.)
-    %ct = transform.structured.match ops{["vector.contract"]} in %arg1 : (!transform.any_op) -> !transform.any_op
+    %ct = transform.structured.match ops{["vector.contract"]} in %f3 : (!transform.any_op) -> !transform.any_op
     %lp = transform.get_parent_op %ct <{deduplicate, op_name = "scf.for"}> : (!transform.any_op) -> !transform.any_op
     transform.apply_patterns to %lp {
       transform.apply_patterns.memref.fold_memref_alias_ops
     } : !transform.any_op
     transform.memref.erase_dead_alloc_and_stores %lp : (!transform.any_op) -> ()
-    %fd = transform.structured.match ops{["func.func"]} in %arg1 : (!transform.any_op) -> !transform.any_op
+    %fd = transform.structured.match ops{["func.func"]} in %f3 : (!transform.any_op) -> !transform.any_op
     transform.apply_patterns to %fd {
       transform.apply_patterns.vector.reduction_to_contract
       transform.apply_patterns.canonicalization
     } : !transform.any_op
     transform.apply_cse to %fd : !transform.any_op
-    %fh = transform.structured.match ops{["func.func"]} in %arg1 : (!transform.any_op) -> !transform.any_op
+    %fh = transform.structured.match ops{["func.func"]} in %f3 : (!transform.any_op) -> !transform.any_op
     %fh2 = transform.structured.hoist_redundant_vector_transfers %fh : (!transform.any_op) -> !transform.any_op
-    %hx = transform.structured.match ops{["air.herd"]} in %arg1 : (!transform.any_op) -> !transform.any_op
+    %hx = transform.structured.match ops{["air.herd"]} in %f3 : (!transform.any_op) -> !transform.any_op
     %hx1 = transform.foreach_match in %hx @match_transcendental -> @action_cast_to_bf16, @match_cmpf -> @action_cast_cmpf_to_bf16 : (!transform.any_op) -> !transform.any_op
     transform.yield
   }

@@ -7,7 +7,7 @@ Why this exists
 ---------------
 Under XRT the generated launcher `memcpy`s every pointer argument into a BO on
 *every* launch, and nothing in that path inspects the argument for pages it
-already has (`_resident_copy`/`shared_empty` in `kernels.py` are real, but both
+already has (`_resident_copy`/`shared_empty` in `npu_kernels.py` are real, but both
 return their input unchanged unless the runtime is HSA). A Gemma4 prefill
 therefore re-stages ~5 GiB of padded weights per call, which is why its NPU
 prefill measured 26.9 s against the CPU backend's 1.67 s -- and why the two
@@ -90,7 +90,7 @@ from triton.backends.amd_triton_npu.driver_scope import driver_scope
 # The chain runs the same GEMM kernel on the same schedule as every standalone
 # projection, so a second opinion here would be a second opinion about the
 # hardware.
-from kernels import (
+from npu_kernels import (
     DEEP_L2_K,
     L2_K,
     MAX_BLOCK_NUMEL,
@@ -209,7 +209,7 @@ def _as_torch_bf16(a):
 
     `llama_prefill._t`'s bf16 branch, inlined rather than imported: that module
     pulls in an example's `config`, and this one is a library parameterized on
-    dimensions -- like `kernels.py`, it imports nothing example-local. Going via
+    dimensions -- like `npu_kernels.py`, it imports nothing example-local. Going via
     float32 instead would double every weight in transit for a result that ends
     up bf16 again.
     """

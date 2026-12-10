@@ -6,7 +6,7 @@
     python llama32_3b_q4nx_inference.py --prefill-only     # no decode build needed
 
 The prefill is this repo's -- Triton kernels on XDNA (prefill.py, and
-../llm_q4nx/kernels.py). The decode is mlir-air's fused Q4NX decode, run
+../llm_q4nx/npu_kernels.py). The decode is mlir-air's fused Q4NX decode, run
 unmodified: the shared harness hands its `generate_stream` our prefill object
 directly, and that driver calls `clear_context()`, `prefill()` and `kv_view()`
 on it -- no handoff file, and nothing of theirs to neutralize. (The 1B's driver

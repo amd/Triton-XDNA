@@ -105,7 +105,7 @@ class Gemma3Prefill(LlamaPrefill):
         """gelu_tanh(gate) * up, elementwise."""
         with self.timer.track("geglu"):
             if self._device("geglu", backend) == "npu":
-                import kernels
+                import npu_kernels as kernels
 
                 return kernels.triton_geglu(gate, up)
             return torch.nn.functional.gelu(gate, approximate="tanh") * up

@@ -41,7 +41,7 @@ import torch
 from triton.backends.amd_triton_npu.driver_scope import driver_scope
 
 import fused_mlp
-import kernels as kn
+import npu_kernels as kn
 
 #: Query rows per block, per head. A sliding block sees QB + W keys of which
 #: each row uses W, so a smaller block would waste less -- but 256 measured

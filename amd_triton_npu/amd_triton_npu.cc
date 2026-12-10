@@ -6,6 +6,9 @@
 //
 //===----------------------------------------------------------------------===//
 
+#include "mlir/Pass/Pass.h"
+#include "mlir/Pass/PassManager.h"
+
 #include <nanobind/nanobind.h>
 #include <nanobind/ndarray.h>
 #include <nanobind/stl/vector.h>
@@ -15,6 +18,8 @@
 #include <vector>
 
 namespace py = nanobind;
+
+std::unique_ptr<mlir::Pass> createNpuLoopInvariantCodeMotionPass();
 
 //===----------------------------------------------------------------------===//
 // DLPack producer for shared multi-device buffers
@@ -48,6 +53,10 @@ namespace py = nanobind;
 //===----------------------------------------------------------------------===//
 
 void init_triton_amd_triton_npu(py::module_ &m) {
+  // NpuLoopInvariantCodeMotion.cpp
+  m.def("add_npu_licm", [](mlir::PassManager &pm) {
+    pm.addPass(createNpuLoopInvariantCodeMotionPass());
+  });
   m.def(
       "dlpack_ndarray",
       [](uintptr_t data, const std::vector<size_t> &shape, uint8_t code,

@@ -29,16 +29,24 @@ from triton.backends.amd_triton_npu.driver_scope import driver_scope
 
 class Ptr:
     """A numpy array (or a view of one) as a Triton pointer argument. An
-    argument that is one already (a `FusedProgram` buffer) is passed as is."""
+    argument that is one already (a `FusedProgram` buffer) is passed as is.
+    It holds the array, so that one made for the call (a converted copy)
+    lives until the launch is done. The dtype's name is read only when asked
+    for: a launcher that calls the compiled kernel directly asks only to
+    compile."""
 
-    __slots__ = ("p", "dtype")
+    __slots__ = ("p", "a")
 
     def __new__(cls, a):
         return a if hasattr(a, "data_ptr") else super().__new__(cls)
 
     def __init__(self, a):
         if self is not a:
-            self.p, self.dtype = a.ctypes.data, a.dtype.name
+            self.p, self.a = a.ctypes.data, a
+
+    @property
+    def dtype(self):
+        return self.a.dtype.name
 
     def data_ptr(self):
         return self.p
@@ -312,11 +320,12 @@ def _kv_post(
     LKP: tl.constexpr,
     DVT: tl.constexpr,
     BR: tl.constexpr,
+    HAS_REC: tl.constexpr,
 ):
     """A KV head of a chunk, columns col0 .. col0 + DH of K and V: k normed by
-    W and roped, v normed. Rows < t go to KF and VF (f32 [t, DH]); rows <
-    `rows` (t rounded up to whole records) to the records at REC, zero past
-    t."""
+    W and roped, v normed. Rows < t go to KF and VF (f32 [t, DH]); with
+    HAS_REC, rows < `rows` (t rounded up to whole records) to the records at
+    REC, zero past t."""
     r = tl.program_id(0) * BR + tl.arange(0, BR)
     live = (r < t)[:, None]
     keep = (r < rows)[:, None]
@@ -328,10 +337,11 @@ def _kv_post(
     tl.store(KF + r[:, None] * DH + hi, kb, mask=live)
     tl.store(VF + r[:, None] * DH + lo, va, mask=live)
     tl.store(VF + r[:, None] * DH + hi, vb, mask=live)
-    _rec_store(REC, r[:, None], lo, ka, live, keep, DH, LKP, DVT, False)
-    _rec_store(REC, r[:, None], hi, kb, live, keep, DH, LKP, DVT, False)
-    _rec_store(REC, r[:, None], lo, va, live, keep, DH, LKP, DVT, True)
-    _rec_store(REC, r[:, None], hi, vb, live, keep, DH, LKP, DVT, True)
+    if HAS_REC:
+        _rec_store(REC, r[:, None], lo, ka, live, keep, DH, LKP, DVT, False)
+        _rec_store(REC, r[:, None], hi, kb, live, keep, DH, LKP, DVT, False)
+        _rec_store(REC, r[:, None], lo, va, live, keep, DH, LKP, DVT, True)
+        _rec_store(REC, r[:, None], hi, vb, live, keep, DH, LKP, DVT, True)
 
 
 @triton.jit
@@ -484,14 +494,14 @@ def q_post(q, w, rope, qb, t, h0, scale, eps):
 
 @_on_host
 def kv_post(k, v, w, rope, kf, vf, rec, t, lkp, dvt, eps, col0=0):
-    """The KV head at columns col0 .. of k and v: kf, vf [t, dh] f32 and its
-    records from rec on (the chunk starts a record)."""
+    """The KV head at columns col0 .. of k and v: kf, vf [t, dh] f32 and, if
+    rec is given, its records from rec on (the chunk starts a record)."""
     dh = kf.shape[1]
     rows = -(-t // lkp) * lkp
     _kv_post[(triton.cdiv(rows, BR),)](
         Ptr(k), Ptr(v), k.strides[0] // k.itemsize, Ptr(w), Ptr(rope[0]),
-        Ptr(rope[1]), Ptr(kf), Ptr(vf), Ptr(rec), t, rows, col0, eps,
-        DH=dh, LKP=lkp, DVT=dvt, BR=BR,
+        Ptr(rope[1]), Ptr(kf), Ptr(vf), Ptr(kf if rec is None else rec), t, rows,
+        col0, eps, DH=dh, LKP=lkp, DVT=dvt, BR=BR, HAS_REC=rec is not None,
     )  # fmt: skip
 
 

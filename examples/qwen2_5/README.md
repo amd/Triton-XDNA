@@ -155,7 +155,7 @@ Autoregressive generation uses pre-allocated KV caches with in-place writes.
 ```
 qwen_inference.py                   # Entry point: load, run, compare
 model.py                            # Qwen2Model: forward pass, weight placement, KV cache, QWEN_CONFIGS
-kernels/
+qwen2_5_kernels/
     __init__.py                     # Re-exports all kernel wrappers
     matmul.py                       # Linear layers (GPU + NPU, single full-K launch)
     softmax.py                      # Row-wise softmax (GPU + NPU)

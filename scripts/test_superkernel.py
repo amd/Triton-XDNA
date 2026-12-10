@@ -112,7 +112,7 @@ DIRECT = """
 // A kernel whole on one core: its body in a 1x1 herd, every buffer it
 // allocates in the core's L1, every copy a DMA of the core.
 module attributes {transform.with_named_sequence} {
-  transform.named_sequence @__transform_main(%arg1: !transform.any_op {transform.readonly},
+  transform.named_sequence @__transform_main(%arg1: !transform.any_op {transform.consumed},
       %cores_x: !transform.param<i64>, %cores_y: !transform.param<i64>) {
     // A masked load's fill and box copy as tensor ops: the box gets a buffer
     // of its own, so no DMA writes a buffer the core also fills.
@@ -145,9 +145,8 @@ module attributes {transform.with_named_sequence} {
     %fb2 = transform.air.remove_uninitialized_copy %fb : (!transform.any_op) -> !transform.any_op
     // (a one-trip parallel canonicalizes away: made only now, and taken to
     // a herd at once)
-    %f2 = transform.structured.match ops{["func.func"]} in %arg1 : (!transform.any_op) -> !transform.any_op
     %f3 = transform.apply_registered_pass "air-wrap-func-with-parallel"
-        with options = { "loop-bounds" = "1,1" } to %f2
+        with options = { "loop-bounds" = "1,1" } to %arg1
         : (!transform.any_op) -> !transform.any_op
     %p = transform.structured.match ops{["scf.parallel"]} in %f3 : (!transform.any_op) -> !transform.any_op
     %h = transform.air.par_to_herd %p : (!transform.any_op) -> !transform.any_op
@@ -210,7 +209,7 @@ module attributes {transform.with_named_sequence} {
     %t, %l = transform.structured.tile_using_for %op tile_sizes [1, 0] : (!transform.any_op) -> (!transform.any_op, !transform.any_op)
     transform.yield
   }
-  transform.named_sequence @__transform_main(%arg1: !transform.any_op {transform.readonly},
+  transform.named_sequence @__transform_main(%arg1: !transform.any_op {transform.consumed},
       %cores_x: !transform.param<i64>, %cores_y: !transform.param<i64>) {
     // A masked load's fill and box copy as tensor ops: the box gets a buffer
     // of its own, so no DMA writes a buffer the core also fills.
@@ -249,9 +248,8 @@ module attributes {transform.with_named_sequence} {
     %fb2 = transform.air.remove_uninitialized_copy %fb : (!transform.any_op) -> !transform.any_op
     // (a one-trip parallel canonicalizes away: made only now, and taken to
     // a herd at once)
-    %f2 = transform.structured.match ops{["func.func"]} in %arg1 : (!transform.any_op) -> !transform.any_op
     %f3 = transform.apply_registered_pass "air-wrap-func-with-parallel"
-        with options = { "loop-bounds" = "1,1" } to %f2
+        with options = { "loop-bounds" = "1,1" } to %arg1
         : (!transform.any_op) -> !transform.any_op
     %p = transform.structured.match ops{["scf.parallel"]} in %f3 : (!transform.any_op) -> !transform.any_op
     %h = transform.air.par_to_herd %p : (!transform.any_op) -> !transform.any_op
@@ -266,7 +264,7 @@ module attributes {transform.with_named_sequence} {
       %dm = transform.air.copy_to_dma %c : (!transform.any_op) -> !transform.any_op
     }
     %h1q = transform.foreach_match in %h1 @match_rank2 -> @tile_rows, @match_rank1 -> @tile_32 : (!transform.any_op) -> !transform.any_op
-    %h1r = transform.structured.match ops{["air.herd"]} in %arg1 : (!transform.any_op) -> !transform.any_op
+    %h1r = transform.structured.match ops{["air.herd"]} in %f3 : (!transform.any_op) -> !transform.any_op
     transform.apply_patterns to %h1r {
       transform.apply_patterns.linalg.tiling_canonicalization
       transform.apply_patterns.scf.for_loop_canonicalization
@@ -277,15 +275,15 @@ module attributes {transform.with_named_sequence} {
     ^bb0(%v: !transform.any_op):
       transform.include @vectorize_one failures(suppress) (%v) : (!transform.any_op) -> ()
     }
-    %hc = transform.structured.match ops{["air.herd"]} in %arg1 : (!transform.any_op) -> !transform.any_op
+    %hc = transform.structured.match ops{["air.herd"]} in %f3 : (!transform.any_op) -> !transform.any_op
     transform.include @post_vectorize_reduce_cleanup failures(propagate) (%hc) : (!transform.any_op) -> ()
     // a reduction to a scalar as a vector.reduction
-    %hm = transform.structured.match ops{["air.herd"]} in %arg1 : (!transform.any_op) -> !transform.any_op
+    %hm = transform.structured.match ops{["air.herd"]} in %f3 : (!transform.any_op) -> !transform.any_op
     transform.apply_patterns to %hm {
       transform.apply_patterns.vector.multi_reduction_flattening lowering_strategy = "innerreduction"
       transform.apply_patterns.vector.multi_reduction_unrolling lowering_strategy = "innerreduction"
     } : !transform.any_op
-    %hx = transform.structured.match ops{["air.herd"]} in %arg1 : (!transform.any_op) -> !transform.any_op
+    %hx = transform.structured.match ops{["air.herd"]} in %f3 : (!transform.any_op) -> !transform.any_op
     %hx1 = transform.foreach_match in %hx @match_transcendental -> @action_cast_to_bf16, @match_cmpf -> @action_cast_cmpf_to_bf16 : (!transform.any_op) -> !transform.any_op
     transform.yield
   }
@@ -922,6 +920,29 @@ def program_id_in_herd(
         air.herd(pid_kernel, (X, D, DP), 2, S)
 
 
+@triton.jit(noinline=True)
+def mark_helper(X):
+    air.bfp16(X, "rows")
+
+
+@triton.jit(noinline=True)
+def mark_leaf(X):
+    mark_helper(X)
+
+
+@triton.jit
+def mark_helper_kernel(X, D: tl.constexpr, DP: tl.constexpr):
+    mark_leaf(X)
+
+
+@triton.jit
+def mark_in_helper(
+    X, NW: tl.constexpr, D: tl.constexpr, DP: tl.constexpr, S: tl.constexpr
+):
+    for wave in range(NW):
+        air.herd(mark_helper_kernel, (X, D, DP), 1, S)
+
+
 @triton.jit
 def herd_id_outside(
     X, NW: tl.constexpr, D: tl.constexpr, DP: tl.constexpr, S: tl.constexpr
@@ -1330,7 +1351,7 @@ def run_explicit(name, script, has_npu, proj):
     check(ok, f"{name}: NPU result matches numpy to one ulp")
 
 
-def module_text(kernel, args, kwargs, proj):
+def module_text(kernel, args, kwargs, proj, stack_size=None):
     """The AIR module the superkernel `kernel` lowers to, as text."""
     from triton.backends.amd_triton_npu.config import config_context
     from triton.backends.amd_triton_npu.driver_scope import driver_scope
@@ -1340,7 +1361,7 @@ def module_text(kernel, args, kwargs, proj):
         c = kernel.warmup(*args, grid=(1,), **kwargs)
     ttir = c.asm["ttsharedir"]
     ttir = ttir.decode() if isinstance(ttir, bytes) else ttir
-    return read(ttir, proj, c.metadata.enable_fp_fusion)[0].module_text()
+    return read(ttir, proj, c.metadata.enable_fp_fusion)[0].module_text(stack_size)
 
 
 def ir_checks(name, text):
@@ -1415,6 +1436,26 @@ def error_checks(script, direct, proj):
             check(False, f"{what}: no error")
         except ValueError as e:
             check(want in str(e), f"{what}: {e}")
+    # Each herd carries the stack the superkernel is compiled with, and only
+    # then.
+    for size in (None, 4096):
+        text = module_text(
+            chain, (x, x), common, os.path.join(proj, f"stack{size}"), size
+        )
+        herds = text.count("air.herd @")
+        marked = len(re.findall(r"air\.herd @[^\n]*stack_size = 4096", text))
+        check(
+            marked == (herds if size else 0) and herds > 0,
+            f"stack_size {size}: {marked} of {herds} herds carry it",
+        )
+    # A mark on an argument of a function a herd's kernel calls would be
+    # dropped as the superkernel inlines the call.
+    x8 = torch.empty(D, dtype=torch.uint8)
+    try:
+        module_text(mark_in_helper, (x8,), common, os.path.join(proj, "mark in helper"))
+        check(False, "mark in a helper: no error")
+    except ValueError as e:
+        check("a function the kernel calls" in str(e), f"mark in a helper: {e}")
     with open(script) as f:
         fixed = (
             f.read()

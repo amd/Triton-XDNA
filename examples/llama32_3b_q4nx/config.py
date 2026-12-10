@@ -54,25 +54,23 @@ PROMPT = [128000, 791, 6864, 315, 9822, 374]  # "The capital of France is"
 EXPECT_FIRST = 12366  # " Paris"
 BOS = 128000  # <|begin_of_text|>, for the session warmup
 
-#: The superkernel decode's (`--decode superkernel`) after the Triton prefill.
-#: The model records no continuation for mlir-air's decode; this one's fifth
-#: token is a near-tie, where mlir-air's decode takes " also" and a Triton
-#: prefill over the prefix takes " the", as here.
-EXPECT_IDS_SUPERKERNEL = [12366, 13, 1102, 374, 279, 7928, 3363, 304, 9822, 323]
+#: The superkernel decode's (`--decode superkernel`) after the Triton prefill,
+#: which mlir-air's decode gives too. The model records no continuation of
+#: its own for mlir-air's decode.
+EXPECT_IDS_SUPERKERNEL = [12366, 13, 1102, 374, 264, 6366, 3363, 449, 1690, 11495]
 
-#: The same after mlir-air's fused prefill, the default engine: the fused
-#: prefill over each prefix predicts each of these tokens.
+#: The same after mlir-air's fused prefill, the default engine.
 EXPECT_IDS_SUPERKERNEL_AIR_FUSED = [
     12366,
     13,
     578,
     6864,
     315,
-    9822,
+    15704,
     374,
-    7559,
-    304,
-    279,
+    22463,
+    13,
+    578,
 ]
 
 MODEL_DEFAULT = os.environ.get("Q4NX_MODEL_SOURCE", "FastFlowLM/Llama-3.2-3B-NPU2")

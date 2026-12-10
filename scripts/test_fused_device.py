@@ -284,10 +284,88 @@ def test_pin_l2_buffer_of_one_column():
         dev.module_text()
 
 
-def test_prebuilt_op_with_other_buffers_rejected():
+def _funcs(m):
+    return {
+        str(f.attributes["sym_name"]): f for f in _ops_named(m.operation, "func.func")
+    }
+
+
+def test_prebuilt_op_named_and_padded():
+    # A prebuilt op's func takes its name and the device's buffers; its herds
+    # keep their columns.
     dev = _dev(("a", "ka", _op(3)), ("p", None, _op(2, at=5)))
-    with _raises("other buffers"):
-        dev.module_text()
+    with Context():
+        m = Module.parse(dev.module_text())
+        funcs = _funcs(m)
+        assert set(funcs) == {'"a"', '"p"'}, set(funcs)
+        assert _signature(funcs['"p"'])[0] == ["memref<*xbf16>"] * 3
+        h = _ops_named(funcs['"p"'], "air.herd")[0]
+        assert int(str(h.attributes["x_loc"]).split(":")[0]) == 5
+
+
+def test_prebuilt_op_keeps_its_buffers_first():
+    # The device's buffers past the op's own come after them.
+    op = _op(2, at=5).replace(
+        "  %c1 = arith.constant 1 : index\n",
+        "  %c1 = arith.constant 1 : index\n"
+        "  %u = memref.cast %b1 : memref<*xbf16> to memref<*xbf16>\n",
+        1,
+    )
+    dev = _dev(("a", "ka", _op(3)), ("p", None, op))
+    with Context():
+        m = Module.parse(dev.module_text())
+        args = _funcs(m)['"p"'].regions[0].blocks[0].arguments
+        used = [len(list(a.uses)) > 0 for a in args]
+        assert used == [False, True, False], used
+
+
+def test_prebuilt_op_with_the_devices_buffers_renamed_only():
+    dev = _dev(("a", "ka", _op(2)), ("p", None, _op(2, at=5)))
+    with Context():
+        m = Module.parse(dev.module_text())
+        funcs = _funcs(m)
+        assert set(funcs) == {'"a"', '"p"'}, set(funcs)
+        assert _signature(funcs['"p"'])[0] == ["memref<*xbf16>"] * 2
+
+
+def test_prebuilt_op_called_as_its_kernel():
+    # With `call`, a FusedProgram call of the kernel reaches the prebuilt op:
+    # its pointers are the op's buffers in order, its ints run-time
+    # arguments in order, its constexprs bound.
+    from triton.backends.amd_triton_npu.fused_program import FusedProgram, _Op
+
+    def gemm():
+        pass
+
+    kern = _kernel("A", "W", "C", "nr", "kq", "R", constexpr=("R",))
+    kern.fn = gemm
+    buf = lambda dt: SimpleNamespace(data_ptr=lambda: 0, dtype=dt)  # noqa: E731
+    args = (buf("uint8"), buf("uint8"), buf("bfloat16"), 8, 4)
+    dev = FusedDevice("dev", "/tmp/unused")
+    dev.add_air("g", _op(3), call=(kern, args, {"R": 8}, ("C",)))
+    sig = dev.signatures["g"]
+    assert sig["slots"] == {"A": 0, "W": 1, "C": 2}, sig
+    assert sig["runtime"] == ["nr", "kq"], sig
+    assert sig["bound"] == {"R": 8}, sig
+    assert sig["written"] == ["C"], sig
+    assert sig["types"] == {"A": "uint8", "W": "uint8", "C": "bfloat16"}, sig
+    prog = object.__new__(FusedProgram)
+    prog.ops = {sig["kernel"]: [(_Op("g", sig), sig)]}
+    values = dict(zip(("A", "W", "C", "nr", "kq", "R"), (*args, 8)))
+    assert prog.find(kern, values, (1, 1, 1)).name == "g"
+    with contextlib.suppress(KeyError):
+        prog.find(kern, dict(values, R=4), (1, 1, 1))
+        raise AssertionError("an op built for R 8 ran for R 4")
+
+    # a constexpr passed in its place among the arguments is bound, not taken
+    # for a run-time int
+    kern = _kernel("A", "R", "C", "n", constexpr=("R",))
+    kern.fn = gemm
+    dev.add_air("h", _op(3), call=(kern, (buf("uint8"), 8, buf("bfloat16"), 4), {}, ()))
+    sig = dev.signatures["h"]
+    assert sig["slots"] == {"A": 0, "C": 1}, sig
+    assert sig["runtime"] == ["n"], sig
+    assert sig["bound"] == {"R": 8}, sig
 
 
 LINKED = """

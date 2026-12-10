@@ -6,7 +6,7 @@
     python phi4_mini_q4nx_inference.py --prefill-only     # no decode build needed
 
 The prefill is this repo's -- Triton kernels on XDNA (prefill.py, and
-../llm_q4nx/kernels.py). The decode is mlir-air's fused Q4NX decode, run
+../llm_q4nx/npu_kernels.py). The decode is mlir-air's fused Q4NX decode, run
 unmodified: 32 layers plus the tied LM head in one dispatch.
 
 Phi-4-mini is Llama-shaped but for the rotation. `partial_rotary_factor=0.75`

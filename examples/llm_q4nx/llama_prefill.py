@@ -384,7 +384,7 @@ class LlamaPrefill:
         """x: [N, D] -> normalized by RMS over D, scaled by `weight` [D]."""
         with self.timer.track("rms_norm"):
             if self._device("rms_norm", backend) == "npu":
-                import kernels
+                import npu_kernels as kernels
 
                 return kernels.triton_rms_norm(x, weight, eps)
             v = x.to(torch.float32)
@@ -407,7 +407,7 @@ class LlamaPrefill:
         """
         with self.timer.track("matmul"):
             if self._device("matmul", backend) == "npu":
-                import kernels
+                import npu_kernels as kernels
 
                 return kernels.triton_matmul(x, w, **mm)
             if not hasattr(w, "to"):
@@ -428,7 +428,7 @@ class LlamaPrefill:
         """SiLU(gate) * up, elementwise."""
         with self.timer.track("swiglu"):
             if self._device("swiglu", backend) == "npu":
-                import kernels
+                import npu_kernels as kernels
 
                 return kernels.triton_swiglu(gate, up)
             return torch.nn.functional.silu(gate) * up
@@ -618,7 +618,7 @@ class LlamaPrefill:
         all need the original. The entry points that only ever run on the
         device opt in.
         """
-        import kernels
+        import npu_kernels as kernels
 
         for w in self._w:
             for name in self.NPU_WEIGHTS:
@@ -1098,7 +1098,7 @@ class LlamaGpuDecode:
             return
         shape = self.geom.slab_shape()
         try:
-            import kernels
+            import npu_kernels as kernels
             from triton.backends.amd_triton_npu import shared
 
             self._slab = shared.zeros(
