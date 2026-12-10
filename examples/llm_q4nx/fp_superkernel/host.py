@@ -140,7 +140,10 @@ def _store_bfp(D, off, b, mask):
 
 
 @triton.jit
-def _tiles_bfp(S, D, k0, k1, ns, s0, dr, dk, KS: tl.constexpr, TM: tl.constexpr, TK: tl.constexpr,):  # fmt: skip
+def _tiles_bfp(
+    S, D, k0, k1, ns, s0, dr, dk,
+    KS: tl.constexpr, TM: tl.constexpr, TK: tl.constexpr,
+):  # fmt: skip
     # one program: 8 rows (block b of row tile ty) by one K step s, its 8x8
     # blocks along K in turn (hostops.c tiles_bfp's item)
     rs = tl.program_id(0)
@@ -325,7 +328,11 @@ def _rms_tile(X, W, eps, D, N: tl.constexpr, TM: tl.constexpr, TK: tl.constexpr)
 
 
 @triton.jit
-def _add_rms_tile(X, C, ldc, P, W, eps, D, N: tl.constexpr, TM: tl.constexpr, TK: tl.constexpr, HAS_W: tl.constexpr, HAS_POST: tl.constexpr,):  # fmt: skip
+def _add_rms_tile(
+    X, C, ldc, P, W, eps, D,
+    N: tl.constexpr, TM: tl.constexpr, TK: tl.constexpr, HAS_W: tl.constexpr,
+    HAS_POST: tl.constexpr,
+):  # fmt: skip
     # scale 1: x += c, or with post x += rms(c) * post (Gemma's norm after a
     # sublayer); then, with w, dst = bf16(rms(x) * w)
     r = tl.program_id(0)
@@ -383,25 +390,33 @@ def _reduce_add16(acc):
 
 
 @triton.jit
-def _head_post(S, ld, col0, nh, CS, SN, W, eps, scale, D, hs, rs, DH: tl.constexpr, ROT: tl.constexpr, R1: tl.constexpr, NORM: tl.constexpr, VEC: tl.constexpr,):  # fmt: skip
+def _head_post(
+    S, ld, col0, nh, CS, SN, W, BI, eps, scale, D, hs, rs,
+    DH: tl.constexpr, ROT: tl.constexpr, R1: tl.constexpr, NORM: tl.constexpr,
+    VEC: tl.constexpr, BIAS: tl.constexpr,
+):  # fmt: skip
     # one program per row (hostops.c head_post's item), its heads in turn;
-    # no bias; with NORM each head RMS-normed by weight W first; rope on the
-    # first ROT columns, its half ROT / 2 in pieces of R1 and the rest; as
-    # hostops.c's AVX-512 path with VEC, else as its scalar one
+    # with BIAS each value + its bias BI[col0 + h DH + i] first; with NORM
+    # each head RMS-normed by weight W; rope on the first ROT columns, its
+    # half ROT / 2 in pieces of R1 and the rest; as hostops.c's AVX-512 path
+    # with VEC, else as its scalar one
     r = tl.program_id(0)
     for h in range(nh):
         _head_post_one(
-            S + r * ld + col0 + h * DH, D + h * hs + r * rs, CS, SN, W, eps, r,
-            scale, DH, ROT, R1, NORM, VEC,
+            S + r * ld + col0 + h * DH, D + h * hs + r * rs, CS, SN, W,
+            BI + col0 + h * DH, eps, r, scale, DH, ROT, R1, NORM, VEC, BIAS,
         )  # fmt: skip
 
 
 @triton.jit
-def _head_in(src, i, W, inv, NORM: tl.constexpr, VEC: tl.constexpr):
-    """Columns i of a head, normed as head_post's (v * inv) * w if NORM; the
-    scalar path's + 0 (its absent bias) unless VEC."""
+def _head_in(src, i, B, W, inv, NORM: tl.constexpr, VEC: tl.constexpr,
+             BIAS: tl.constexpr):  # fmt: skip
+    """Columns i of a head + its bias B if BIAS (else the scalar path's + 0,
+    unless VEC), normed as head_post's (v * inv) * w if NORM."""
     v = _bf2f(tl.load(src + i))
-    if not VEC:
+    if BIAS:
+        v = v + tl.load(B + i)
+    elif not VEC:
         v = v + 0.0
     if NORM:
         v = v * inv * tl.load(W + i)
@@ -409,10 +424,12 @@ def _head_in(src, i, W, inv, NORM: tl.constexpr, VEC: tl.constexpr):
 
 
 @triton.jit
-def _rope_part(src, dst, CS, SN, W, inv, r, scale, HR: tl.constexpr, O: tl.constexpr, N: tl.constexpr, NORM: tl.constexpr,VEC: tl.constexpr):  # fmt: skip
+def _rope_part(src, dst, CS, SN, W, B, inv, r, scale, HR: tl.constexpr,
+               O: tl.constexpr, N: tl.constexpr, NORM: tl.constexpr,
+               VEC: tl.constexpr, BIAS: tl.constexpr):  # fmt: skip
     i = O + tl.arange(0, N)
-    a = _head_in(src, i, W, inv, NORM, VEC)
-    b = _head_in(src, HR + i, W, inv, NORM, VEC)
+    a = _head_in(src, i, B, W, inv, NORM, VEC, BIAS)
+    b = _head_in(src, HR + i, B, W, inv, NORM, VEC, BIAS)
     c = tl.load(CS + r * HR + i)
     s = tl.load(SN + r * HR + i)
     tl.store(dst + i, _f2bf((a * c - b * s) * scale))
@@ -420,7 +437,11 @@ def _rope_part(src, dst, CS, SN, W, inv, r, scale, HR: tl.constexpr, O: tl.const
 
 
 @triton.jit
-def _head_post_one(src, dst, CS, SN, W, eps, r, scale, DH: tl.constexpr, ROT: tl.constexpr, R1: tl.constexpr, NORM: tl.constexpr, VEC: tl.constexpr,):  # fmt: skip
+def _head_post_one(
+    src, dst, CS, SN, W, B, eps, r, scale,
+    DH: tl.constexpr, ROT: tl.constexpr, R1: tl.constexpr, NORM: tl.constexpr,
+    VEC: tl.constexpr, BIAS: tl.constexpr,
+):  # fmt: skip
     inv = 1.0
     if NORM:
         # head_post's sum of squares in 16 lanes, then its AVX-512 path's
@@ -428,9 +449,7 @@ def _head_post_one(src, dst, CS, SN, W, eps, r, scale, DH: tl.constexpr, ROT: tl
         ln = tl.arange(0, 16)
         acc = tl.zeros((16,), tl.float32)
         for j in range(0, DH, 16):
-            v = _bf2f(tl.load(src + j + ln))
-            if not VEC:
-                v = v + 0.0
+            v = _head_in(src, j + ln, B, W, 1.0, False, VEC, BIAS)
             acc += v * v
         if VEC:
             inv = _inv_rms(_reduce_add16(acc), eps, DH)
@@ -438,17 +457,24 @@ def _head_post_one(src, dst, CS, SN, W, eps, r, scale, DH: tl.constexpr, ROT: tl
             inv = _inv_rms(_lanes_sum(acc), eps, DH)
     if ROT > 0:
         HR: tl.constexpr = ROT // 2
-        _rope_part(src, dst, CS, SN, W, inv, r, scale, HR, 0, R1, NORM, VEC)
+        _rope_part(src, dst, CS, SN, W, B, inv, r, scale, HR, 0, R1, NORM, VEC, BIAS)
         if R1 < HR:
-            _rope_part(src, dst, CS, SN, W, inv, r, scale, HR, R1, HR - R1, NORM, VEC)
+            _rope_part(
+                src, dst, CS, SN, W, B, inv, r, scale, HR, R1, HR - R1, NORM, VEC,
+                BIAS,
+            )  # fmt: skip
     if ROT < DH:
         i = ROT + tl.arange(0, DH - ROT)
-        v = _head_in(src, i, W, inv, NORM, VEC)
+        v = _head_in(src, i, B, W, inv, NORM, VEC, BIAS)
         tl.store(dst + i, _f2bf(v * scale))
 
 
 @triton.jit
-def _o_tile(O, h0, nh, D, DH: tl.constexpr, M: tl.constexpr, TQ: tl.constexpr, K: tl.constexpr, TM: tl.constexpr, TK: tl.constexpr,):  # fmt: skip
+def _o_tile(
+    O, h0, nh, D,
+    DH: tl.constexpr, M: tl.constexpr, TQ: tl.constexpr, K: tl.constexpr,
+    TM: tl.constexpr, TK: tl.constexpr,
+):  # fmt: skip
     # o [nh][M/tq] tiles [dh/8][tq/8][8][8] -> heads [h0, h0 + nh) of A
     r = tl.program_id(0)
     j = tl.arange(0, DH)
@@ -562,11 +588,11 @@ def glu_tile(g, u, t, n, dst, tm, tk):
 
 
 def head_post(src, t, col0, nh, dh, bias, norm, eps, rope, scale, dst, hs, rs):
-    """hostops.head_post without bias: heads [col0, col0 + nh * dh) of src
-    bf16 [R, ld], each RMS-normed by `norm` (per head, Qwen3's q / k norm) if
+    """hostops.head_post: heads [col0, col0 + nh * dh) of src bf16 [R, ld],
+    + bias[col0 + h dh + i] if given (Qwen2.5's q / k / v bias, over all of
+    q | k | v), each RMS-normed by `norm` (per head, Qwen3's q / k norm) if
     given, rotary (rope = (cos, sin, rot) or None), * scale, into bf16
     dst[h * hs + r * rs + i]."""
-    assert bias is None
     cs, sn, rot = rope or (None, None, 0)
     if rot:
         cs, sn = _f32(cs), _f32(sn)
@@ -576,14 +602,15 @@ def head_post(src, t, col0, nh, dh, bias, norm, eps, rope, scale, dst, hs, rs):
     if hr and (hr - r1) & (hr - r1 - 1):
         raise ValueError(f"rotary half {hr} is not two powers of two")
     w = _f32(norm) if norm is not None else None
+    bi = _f32(bias) if bias is not None else None
     # hostops.c's AVX-512 head_post, when built so and the shape takes it
     vec = AVX512 and dh % 16 == 0 and dh <= 512 and hr % 16 == 0
     if t:
         launch(_head_post, (t,), Ptr(src.view(np.uint16)), src.shape[1], col0, nh,
             Ptr(cs if rot else src), Ptr(sn if rot else src),
-            Ptr(w if w is not None else src), float(eps), scale,
-            Ptr(dst.view(np.uint16)), hs, rs, DH=dh, ROT=rot, R1=r1,
-            NORM=w is not None, VEC=vec)  # fmt: skip
+            Ptr(w if w is not None else src), Ptr(bi if bi is not None else src),
+            float(eps), scale, Ptr(dst.view(np.uint16)), hs, rs, DH=dh, ROT=rot,
+            R1=r1, NORM=w is not None, VEC=vec, BIAS=bi is not None)  # fmt: skip
 
 
 def o_tile(o, t, h0, k, dst, tm, tk, tq):

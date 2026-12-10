@@ -46,7 +46,13 @@ TRITON_FUSED_DENSE = (
     "qwen3_4b_q4nx",
     "qwen3_8b_q4nx",
     "gemma3_4b_q4nx",
+    "qwen25_3b_q4",
+    "qwen25_7b_q4nx",
 )
+
+#: The Gemma4 models whose triton-fused prefill is gated. Its device is
+#: E2B's (`gemma4_triton_fused`), so E4B keeps mlir-air's by default.
+TRITON_FUSED_GEMMA4 = ("gemma4-e2b",)
 
 
 class ExampleUnavailable(Exception):
@@ -929,15 +935,15 @@ def build_parser(doc, backends=("cpu", "npu", "hetero")):
         "--ops and --profile do not apply to it and are refused. "
         "triton-fused (Gemma4, and the dense models mlir-air's fused prefill "
         "runs: Llama-3.2-1B/3B, Llama-3.1-8B, Phi-4-mini, Qwen3-4B/8B, "
-        "Gemma3-4B): a one-device chunked prefill "
+        "Gemma3-4B, Qwen2.5-3B/7B): a one-device chunked prefill "
         "whose ops all come from Triton (gemma4_triton_fused, "
         "fp_superkernel), run by Triton-XDNA "
         "with its host math as Triton kernels on the CPU. igpu: the "
         "whole prefill in Triton on the iGPU, writing the KV cache in the "
         "layout both decodes read. auto "
-        "(default): air-fused where mlir-air has one for the model, except "
-        "with --interactive, which only hosts the Triton prefill; triton "
-        "otherwise.",
+        "(default): triton-fused where the model has it, air-fused where "
+        "only mlir-air's runs it (Gemma4-E4B), triton otherwise and with "
+        "--interactive, which only hosts the Triton prefill.",
     )
     ap.add_argument(
         "--backend",
@@ -1061,12 +1067,15 @@ def main(spec, cfg, prefill_cls, doc=None, argv=None):
     asked = args.prefill_engine
     if asked == "auto":
         # Depends only on the model, and on --interactive: the interactive
-        # session builds its own prefiller and cannot host the fused one.
-        args.prefill_engine = (
-            "air-fused"
-            if fused is not None and not getattr(args, "interactive", False)
-            else "triton"
-        )
+        # session builds its own prefiller and cannot host a fused one.
+        if fused is None or getattr(args, "interactive", False):
+            args.prefill_engine = "triton"
+        elif fused.dense in TRITON_FUSED_DENSE or (
+            fused.dense is None and cfg.MODEL_NAME in TRITON_FUSED_GEMMA4
+        ):
+            args.prefill_engine = "triton-fused"
+        else:
+            args.prefill_engine = "air-fused"
     one_device = args.prefill_engine in ("air-fused", "triton-fused")
     if one_device:
         # These only apply to the Triton prefill. Reject them instead of
@@ -1358,7 +1367,8 @@ def _decode_gate(air, spec, cfg, args, ids, out):
     which moves a later greedy token on some models. Those record
     `EXPECT_IDS_AIR_FUSED`, what mlir-air's own driver generates from the same
     build; the rest gate on `EXPECT_IDS`. `EXPECT_IDS_SUPERKERNEL`, where a
-    model has it, is the superkernel decode's.
+    model has it, is the superkernel decode's, and `EXPECT_IDS_HETERO` the
+    decode's after a hetero prefill.
     """
     golden = getattr(cfg, "EXPECT_IDS", None)
     fused = getattr(args, "prefill_engine", None) in ("air-fused", "triton-fused")
@@ -1375,6 +1385,11 @@ def _decode_gate(air, spec, cfg, args, ids, out):
             )
     elif fused:
         golden = getattr(cfg, "EXPECT_IDS_AIR_FUSED", golden)
+    # A hetero prefill runs RoPE and attention on the iGPU, so the decode after
+    # it can depart from the one after the NPU prefill; where it does, the
+    # model records `EXPECT_IDS_HETERO`.
+    if getattr(args, "backend", None) == "hetero":
+        golden = getattr(cfg, "EXPECT_IDS_HETERO", golden)
     # The iGPU's numerics are its own, so what follows an iGPU prefill or comes
     # out of the iGPU decode is recorded separately.
     record = None

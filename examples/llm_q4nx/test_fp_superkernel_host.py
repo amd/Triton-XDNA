@@ -158,14 +158,19 @@ def f32_ops():
 
 
 def head_post_dims(tag):
-    """head_post at head dims 128 and 256, q / k normed or not."""
+    """head_post at head dims 128 and 256, q / k normed or not, q / k / v
+    biased or not."""
     # head dim 128: Qwen3's q / k norm before full rope, and Phi-4-mini's
     # partial rope (96 of 128 columns, its half in pieces of 32 and 16); head
-    # dim 256: Gemma3's (8 q heads, 4 KV heads, normed, full rope)
+    # dim 256: Gemma3's (8 q heads, 4 KV heads, normed, full rope); the q /
+    # k / v bias of Qwen2.5 (one vector over q | k | v)
     for dh, hq, hk, rots in ((128, 24, 8, (128, 96)), (256, 8, 4, (256,))):
         dq, dk = hq * dh, hk * dh
         for t in ts:
             qkv = bf16(M, dq + 2 * dk, s=2.0)
+            # biases as Qwen2.5's run large (its scores reach the tens of
+            # thousands)
+            bias = f32(dq + 2 * dk, s=8.0)
             for rot in rots:
                 ang = (
                     np.arange(300, 300 + t)[:, None]
@@ -175,18 +180,21 @@ def head_post_dims(tag):
                     f(ang).astype(bfloat16).astype(np.float32) for f in (np.cos, np.sin)
                 )
                 qs, ks = (hq, M, dh), (t, dk)
-                for nm, c0, nh, rope, norm, hs, rs, shape in (
-                    ("q", 0, hq, (cs, sn, rot), None, M * dh, dh, qs),
-                    ("k", dq, hk, (cs, sn, rot), None, dh, dk, ks),
-                    ("v", dq + dk, hk, None, None, dh, dk, ks),
-                    ("q normed", 0, hq, (cs, sn, rot), f32(dh), M * dh, dh, qs),
-                    ("k normed", dq, hk, (cs, sn, rot), f32(dh), dh, dk, ks),
+                for nm, c0, nh, rope, norm, b, hs, rs, shape in (
+                    ("q", 0, hq, (cs, sn, rot), None, None, M * dh, dh, qs),
+                    ("k", dq, hk, (cs, sn, rot), None, None, dh, dk, ks),
+                    ("v", dq + dk, hk, None, None, None, dh, dk, ks),
+                    ("q normed", 0, hq, (cs, sn, rot), f32(dh), None, M * dh, dh, qs),
+                    ("k normed", dq, hk, (cs, sn, rot), f32(dh), None, dh, dk, ks),
+                    ("q biased", 0, hq, (cs, sn, rot), None, bias, M * dh, dh, qs),
+                    ("k biased", dq, hk, (cs, sn, rot), None, bias, dh, dk, ks),
+                    ("v biased", dq + dk, hk, None, None, bias, dh, dk, ks),
                 ):
                     if norm is not None and rot != dh:
                         continue  # no model norms q / k under a partial rope
                     fill = rng.integers(0, 1 << 16, shape, dtype=np.uint16)
                     dr, dg = fill.copy(), fill.copy()
-                    args = (qkv, t, c0, nh, dh, None, norm, 1e-6, rope, 1.0)
+                    args = (qkv, t, c0, nh, dh, b, norm, 1e-6, rope, 1.0)
                     AH.head_post(*args, dr, hs, rs)
                     T.head_post(*args, dg, hs, rs)
                     check(f"head_post{tag} dh={dh} rot={rot} {nm} t={t}", dr, dg)

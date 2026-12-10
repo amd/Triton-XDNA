@@ -58,8 +58,9 @@ MODELS = {
     "gemma4_e4b_q4nx": "gemma4-e4b",
 }
 
-# The dense models `--prefill-engine triton-fused` runs (fp_superkernel), as
-# examples/llm_q4nx/harness.py's TRITON_FUSED_DENSE.
+# The dense models `--prefill-engine triton-fused` runs (fp_superkernel), by
+# example directory (examples/llm_q4nx/harness.py's TRITON_FUSED_DENSE lists
+# them by mlir-air's model keys).
 TRITON_FUSED_DENSE = (
     "llama32_1b_q4nx",
     "llama32_3b_q4nx",
@@ -68,10 +69,18 @@ TRITON_FUSED_DENSE = (
     "qwen3_4b_q4nx",
     "qwen3_8b_q4nx",
     "gemma3_4b_q4nx",
+    "qwen25_3b_q4nx",
+    "qwen25_7b_q4nx",
 )
 
+# The models whose default prefill is triton-fused (harness.py's
+# TRITON_FUSED_DENSE and TRITON_FUSED_GEMMA4). Each also gates mlir-air's
+# fused prefill, explicitly, as `air-fused`.
+TRITON_FUSED_DEFAULT = TRITON_FUSED_DENSE + ("gemma4_e2b_q4nx",)
+
 # On PRs: Llama-3.2-1B takes the KV handoffs and the full-ELF decode, Gemma4-E2B
-# the other model family and the hetero prefill. Case names are those in `plan`.
+# the other model family and the hetero prefill, Qwen2.5-3B the split-score
+# attention (no weights). Case names are those in `plan`.
 PR_CASES = {
     "llama32_1b_q4nx": {
         "default",
@@ -84,13 +93,13 @@ PR_CASES = {
         "dense-decode-vs-prefill",
         "elf",
         "superkernel",
-        "triton-fused",
+        "air-fused",
     },
     "gemma4_e2b_q4nx": {
         "default",
         "npu",
         "triton",
-        "triton-fused",
+        "air-fused",
         "triton-fused-gemm",
         "triton-fused-attention",
         "triton-fused-lm-head",
@@ -100,6 +109,7 @@ PR_CASES = {
         "decode-vs-prefill",
         "superkernel",
     },
+    "qwen25_3b_q4nx": {"triton-fused-attention"},
 }
 
 # Greedy tokens to generate: at least as many as any recorded continuation.
@@ -152,8 +162,9 @@ def plan(ex, spec, fused):
         and os.environ.get("AMD_TRITON_NPU_RUNTIME") != "hsa"
     )
     cases = [
-        # The defaults: mlir-air's fused prefill where the model has it, and
-        # the default decode, gated on the recorded continuation.
+        # The defaults: the triton-fused prefill where the model has it
+        # (mlir-air's fused prefill for the other fused models), and the
+        # default decode, gated on the recorded continuation.
         Case("default", entry + gen, d, HIDE_IGPU, npu_decode=not sk_default),
     ]
     if spec.superkernel_decoder:
@@ -216,16 +227,27 @@ def plan(ex, spec, fused):
                 zero_copy=True,
             )
         )
-    if ex in TRITON_FUSED_DENSE:
-        # mlir-air's fused prefill device with every op from Triton
-        # (fp_superkernel), then its NPU decode.
+    if ex in TRITON_FUSED_DEFAULT:
+        # mlir-air's own fused prefill, which the default (triton-fused)
+        # replaces, then its NPU decode.
         cases.append(
             Case(
-                "triton-fused",
-                entry + ["--prefill-engine", "triton-fused"] + npu + gen,
+                "air-fused",
+                entry + ["--prefill-engine", "air-fused"] + npu + gen,
                 d,
                 HIDE_IGPU,
                 npu_decode=True,
+            )
+        )
+    if ex == "qwen25_3b_q4nx":
+        # The fused prefill's attention with split scores, Qwen2.5's, alone
+        # against numpy: large, nearly equal scores over several K blocks.
+        cases.append(
+            Case(
+                "triton-fused-attention",
+                [sys.executable, "test_fp_attention_split.py"],
+                SHARED,
+                HIDE_IGPU,
             )
         )
     if ex == "llama32_1b_q4nx":
@@ -240,18 +262,8 @@ def plan(ex, spec, fused):
             )
         )
     if ex == "gemma4_e2b_q4nx":
-        # mlir-air's fused prefill device with its GEMMs, attention and LM
-        # head from Triton, then its NPU decode; and each of the three alone
+        # The default prefill's GEMMs, attention and LM head, each alone
         # against a reference, packed and dispatched by mlir-air's runtime.
-        cases.append(
-            Case(
-                "triton-fused",
-                entry + ["--prefill-engine", "triton-fused"] + npu + gen,
-                d,
-                HIDE_IGPU,
-                npu_decode=True,
-            )
-        )
         cases += [
             Case(name, [sys.executable, test], SHARED, HIDE_IGPU)
             for name, test in (

@@ -30,6 +30,21 @@ SC2 = tl.constexpr(_c(0.225742))
 
 
 @triton.jit
+def exp2_fit(t):
+    """2^t for f32 t, as bf16, as the cores form it: aie2p's exp2 returns
+    2^n (1 + f) for 2^(n + f), scaled here by the quadratic fit of
+    2^f / (1 + f) in its mantissa 1 + f (the fused prefill's drains)."""
+    bf = tl.bfloat16
+    e = tl.exp2(t).to(bf)
+    bits = e.to(tl.int16, bitcast=True)
+    m = ((bits & 0x7F) | 0x3F80).to(tl.int16).to(bf, bitcast=True)
+    m32 = m.to(tl.float32)
+    c = tl.fma(m32, SC2, SC1).to(bf)
+    c = tl.fma(c.to(tl.float32), m32, SC0).to(bf)
+    return e * c
+
+
+@triton.jit
 def _silu(acc):
     # SiLU as the fused prefill's drain computes it: on bf16 values,
     # rounding where its bf16 vectors round
@@ -41,13 +56,7 @@ def _silu(acc):
     # products of bf16 values are exact in f32, so a fused multiply-add
     # rounds as a multiply and an add do
     a32 = a_.to(tl.float32)
-    e = tl.exp2(tl.fma(a32, L2E_LO, a32 * L2E_HI)).to(bf)
-    bits = e.to(tl.int16, bitcast=True)
-    m = ((bits & 0x7F) | 0x3F80).to(tl.int16).to(bf, bitcast=True)
-    m32 = m.to(tl.float32)
-    c = tl.fma(m32, SC2, SC1).to(bf)
-    c = tl.fma(c.to(tl.float32), m32, SC0).to(bf)
-    e = e * c
+    e = exp2_fit(tl.fma(a32, L2E_LO, a32 * L2E_HI))
     # (against a bf16 zero: the compare stays bf16, as the cores' vector
     # compares are)
     sig = tl.where(g < tl.zeros_like(g), e * sp, sp)
