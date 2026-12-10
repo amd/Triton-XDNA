@@ -60,16 +60,17 @@ def _spec(v):
     return type(v)
 
 
-def launch(kern, grid, *args, **cx):
+def launch(kern, grid, *args, threads=None, **cx):
     """kern[grid](*args, **cx, **LAUNCH) on the host, its compiled form called
     directly: compiled once per argument specialization and constexprs,
     launched without Triton's per-call binding. Arguments are numpy arrays
-    (as `Ptr`) and ints."""
-    key = (kern, tuple(map(_spec, args)), *cx.items())
+    (as `Ptr`) and ints. `threads`, the CPU threads if not LAUNCH's."""
+    opts = dict(LAUNCH, **({} if threads is None else {"num_cpu_threads": threads}))
+    key = (kern, tuple(map(_spec, args)), opts["num_cpu_threads"], *cx.items())
     hit = _compiled.get(key)
     if hit is None:
         with driver_scope("cpu"):
-            ck = kern.warmup(*args, grid=grid, **cx, **LAUNCH)
+            ck = kern.warmup(*args, grid=grid, **cx, **opts)
             ck._init_handles()
         # every parameter in order, constexprs too (as jit.run passes
         # them): the constexprs' values, the arguments' slots
@@ -514,6 +515,13 @@ def _rms(X, W, eps, Y, N: tl.constexpr):
         )
 
 
+@triton.jit
+def _round_bf16(X, n, BN: tl.constexpr):
+    i = tl.program_id(0) * BN + tl.arange(0, BN)
+    x = tl.load(X + i, mask=i < n)
+    tl.store(X + i, _bf2f(_f2bf(x)), mask=i < n)
+
+
 # ---- launchers (hostops.py's interface) ------------------------------------
 
 _tiles = {}
@@ -651,3 +659,297 @@ def rms(x, w, eps):
     y = np.empty_like(x)
     launch(_rms, (x.size // n,), Ptr(x), Ptr(_f32(w)), eps, Ptr(y), N=n)
     return y
+
+
+def round_bf16(x):
+    """x float32 (C order), rounded to bf16 in place; returns x."""
+    assert x.dtype == np.float32 and x.flags.c_contiguous
+    if x.size:
+        launch(_round_bf16, (-(-x.size // 4096),), Ptr(x), x.size, BN=4096)
+    return x
+
+
+# ---- a MoE layer's experts (hostops.c's *_n jobs) ---------------------------
+
+
+@triton.jit
+def _vexp(x):
+    """hostops.c vexp: e^x by Cody-Waite reduction and a degree-6 Taylor
+    polynomial, its f32 constants as the C source rounds them."""
+    x = tl.where(x < -87.0, -87.0, tl.where(x > 88.0, 88.0, x))
+    n = _rint(x * 1.4426950216293335)
+    r = x - n * 0.693145751953125
+    r = r - n * 1.428606765330187e-06
+    p = 0.0013888889225199819 * r + 0.008333333767950535
+    p = p * r + 0.0416666679084301
+    p = p * r + 0.1666666716337204
+    p = p * r + 0.5
+    p = p * r + 1.0
+    p = p * r + 1.0
+    return p * ((n.to(tl.int32) + 127) << 23).to(tl.float32, bitcast=True)
+
+
+@triton.jit
+def _job_item(IJ, IRS, DOFF, DR, DK, KS: tl.constexpr, TM: tl.constexpr, TK: tl.constexpr):  # fmt: skip
+    """Program p's job, its rows (8 from rb * 8) and the byte offsets of their
+    groups' records in the job's K step s (tiles_bfp's layout)."""
+    p = tl.program_id(0)
+    j = tl.load(IJ + p)
+    rs = tl.load(IRS + p)
+    rb, s = rs // KS, rs % KS
+    ty, b = rb // (TM // 8), rb % (TM // 8)
+    tile = 72 * (TM // 8) * (TK // 8)
+    off = (
+        tl.load(DOFF + j)
+        + (ty * tl.load(DR + j) + s * tl.load(DK + j)) * tile
+        + 72 * (b % 2)
+        + 144 * (b // 2) * (TK // 8)
+        + 9 * tl.arange(0, 8)
+    )
+    return j, rb * 8 + tl.arange(0, 8), s, off
+
+
+@triton.jit
+def _tile_a_rows_n(X, ldx, ROWS, R0, T, IJ, IRS, D, DOFF, DR, DK, KS: tl.constexpr, TM: tl.constexpr, TK: tl.constexpr):  # fmt: skip
+    # one program: 8 rows of a job by one K step (hostops.c tile_a_rows_rs)
+    j, r, s, off = _job_item(IJ, IRS, DOFF, DR, DK, KS, TM, TK)
+    live = (r < tl.load(T + j))[None, :]
+    xr = tl.load(ROWS + tl.load(R0 + j) + r, mask=r < tl.load(T + j), other=0)
+    c = tl.arange(0, 8)[:, None]
+    for kb in range(TK // 8):
+        v = tl.load(X + xr[None, :] * ldx + s * TK + kb * 8 + c, mask=live, other=0.0)
+        bits = tl.where(live, _f2bf(v).to(tl.int32), 0)
+        _store_bfp(D, off + 144 * kb, bits, None)
+
+
+@triton.jit
+def _glu_tile_a_n(C, COFF, ldc, T, IJ, IRS, D, DOFF, DR, DK, KS: tl.constexpr, TM: tl.constexpr, TK: tl.constexpr):  # fmt: skip
+    # one program: 8 rows of a job by one K step (hostops.c glu_tile_a_rs):
+    # bf16(u * SiLU(g)), u and g in turns of TK columns of the job's rows
+    j, r, s, off = _job_item(IJ, IRS, DOFF, DR, DK, KS, TM, TK)
+    live = (r < tl.load(T + j))[None, :]
+    rr = tl.where(r < tl.load(T + j), r, 0)
+    cj = (C + tl.load(COFF + j)).to(tl.pointer_type(tl.uint16))
+    i = tl.arange(0, 8)[:, None]
+    for kb in range(TK // 8):
+        up = cj + rr[None, :] * ldc + 2 * s * TK + kb * 8 + i
+        gv = _bf2f(tl.load(up + TK))
+        sg = tl.div_rn(1.0, 1.0 + _vexp(-gv))
+        y = _bf2f(tl.load(up)) * gv * sg
+        bits = tl.where(live, _f2bf(y).to(tl.int32), 0)
+        _store_bfp(D, off + 144 * kb, bits, None)
+
+
+@triton.jit
+def _scatter_add_rows_n(O, ldo, Y, B, ROW, E0, EY, EW, N: tl.constexpr, CH: tl.constexpr):  # fmt: skip
+    # one program: an output row, its entries (y row, weight) in job order:
+    # o += w (y + b), each sum in the order of hostops.c's jobs in turn
+    p = tl.program_id(0)
+    row = tl.load(ROW + p)
+    e0 = tl.load(E0 + p)
+    e1 = tl.load(E0 + p + 1)
+    for j0 in range(0, N, CH):
+        col = j0 + tl.arange(0, CH)
+        m = col < N
+        o = tl.load(O + row * ldo + col, mask=m)
+        b = tl.load(B + col, mask=m)
+        for e in range(e0, e1):
+            yp = (Y + tl.load(EY + e)).to(tl.pointer_type(tl.uint16))
+            o = o + tl.load(EW + e) * (_bf2f(tl.load(yp + col, mask=m)) + b)
+        tl.store(O + row * ldo + col, o, mask=m)
+
+
+def _bytes_at(arrs):
+    """A uint8 pointer at the lowest of arrs' addresses, and each one's byte
+    offset from it: buffers of several jobs as one pointer argument."""
+    adr = np.asarray([a.ctypes.data for a in arrs], np.int64)
+    base = Ptr(np.empty(0, np.uint8))
+    base.p = int(adr.min())
+    return base, adr - adr.min()
+
+
+def _jobs_dst(dsts):
+    """bfp16 A views' pointer, byte offsets and tile strides (tiles_bfp)."""
+    for d in dsts:
+        assert d.ndim == 3 and d.strides[2] == 1, d.strides
+    base, off = _bytes_at(dsts)
+    dr = np.asarray([d.strides[0] // d.shape[2] for d in dsts], np.int64)
+    dk = np.asarray([d.strides[1] // d.shape[2] for d in dsts], np.int64)
+    return base, off, dr, dk
+
+
+def _items(t, ks):
+    """Every job's items (8 rows by one K step): their job and index."""
+    nit = (np.asarray(t, np.int64) + 7) // 8 * ks
+    ij = np.repeat(np.arange(len(nit), dtype=np.int32), nit)
+    start = np.concatenate([[0], np.cumsum(nit)[:-1]])
+    irs = (np.arange(int(nit.sum())) - np.repeat(start, nit)).astype(np.int32)
+    return ij, irs
+
+
+def tile_a_rows_n(x, jobs, tm, tk):
+    """hostops.tile_a_rows_n: x[rows] into dst, the GEMM's A, for each (rows,
+    dst) of jobs; x float32 [*, K] (C order), dst bfp16 A views."""
+    if not jobs:
+        return
+    x = _f32(x)
+    rows = [np.asarray(r, np.int64) for r, _ in jobs]
+    t = np.asarray([len(r) for r in rows], np.int32)
+    r0 = np.concatenate([[0], np.cumsum(t[:-1], dtype=np.int64)])
+    allr = np.ascontiguousarray(np.concatenate(rows), np.int64)
+    d, doff, dr, dk = _jobs_dst([d for _, d in jobs])
+    ks = x.shape[1] // tk
+    ij, irs = _items(t, ks)
+    if ij.size:
+        launch(_tile_a_rows_n, (ij.size,), Ptr(x), x.shape[1], Ptr(allr), Ptr(r0),
+            Ptr(t), Ptr(ij), Ptr(irs), d, Ptr(doff), Ptr(dr), Ptr(dk), KS=ks, TM=tm,
+            TK=tk)  # fmt: skip
+
+
+def glu_tile_a_n(jobs, n, tm, tk):
+    """hostops.glu_tile_a_n: bf16(u * SiLU(g)) of c's first t rows into dst,
+    the GEMM's A (K = n), for each (c, t, dst) of jobs; c bf16 [*, ldc] (rows
+    C order, the same ldc) holds u and g in turns of tk columns."""
+    if not jobs:
+        return
+    ldc = jobs[0][0].shape[1]
+    assert all(c.shape[1] == ldc and c.strides[1] == 2 for c, _, _ in jobs)
+    assert all(c.strides[0] == 2 * ldc for c, _, _ in jobs)
+    cb, coff = _bytes_at([c for c, _, _ in jobs])
+    t = np.asarray([t for _, t, _ in jobs], np.int32)
+    d, doff, dr, dk = _jobs_dst([d for _, _, d in jobs])
+    ks = n // tk
+    ij, irs = _items(t, ks)
+    if ij.size:
+        launch(_glu_tile_a_n, (ij.size,), cb, Ptr(coff), ldc, Ptr(t), Ptr(ij),
+            Ptr(irs), d, Ptr(doff), Ptr(dr), Ptr(dk), KS=ks, TM=tm, TK=tk)  # fmt: skip
+
+
+def scatter_add_rows_n(out, jobs, b, n):
+    """hostops.scatter_add_rows_n: out[rows[i]] += w[i] (y[i] + b) for each
+    (y, rows, w) of jobs in turn; out float32 [*, ldo] (C order), y bf16 [t,
+    ldy] (rows C order). A job's rows are distinct; jobs may share rows, whose
+    sums then go in job order."""
+    if not jobs:
+        return
+    assert out.dtype == np.float32 and out.flags.c_contiguous
+    assert all(y.strides[1] == 2 for y, _, _ in jobs)
+    yb, yoff = _bytes_at([y for y, _, _ in jobs])
+    rows = np.concatenate([np.asarray(r, np.int64) for _, r, _ in jobs])
+    ey = np.concatenate(
+        [o + np.arange(len(r), dtype=np.int64) * y.strides[0]
+         for o, (y, r, _) in zip(yoff, jobs)]
+    )  # fmt: skip
+    ew = np.concatenate([np.asarray(w, np.float32) for _, _, w in jobs])
+    # the entries by output row, each row's in job order
+    o = np.argsort(rows, kind="stable")
+    urow, start = np.unique(rows[o], return_index=True)
+    e0 = np.append(start, rows.size).astype(np.int64)
+    if urow.size:
+        launch(_scatter_add_rows_n, (urow.size,), Ptr(out), out.shape[1], yb,
+            Ptr(_f32(b)), Ptr(urow), Ptr(e0), Ptr(np.ascontiguousarray(ey[o])),
+            Ptr(np.ascontiguousarray(ew[o])), N=n, CH=min(512, triton.next_power_of_2(n)))  # fmt: skip
+
+
+def q4k_as_q4(blocks):
+    """Q4_K blocks [rows / 32, K / 256, 4736] as the bundle stores them -> the
+    int4 GEMM's (q, scale, mn) of `packing.pack_q4`: nibbles q [rows, K] and,
+    per row and 32 columns, w = scale q + mn. A block is 32 rows x 256
+    columns: its 6-bit scales then mins [8 groups][32 rows] (bytes), the
+    nibbles (column c's byte c 16 + row / 2, the low nibble the even row),
+    then d and dmin [32 rows] (bf16). scale and mn are d (dmin) times the
+    group's scale (min), rounded once to bf16, as mlir-air's Q4_K prefill
+    packets hold them (hostops.c q4k_prefill); their dequantization is then
+    the int4 packets'."""
+    import numpy as np
+    from ml_dtypes import bfloat16
+
+    b = np.ascontiguousarray(blocks, np.uint8)
+    nbr, ncb, bb = b.shape
+    assert bb == 4736, b.shape
+    qb = b[..., 512:4608].reshape(nbr, ncb, 256, 16)
+    # [rows block, column block, column, row]
+    q = np.stack([qb & 15, qb >> 4], axis=-1).reshape(nbr, ncb, 256, 32)
+    q = q.transpose(0, 3, 1, 2).reshape(nbr * 32, ncb * 256)
+    d = b[..., 4608:4736].copy().view(np.uint16)
+    df = (d[..., :32].astype(np.uint32) << 16).view(np.float32)
+    mf = (d[..., 32:].astype(np.uint32) << 16).view(np.float32)
+    sb = b[..., :256].reshape(nbr, ncb, 8, 32).astype(np.float32)
+    mb = b[..., 256:512].reshape(nbr, ncb, 8, 32).astype(np.float32)
+    # [rows block, column block, group, row] -> [rows, K / 32]
+    sc = (sb * df[:, :, None, :]).astype(bfloat16).astype(np.float32)
+    mn = (mb * mf[:, :, None, :]).astype(bfloat16).astype(np.float32)
+    sc = sc.transpose(0, 3, 1, 2).reshape(nbr * 32, ncb * 8)
+    mn = mn.transpose(0, 3, 1, 2).reshape(nbr * 32, ncb * 8)
+    return q.astype(np.uint8), sc, mn
+
+
+@triton.jit
+def _q4k_packets(S, ROWB, nrb, D, nt, KS: tl.constexpr, KV: tl.constexpr, NCB: tl.constexpr):  # fmt: skip
+    # one program: packet (matrix m, row tile, K step ks) of 64 rows by 128
+    # columns from the Q4_K blocks of its two 32-row blocks (byte offsets in
+    # ROWB, -1 for padding rows); K steps from KV on are padding
+    p = tl.program_id(0)
+    m = p // (nt * KS)
+    ti = p % (nt * KS) // KS
+    ks = p % KS
+    out = D + p.to(tl.int64) * 5120
+    cb = ks // 2
+    # nibbles: byte o holds q[n, k] (low) and q[n, k + 1], n = nb 8 + nn,
+    # k = kb 8 + 2 kp (pack_q4's [nb][kb][nn][kk / 2])
+    o = tl.arange(0, 4096)
+    n = o // 512 * 8 + o // 4 % 8
+    k = (ks % 2) * 128 + o // 32 % 16 * 8 + o % 4 * 2
+    rb = tl.load(ROWB + m * nrb + ti * 2 + n // 32)
+    live = (rb >= 0) & (ks < KV)
+    src = S + rb + cb * 4736 + 512 + k * 16 + n % 32 // 2
+    sh = n % 2 * 4
+    q0 = (tl.load(src, mask=live, other=0).to(tl.int32) >> sh) & 15
+    q1 = (tl.load(src + 16, mask=live, other=0).to(tl.int32) >> sh) & 15
+    tl.store(out + o, (q0 | (q1 << 4)).to(tl.uint8))
+    # scales then mins [4 groups of 32 columns][64 rows]: bf16(byte d)
+    i = tl.arange(0, 256)
+    c = i % 64
+    rb = tl.load(ROWB + m * nrb + ti * 2 + c // 32)
+    live = (rb >= 0) & (ks < KV)
+    blk = S + rb + cb * 4736
+    gi = (ks % 2) * 4 + i // 64
+    sb = tl.load(blk + gi * 32 + c % 32, mask=live, other=0).to(tl.float32)
+    mb = tl.load(blk + 256 + gi * 32 + c % 32, mask=live, other=0).to(tl.float32)
+    d = _bf2f(
+        tl.load(
+            (blk + 4608).to(tl.pointer_type(tl.uint16)) + c % 32, mask=live, other=0
+        )
+    )
+    dm = _bf2f(
+        tl.load(
+            (blk + 4672).to(tl.pointer_type(tl.uint16)) + c % 32, mask=live, other=0
+        )
+    )
+    o16 = (out + 4096).to(tl.pointer_type(tl.uint16))
+    tl.store(o16 + i, tl.where(live, _f2bf(sb * d), 0))
+    tl.store(o16 + 256 + i, tl.where(live, _f2bf(mb * dm), 0))
+
+
+def q4k_packets(blocks, rows, k, out):
+    """Q4_K matrices as the int4 GEMM's packets (`packing.pack_q4` of
+    `q4k_as_q4`'s q, scale, mn), straight from the bundle's blocks: blocks, a
+    list of Q4_K arrays [row blocks, K / 256, 4736] (C order); rows int64 [m,
+    npd / 32, 2], per 32 output rows of each of m matrices (array, row block)
+    of blocks, or (-1, -1) for zero (padding) rows; out uint8 [m, npd / 64,
+    KS, 5120], K steps past k zero."""
+    blocks = [np.ascontiguousarray(b, np.uint8) for b in blocks]
+    ncb = k // 256
+    assert all(b.shape[1:] == (ncb, 4736) for b in blocks), [b.shape for b in blocks]
+    m, nrb, _ = rows.shape
+    ks = out.shape[2]
+    assert out.shape == (m, nrb // 2, ks, 5120) and out.flags.c_contiguous
+    base, off = _bytes_at(blocks)
+    rb = np.where(
+        rows[..., 0] >= 0,
+        off[rows[..., 0]] + rows[..., 1].astype(np.int64) * (ncb * 4736),
+        -1,
+    ).astype(np.int64)
+    launch(_q4k_packets, (out.size // 5120,), base, Ptr(np.ascontiguousarray(rb)),
+        nrb, Ptr(out), nrb // 2, KS=ks, KV=k // 128, NCB=ncb)  # fmt: skip
+    return out
