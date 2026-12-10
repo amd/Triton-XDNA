@@ -168,6 +168,18 @@ def run_problem(stem, verbose=False):
         vacuous = gate.degenerate_passes(ref_out, atol, rtol)
         constrained = gate.constrained_fraction(ref_out, atol, rtol)
         f64_ref = True
+    underflow = False
+    if not f64_ref and constrained < gate.MIN_CONSTRAINED:
+        # A mostly-underflowed output: grade against f64 at the format's
+        # resolution rather than at an atol scaled to the output's maximum.
+        alt = gate.f64_reference(ref_model, inputs, ref_out.numel())
+        if alt is not None and gate.mostly_underflow(alt):
+            ref_out = alt.float()
+            atol, rtol, tol_note = gate.derive_tolerance_underflow(rtol)
+            vacuous = gate.degenerate_passes(ref_out, atol, rtol)
+            constrained = gate.constrained_fraction_underflow(alt, atol, rtol)
+            f64_ref = underflow = True
+        del alt
 
     benchmark.select_npu_backend()
     gate.install_dispatch_counter()
@@ -288,12 +300,20 @@ def run_problem(stem, verbose=False):
             "dispatches": n_disp,
         }
 
+    if underflow:
+        status = "correct-underflow"
+        graded = "graded against f64, the output is mostly below the f32 min normal; "
+    elif f64_ref:
+        status = "correct-f64ref"
+        graded = "graded against f64, the f32 reference is unsound; "
+    else:
+        status, graded = "correct", ""
     return {
         "stem": stem,
-        "status": "correct-f64ref" if f64_ref else "correct",
+        "status": status,
         "runtime_ms": f"{avg*1e3:.4f}",
         "detail": (
-            ("graded against f64, the f32 reference is unsound; " if f64_ref else "")
+            graded
             + f"min={mn*1e3:.4f}ms disp={n_disp} con={constrained*100:.1f}% tol={tol_note}"
         ),
         "atol": atol,

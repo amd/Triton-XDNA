@@ -224,6 +224,53 @@ def derive_tolerance_f64(ref64):
     return atol, rtol, f"dtype/f64 (bf16 roundoff x{HEADROOM:g})"
 
 
+# Smallest normal f32. bf16 shares the f32 exponent range, so this is also the
+# smallest normal bf16: below it a kernel may flush to zero.
+F32_TINY = torch.finfo(torch.float32).tiny
+
+
+def mostly_underflow(ref64):
+    """True if all but MIN_CONSTRAINED of the f64 reference is below F32_TINY.
+
+    Such an output is mostly zero in any f32 or bf16 computation (a cumprod of
+    [0, 1) draws), so an atol scaled to the output's maximum constrains almost
+    nothing.
+    """
+    f = ref64.reshape(-1)
+    n = f.numel()
+    small = sum(int((f[s].abs() < F32_TINY).sum()) for s in _slices(n))
+    return n > 0 and small >= (1.0 - MIN_CONSTRAINED) * n
+
+
+def derive_tolerance_underflow(rtol):
+    """Tolerance for a mostly-underflowed output graded against f64.
+
+    The atol is the format's resolution: a value below F32_TINY may flush to
+    zero. The rtol is the one derived from the bf16 twin.
+    """
+    return (
+        F32_TINY,
+        rtol,
+        f"underflow/f64 (atol = f32 min normal, rtol {rtol:.3e} derived)",
+    )
+
+
+def constrained_fraction_underflow(ref64, atol, rtol):
+    """``constrained_fraction`` at an atol of F32_TINY.
+
+    An element whose f64 value is below atol is constrained too: the output
+    there must be within ``atol + rtol * |ref| < 2 * F32_TINY`` of it, so any
+    value above twice the smallest normal fails.
+    """
+    f = ref64.float().reshape(-1)
+    n = f.numel()
+    hits = 0
+    for s in _slices(n):
+        r = f[s].abs()
+        hits += int(((r > atol + rtol * r) | (r < atol)).sum())
+    return hits / n if n else 0.0
+
+
 def reference_soundness(ref_model, inputs, ref_out, atol, rtol):
     """Check the f32 reference against an f64 recomputation. Returns ``(ok, detail)``.
 
