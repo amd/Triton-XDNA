@@ -18,8 +18,6 @@ import time
 import traceback
 from pathlib import Path
 
-# Allow non-power-of-two block shapes. Must be set before anything compiles.
-os.environ.setdefault("TRITON_ALLOW_NON_POW2", "1")
 
 import numpy as np
 import torch
@@ -106,8 +104,30 @@ def _draw(prob, init_inputs, seed):
     return ref_model, inputs, ref_out
 
 
-def run_problem(stem, verbose=False):
-    """Returns a dict: {stem, status, runtime_ms, detail, ...gate fields}."""
+# Statuses that grade a problem correct (README: Correctness gate).
+CORRECT = ("correct", "correct-f64ref", "correct-underflow")
+
+# TSV columns, in order.
+COLUMNS = (
+    "stem",
+    "status",
+    "runtime_ms",
+    "dispatches",
+    "atol",
+    "rtol",
+    "constrained",
+    "kb_bf16",
+    "detail",
+)
+
+
+def run_problem(stem, verbose=False, seeds=SEEDS, timed=True):
+    """Returns a dict: {stem, status, runtime_ms, detail, ...gate fields}.
+
+    `seeds` are the input draws graded; `timed=False` skips the timing.
+    ``kb_bf16`` is KernelBench's own bf16 verdict over the same draws
+    (gate.kernelbench_bf16): pass, fail, or n/a.
+    """
     prob_path = _stem_to_problem(stem)
     if prob_path is None:
         return {
@@ -121,7 +141,7 @@ def run_problem(stem, verbose=False):
     try:
         prob = _load_module(prob_path, f"kb_{stem}")
         init_inputs = prob.get_init_inputs()
-        ref_model, inputs, ref_out = _draw(prob, init_inputs, SEEDS[0])
+        ref_model, inputs, ref_out = _draw(prob, init_inputs, seeds[0])
     except Exception as e:
         return {
             "stem": stem,
@@ -152,7 +172,7 @@ def run_problem(stem, verbose=False):
         del ref_out
         alt = gate.f64_reference(ref_model, inputs, n_out)
         if alt is None:
-            ref_model, inputs, ref_out = _draw(prob, init_inputs, SEEDS[0])
+            ref_model, inputs, ref_out = _draw(prob, init_inputs, seeds[0])
             return {
                 "stem": stem,
                 "status": "ref-unsound",
@@ -201,9 +221,10 @@ def run_problem(stem, verbose=False):
     # Replay several draws against the one compiled solution.
     gate.reset_dispatches()
     sol_inputs = None
-    for seed in SEEDS:
+    kb = []
+    for seed in seeds:
         try:
-            if seed != SEEDS[0]:
+            if seed != seeds[0]:
                 ref_model, inputs, ref_out = _draw(prob, init_inputs, seed)
                 if f64_ref:
                     alt = gate.f64_reference(ref_model, inputs, ref_out.numel())
@@ -236,6 +257,7 @@ def run_problem(stem, verbose=False):
                 "atol": atol,
                 "rtol": rtol,
             }
+        kb.append(gate.kernelbench_bf16(ref_model, inputs, out))
         ok, why = gate.compare(out, ref_out, atol, rtol)
         if not ok:
             return {
@@ -250,6 +272,7 @@ def run_problem(stem, verbose=False):
             }
         del out
 
+    kb_bf16 = "n/a" if None in kb else "pass" if all(kb) else "fail"
     n_disp = gate.dispatches()
     if n_disp == 0:
         return {
@@ -288,7 +311,7 @@ def run_problem(stem, verbose=False):
         }
 
     try:
-        avg, mn = _timed(lambda: new_model(*sol_inputs))
+        avg, mn = _timed(lambda: new_model(*sol_inputs)) if timed else (None, None)
     except Exception as e:
         return {
             "stem": stem,
@@ -308,13 +331,14 @@ def run_problem(stem, verbose=False):
         graded = "graded against f64, the f32 reference is unsound; "
     else:
         status, graded = "correct", ""
+    timing = f"min={mn*1e3:.4f}ms " if timed else ""
     return {
         "stem": stem,
         "status": status,
-        "runtime_ms": f"{avg*1e3:.4f}",
+        "runtime_ms": f"{avg*1e3:.4f}" if timed else "",
+        "kb_bf16": kb_bf16,
         "detail": (
-            graded
-            + f"min={mn*1e3:.4f}ms disp={n_disp} con={constrained*100:.1f}% tol={tol_note}"
+            graded + timing + f"disp={n_disp} con={constrained*100:.1f}% tol={tol_note}"
         ),
         "atol": atol,
         "rtol": rtol,
@@ -343,9 +367,7 @@ def main():
         fresh = not Path(args.tsv).exists()
         tsv = open(args.tsv, "a", buffering=1)
         if fresh:
-            tsv.write(
-                "stem\tstatus\truntime_ms\tdispatches\tatol\trtol\tconstrained\tdetail\n"
-            )
+            tsv.write("\t".join(COLUMNS) + "\n")
 
     results = []
     for stem in stems:
@@ -353,36 +375,21 @@ def main():
         results.append(r)
         print(
             f"[{r['status']:>14}] {r['stem']:<45} "
-            f"{r['runtime_ms']:>10}  {r['detail']}",
+            f"{r['runtime_ms']:>10}  kb_bf16={r.get('kb_bf16', '')}  {r['detail']}",
             flush=True,
         )
         if tsv:
-            tsv.write(
-                "\t".join(
-                    str(r.get(k, ""))
-                    for k in (
-                        "stem",
-                        "status",
-                        "runtime_ms",
-                        "dispatches",
-                        "atol",
-                        "rtol",
-                        "constrained",
-                        "detail",
-                    )
-                )
-                + "\n"
-            )
+            tsv.write("\t".join(str(r.get(k, "")) for k in COLUMNS) + "\n")
     if tsv:
         tsv.close()
 
     by_status = {}
     for r in results:
         by_status.setdefault(r["status"], []).append(r["stem"])
-    n_correct = len(by_status.get("correct", []))
+    n_correct = sum(len(by_status.get(c, [])) for c in CORRECT)
     print(f"\n{n_correct}/{len(results)} correct")
     for status in sorted(by_status):
-        if status != "correct":
+        if status not in CORRECT:
             print(f"  {status:>14}: {len(by_status[status])}")
 
 

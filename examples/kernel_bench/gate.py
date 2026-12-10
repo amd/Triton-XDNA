@@ -100,6 +100,15 @@ def _max_abs(t):
     return max((float(f[s].abs().max()) for s in _slices(n)), default=0.0)
 
 
+def bf16_twin(ref_model, inputs):
+    """The reference Model run in bf16 on bf16 inputs. Raises when an op has
+    no CPU bf16 kernel."""
+    bf_model = copy.deepcopy(ref_model).to(torch.bfloat16)
+    bf_inputs = [_to_bf16(x) for x in inputs]
+    with torch.no_grad():
+        return bf_model(*bf_inputs)
+
+
 def derive_tolerance(ref_model, inputs, ref_out):
     """Return ``(atol, rtol, note)`` from the operator's bf16 noise floor on the host."""
     # Integer outputs (indices) must match exactly.
@@ -107,11 +116,7 @@ def derive_tolerance(ref_model, inputs, ref_out):
         return 0.0, 0.0, "exact (integer output)"
 
     try:
-        bf_model = copy.deepcopy(ref_model).to(torch.bfloat16)
-        bf_inputs = [_to_bf16(x) for x in inputs]
-        with torch.no_grad():
-            bf_out = bf_model(*bf_inputs)
-        del bf_model, bf_inputs
+        bf_out = bf16_twin(ref_model, inputs)
     except Exception as e:  # no CPU bf16 kernel for this op
         return FLAT_ATOL, FLAT_RTOL, f"flat (bf16 twin failed: {type(e).__name__})"
 
@@ -161,6 +166,23 @@ def derive_tolerance(ref_model, inputs, ref_out):
         rtol = RTOL_CAP
         note += f" [rtol capped at {RTOL_CAP}]"
     return atol, rtol, note
+
+
+# KernelBench's own check in bf16 (src/kernelbench/eval.py at 423217d9): the
+# reference Model and its inputs cast to bf16, then allclose at this atol and
+# rtol. Reported beside the gate above, which grades against the f32 reference.
+KB_BF16_TOL = 1e-2
+
+
+def kernelbench_bf16(ref_model, inputs, out):
+    """KernelBench's bf16 verdict on `out`: True, False, or None when the
+    reference has no CPU bf16 kernel."""
+    try:
+        bf_out = bf16_twin(ref_model, inputs)
+    except Exception:
+        return None
+    ok, _ = compare(out, bf_out, KB_BF16_TOL, KB_BF16_TOL)
+    return ok
 
 
 # Degenerate baselines

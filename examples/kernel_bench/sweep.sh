@@ -24,7 +24,8 @@ fi
 if [[ -s "$OUT" ]]; then
     echo "resuming: $(($(wc -l < "$OUT") - 1)) problems already recorded in $OUT"
 else
-    printf 'stem\tstatus\truntime_ms\tdispatches\tatol\trtol\tconstrained\tdetail\n' > "$OUT"
+    # Same columns as run_kbench.COLUMNS.
+    printf 'stem\tstatus\truntime_ms\tdispatches\tatol\trtol\tconstrained\tkb_bf16\tdetail\n' > "$OUT"
 fi
 
 for p in "${PROBLEMS[@]}"; do
@@ -36,9 +37,9 @@ for p in "${PROBLEMS[@]}"; do
     rc=$?
     if [[ -z "$line" ]]; then
         if [[ $rc -eq 124 ]]; then
-            line=$(printf '%s\ttimeout\t\t\t\t\t\texceeded %ss' "$p" "$TMO")
+            line=$(printf '%s\ttimeout\t\t\t\t\t\t\texceeded %ss' "$p" "$TMO")
         else
-            line=$(printf '%s\tharness-crash\t\t\t\t\t\tno result row (rc=%s)' "$p" "$rc")
+            line=$(printf '%s\tharness-crash\t\t\t\t\t\t\tno result row (rc=%s)' "$p" "$rc")
         fi
     fi
     printf '%s\n' "$line" >> "$OUT"

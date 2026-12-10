@@ -26,6 +26,7 @@ TSV="$WORK/kernel_bench.tsv"
 rm -f "$TSV"
 "$HERE/sweep.sh" "$TSV" 900
 
+# The statuses of run_kbench.CORRECT.
 # correct-f64ref: graded against f64 because the f32 reference is unsound.
 # correct-underflow: graded against f64 because the output is mostly below the
 # f32 min normal. Both are full gates (gate.py); anything else fails.
