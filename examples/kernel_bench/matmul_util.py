@@ -17,7 +17,13 @@ import triton.language as tl
 from triton.backends.amd_triton_npu.config import set_config
 
 sys.path.append(str(Path(__file__).resolve().parent))
-from npu_util import CachedKernel, run_overlapped, reserve_slot
+from npu_util import (
+    CachedKernel,
+    run_overlapped,
+    reserve_slot,
+    release_on_error,
+    on_slot,
+)
 
 MM_TRANSFORM = str(Path(__file__).resolve().parent / "solutions" / "_matmul_bf16.mlir")
 BM = 256
@@ -202,22 +208,21 @@ class MatmulNPU(torch.nn.Module):
         def job(i):
             mod = self._ck.module(_mm, grid, **kw)
             slot = reserve_slot(mod)
-            if slot is None:
-                bi = torch.empty((Kp, g * Np), dtype=torch.bfloat16)
-            else:
-                bi = torch.frombuffer(
-                    mod.slot_buffer(slot, 1, Kp * g * Np * 2), dtype=torch.bfloat16
-                ).view(Kp, g * Np)
-            bv = bi.view(Kp, g, Np)
-            for j in range(g):
-                bv[:K, j, :N] = x[i + j]
-            bv[K:] = 0
-            bv[:K, :, N:] = 0
-            ct = torch.empty((RM, g * Np), dtype=torch.float32)
+            with release_on_error(mod, slot):
+                if slot is None:
+                    bi = torch.empty((Kp, g * Np), dtype=torch.bfloat16)
+                else:
+                    bi = torch.frombuffer(
+                        mod.slot_buffer(slot, 1, Kp * g * Np * 2), dtype=torch.bfloat16
+                    ).view(Kp, g * Np)
+                bv = bi.view(Kp, g, Np)
+                for j in range(g):
+                    bv[:K, j, :N] = x[i + j]
+                bv[K:] = 0
+                bv[:K, :, N:] = 0
+                ct = torch.empty((RM, g * Np), dtype=torch.float32)
 
             def launch():
-                if slot is not None:
-                    mod.use_slot(slot)
                 self._ck(
                     _mm,
                     grid,
@@ -237,7 +242,7 @@ class MatmulNPU(torch.nn.Module):
                 )
                 out[i : i + g] = ct[0].view(g, Np)[:, :N]
 
-            return launch
+            return on_slot(mod, slot, launch)
 
         if self._ck.module(_mm, grid, **kw) is None:
             job(0)()
@@ -265,18 +270,18 @@ class MatmulNPU(torch.nn.Module):
             src = A[m0 : m0 + band, i * kchunk : (i + 1) * kchunk]
             mod = self._ck.module(_mm, grid, **kw)
             slot = reserve_slot(mod)
-            if slot is None:
-                a = src.to(torch.bfloat16).contiguous()
-            else:
-                a = torch.frombuffer(
-                    mod.slot_buffer(slot, 0, band * kchunk * 2), dtype=torch.bfloat16
-                ).view(band, kchunk)
-                a.copy_(src)
-            bi, c = b[i * kchunk : (i + 1) * kchunk], parts[i, m0 : m0 + band]
+            with release_on_error(mod, slot):
+                if slot is None:
+                    a = src.to(torch.bfloat16).contiguous()
+                else:
+                    a = torch.frombuffer(
+                        mod.slot_buffer(slot, 0, band * kchunk * 2),
+                        dtype=torch.bfloat16,
+                    ).view(band, kchunk)
+                    a.copy_(src)
+                bi, c = b[i * kchunk : (i + 1) * kchunk], parts[i, m0 : m0 + band]
 
             def launch():
-                if slot is not None:
-                    mod.use_slot(slot)
                 self._ck(
                     _mm,
                     grid,
@@ -295,7 +300,7 @@ class MatmulNPU(torch.nn.Module):
                     **kw,
                 )
 
-            return launch
+            return on_slot(mod, slot, launch)
 
         pieces = [(m0, i) for m0 in range(0, M, band) for i in range(nc)]
         if self._ck.module(_mm, grid, **kw) is None:
@@ -328,18 +333,17 @@ class MatmulNPU(torch.nn.Module):
         def job(j):
             mod = self._ck.module(_mm, grid, **kw)
             slot = reserve_slot(mod)
-            if slot is None:
-                a = torch.empty((M, K), dtype=torch.bfloat16)
-            else:
-                a = torch.frombuffer(
-                    mod.slot_buffer(slot, 0, M * K * 2), dtype=torch.bfloat16
-                ).view(M, K)
-            fill(a, j)
-            c = out[j]
+            with release_on_error(mod, slot):
+                if slot is None:
+                    a = torch.empty((M, K), dtype=torch.bfloat16)
+                else:
+                    a = torch.frombuffer(
+                        mod.slot_buffer(slot, 0, M * K * 2), dtype=torch.bfloat16
+                    ).view(M, K)
+                fill(a, j)
+                c = out[j]
 
             def launch():
-                if slot is not None:
-                    mod.use_slot(slot)
                 self._ck(
                     _mm,
                     grid,
@@ -358,7 +362,7 @@ class MatmulNPU(torch.nn.Module):
                     **kw,
                 )
 
-            return launch
+            return on_slot(mod, slot, launch)
 
         bands = list(range(nbands))
         if self._ck.module(_mm, grid, **kw) is None:

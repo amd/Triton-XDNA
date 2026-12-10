@@ -27,6 +27,8 @@ from npu_util import (
     scratch,
     run_overlapped,
     reserve_slot,
+    release_on_error,
+    on_slot,
     Batches,
     Fill,
     Repeat,
@@ -140,20 +142,19 @@ class ConvNPU(MatmulNPU):
             # Write the columns straight into a reserved slot's device buffer.
             mod = module(piece)
             slot = reserve_slot(mod)
-            if slot is None:
-                b = torch.empty((Kp, width), dtype=torch.bfloat16)
-            else:
-                b = torch.frombuffer(
-                    mod.slot_buffer(slot, 1, Kp * width * 2), dtype=torch.bfloat16
-                ).view(Kp, width)
-            b[K:] = 0
-            b[:K, cols:] = 0
-            fill(n, b[:K, :cols], l0, l1)
-            c = out[n] if direct else torch.empty((Mp, width), dtype=torch.float32)
+            with release_on_error(mod, slot):
+                if slot is None:
+                    b = torch.empty((Kp, width), dtype=torch.bfloat16)
+                else:
+                    b = torch.frombuffer(
+                        mod.slot_buffer(slot, 1, Kp * width * 2), dtype=torch.bfloat16
+                    ).view(Kp, width)
+                b[K:] = 0
+                b[:K, cols:] = 0
+                fill(n, b[:K, :cols], l0, l1)
+                c = out[n] if direct else torch.empty((Mp, width), dtype=torch.float32)
 
             def launch():
-                if slot is not None:
-                    mod.use_slot(slot)
                 self._ck(
                     _mm,
                     (Mp // PM, width // BN),
@@ -176,7 +177,7 @@ class ConvNPU(MatmulNPU):
                 if not direct:
                     out[n, :, l0:l1] = c[:, :cols]
 
-            return launch
+            return on_slot(mod, slot, launch)
 
         # Compiling is not thread-safe: the first launch of each width runs here.
         seen, rest = set(), []
@@ -202,22 +203,21 @@ class ConvNPU(MatmulNPU):
         def job(n):
             mod = self._ck.module(_mm, grid, **kw)
             slot = reserve_slot(mod)
-            if slot is None:
-                b = torch.empty((Kp, width), dtype=torch.bfloat16)
-            else:
-                b = torch.frombuffer(
-                    mod.slot_buffer(slot, 1, Kp * width * 2), dtype=torch.bfloat16
-                ).view(Kp, width)
-            bg = b.view(Kp, g, Lp)
-            bg[K:] = 0
-            bg[:K, :, L:] = 0
-            for j in range(g):
-                fill(n + j, bg[:K, j, :L], 0, L)
-            c = torch.empty((Mp, width), dtype=torch.float32)
+            with release_on_error(mod, slot):
+                if slot is None:
+                    b = torch.empty((Kp, width), dtype=torch.bfloat16)
+                else:
+                    b = torch.frombuffer(
+                        mod.slot_buffer(slot, 1, Kp * width * 2), dtype=torch.bfloat16
+                    ).view(Kp, width)
+                bg = b.view(Kp, g, Lp)
+                bg[K:] = 0
+                bg[:K, :, L:] = 0
+                for j in range(g):
+                    fill(n + j, bg[:K, j, :L], 0, L)
+                c = torch.empty((Mp, width), dtype=torch.float32)
 
             def launch():
-                if slot is not None:
-                    mod.use_slot(slot)
                 self._ck(
                     _mm,
                     grid,
@@ -239,7 +239,7 @@ class ConvNPU(MatmulNPU):
                     0, 1
                 )
 
-            return launch
+            return on_slot(mod, slot, launch)
 
         first = 0
         if self._ck.module(_mm, grid, **kw) is None:

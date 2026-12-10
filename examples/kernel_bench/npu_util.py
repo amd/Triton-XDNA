@@ -6,6 +6,7 @@ A kernel is compiled once for a fixed chunk and the flattened tensor is
 streamed through it; later launches reuse the compiled module.
 """
 
+import contextlib
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -104,6 +105,38 @@ def reserve_slot(mod):
         return mod.reserve()
     except RuntimeError:
         return None
+
+
+@contextlib.contextmanager
+def release_on_error(mod, slot):
+    """Give a reserved slot back if the block that fills it raises.
+
+    A slot that never reaches a launch would otherwise stay busy, and after
+    four of them every reserve() waits for good.
+    """
+    try:
+        yield
+    except BaseException:
+        if slot is not None:
+            mod.release_slot(slot)
+        raise
+
+
+def on_slot(mod, slot, launch):
+    """`launch` run on a reserved slot, which is given back if the launch fails
+    before the launcher takes it."""
+    if slot is None:
+        return launch
+
+    def run():
+        mod.use_slot(slot)
+        try:
+            launch()
+        except BaseException:
+            mod.release_slot(slot)
+            raise
+
+    return run
 
 
 # Workers for `run_overlapped`.
@@ -231,32 +264,32 @@ def chunked_apply(
             out = out_flat[base // out_div : (base + chunk) // out_div]
             mod = cached.module(kernel, grid, BLOCK_SIZE=block, **constexpr)
             slot = None if in_dtype is None else reserve_slot(mod)
-            if slot is None:
-                ins = [
-                    (
-                        _fill(t, torch.empty(chunk, dtype=in_dtype), sl)
-                        if hasattr(t, "fill")
-                        else t[sl] if in_dtype is None else t[sl].to(in_dtype)
+            with release_on_error(mod, slot):
+                if slot is None:
+                    ins = [
+                        (
+                            _fill(t, torch.empty(chunk, dtype=in_dtype), sl)
+                            if hasattr(t, "fill")
+                            else t[sl] if in_dtype is None else t[sl].to(in_dtype)
+                        )
+                        for t in in_flats
+                    ]
+                    return lambda: cached(
+                        kernel, grid, *ins, out, BLOCK_SIZE=block, **constexpr
                     )
-                    for t in in_flats
-                ]
-                return lambda: cached(
-                    kernel, grid, *ins, out, BLOCK_SIZE=block, **constexpr
-                )
-            # Cast straight into the device buffers of a reserved slot.
-            ins = []
-            for i, t in enumerate(in_flats):
-                buf = torch.frombuffer(
-                    mod.slot_buffer(slot, i, chunk * _itemsize(in_dtype)),
-                    dtype=in_dtype,
-                )
-                ins.append(_fill(t, buf, sl))
+                # Cast straight into the device buffers of a reserved slot.
+                ins = []
+                for i, t in enumerate(in_flats):
+                    buf = torch.frombuffer(
+                        mod.slot_buffer(slot, i, chunk * _itemsize(in_dtype)),
+                        dtype=in_dtype,
+                    )
+                    ins.append(_fill(t, buf, sl))
 
             def launch():
-                mod.use_slot(slot)
                 cached(kernel, grid, *ins, out, BLOCK_SIZE=block, **constexpr)
 
-            return launch
+            return on_slot(mod, slot, launch)
 
         run_overlapped(job(base) for base in range(0, n, chunk))
 

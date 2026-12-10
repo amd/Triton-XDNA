@@ -2104,14 +2104,19 @@ static char elf_kernel_name[256] = {{0}};
 struct Slot {{
     {' '.join(f'xrt::bo bo_{i}; long cap{i} = -1;' for i, ty in ptr_args)}
     bool busy = false;
+    // Handed to a launch by use_slot(); owner is the thread that may give it back.
+    bool handed = false;
+    std::thread::id owner;
 }};
+
+static constexpr int kSlots = 4;
 
 struct Session {{
     xrt::device device;
     xrt::elf elf;
     xrt::hw_context context;
     xrt::kernel kernel;
-    Slot slots[4];
+    Slot slots[kSlots];
     bool ready = false;
 }};
 
@@ -2154,6 +2159,13 @@ static int& pending_slot() {{
     return slot;
 }}
 
+// Under session_mutex: the calling thread hands `slot` to its next launch.
+static void hand_over_slot(int slot) {{
+    Slot& b = session().slots[slot];
+    b.handed = true;
+    b.owner = std::this_thread::get_id();
+}}
+
 static PyObject* py_reserve(PyObject* self, PyObject* args) {{
     Session& s = session();
     int idx = -1;
@@ -2165,9 +2177,11 @@ static PyObject* py_reserve(PyObject* self, PyObject* args) {{
                 for (auto& c : s.slots) if (!c.busy) return true;
                 return false;
             }});
-            for (int i = 0; i < (int)(sizeof(s.slots) / sizeof(s.slots[0])); i++)
+            for (int i = 0; i < kSlots; i++)
                 if (!s.slots[i].busy) {{ idx = i; break; }}
             s.slots[idx].busy = true;
+            s.slots[idx].handed = false;
+            s.slots[idx].owner = std::this_thread::get_id();
         }}
     }}
     Py_END_ALLOW_THREADS
@@ -2183,6 +2197,10 @@ static PyObject* py_slot_buffer(PyObject* self, PyObject* args) {{
     int slot, pos;
     long nbytes;
     if (!PyArg_ParseTuple(args, "iil", &slot, &pos, &nbytes)) return NULL;
+    if (slot < 0 || slot >= kSlots) {{
+        PyErr_SetString(PyExc_ValueError, "slot_buffer: no such slot");
+        return NULL;
+    }}
     Session& s = session();
     std::lock_guard<std::mutex> lock(session_mutex());
     Slot& b = s.slots[slot];
@@ -2201,7 +2219,38 @@ static PyObject* py_slot_buffer(PyObject* self, PyObject* args) {{
 static PyObject* py_use_slot(PyObject* self, PyObject* args) {{
     int slot;
     if (!PyArg_ParseTuple(args, "i", &slot)) return NULL;
+    if (slot < 0 || slot >= kSlots) {{
+        PyErr_SetString(PyExc_ValueError, "use_slot: no such slot");
+        return NULL;
+    }}
+    {{
+        std::lock_guard<std::mutex> lock(session_mutex());
+        hand_over_slot(slot);
+    }}
     pending_slot() = slot;
+    Py_RETURN_NONE;
+}}
+
+// Give back a slot this thread reserved, or handed to a launch that has not
+// taken it. A slot a launch has taken is returned by that launch; then, and
+// for a slot another thread now holds, this does nothing.
+static PyObject* py_release_slot(PyObject* self, PyObject* args) {{
+    int slot;
+    if (!PyArg_ParseTuple(args, "i", &slot)) return NULL;
+    if (slot < 0 || slot >= kSlots) Py_RETURN_NONE;
+    bool freed = false;
+    {{
+        std::lock_guard<std::mutex> lock(session_mutex());
+        Slot& b = session().slots[slot];
+        bool untaken = !b.handed || pending_slot() == slot;
+        if (b.busy && b.owner == std::this_thread::get_id() && untaken) {{
+            if (pending_slot() == slot) pending_slot() = -1;
+            b.busy = false;
+            b.handed = false;
+            freed = true;
+        }}
+    }}
+    if (freed) slot_cv().notify_all();
     Py_RETURN_NONE;
 }}
 
@@ -2242,17 +2291,27 @@ static PyObject* py_set_paths(PyObject* self, PyObject* args) {{
 
 // ELF-based XRT launch:
 static void _launch(std::string &err, int gridX, int gridY, int gridZ, {', '.join(f"long size{i}" for i, ty in ptr_args)}, {arg_decls}) {{
+  Session& s = session();
+  // Returns the slot on every way out, including a throw.
+  struct SlotReturn {{
+      Slot* slot = nullptr;
+      ~SlotReturn() {{
+          if (!slot) return;
+          {{
+              std::lock_guard<std::mutex> lock(session_mutex());
+              slot->busy = false;
+              slot->handed = false;
+          }}
+          slot_cv().notify_all();
+      }}
+  }} held;
+  // Take the slot this thread handed over first, so that a launch that fails
+  // before reaching the device, or has nothing to run, still gives it back.
+  if (pending_slot() >= 0) {{
+      held.slot = &s.slots[pending_slot()];
+      pending_slot() = -1;
+  }}
   if (gridX*gridY*gridZ > 0) {{
-    Session& s = session();
-    // Returns the slot on every way out, including a throw.
-    struct SlotReturn {{
-        Slot* slot = nullptr;
-        ~SlotReturn() {{
-            if (!slot) return;
-            {{ std::lock_guard<std::mutex> lock(session_mutex()); slot->busy = false; }}
-            slot_cv().notify_all();
-        }}
-    }} held;
     try {{
 
     int verbosity = {1 if npu_config.debug else 0};
@@ -2286,11 +2345,8 @@ static void _launch(std::string &err, int gridX, int gridY, int gridZ, {', '.joi
         s.ready = true;
     }}
 
-    // Take the slot this thread reserved, or wait for a free one.
-    if (pending_slot() >= 0) {{
-        held.slot = &s.slots[pending_slot()];
-        pending_slot() = -1;
-    }} else {{
+    // Without a handed-over slot, wait for a free one.
+    if (!held.slot) {{
         slot_cv().wait(lock, [&] {{
             for (auto& c : s.slots) if (!c.busy) return true;
             return false;
@@ -2305,19 +2361,12 @@ static void _launch(std::string &err, int gridX, int gridY, int gridZ, {', '.joi
     {' '.join(f'if (b.cap{i} < size{i}) {{{{ b.bo_{i} = xrt::ext::bo{{s.device, (size_t)size{i}}}; b.cap{i} = size{i}; }}}}' for i, ty in ptr_args)}
     lock.unlock();
 
-    // Per-launch stage timings to stderr under TRITON_NPU_LAUNCH_TIMING.
-    static const bool timing = getenv("TRITON_NPU_LAUNCH_TIMING") != nullptr;
-    auto t0 = std::chrono::high_resolution_clock::now();
-
     if (verbosity >= 1)
         std::cout << "Writing data into buffer objects." << std::endl;
     {' '.join(f'void *buf{i} = b.bo_{i}.map<void *>();' + ('' if i in write_only else f' if (buf{i} != arg{i}) tritonNpuStagingCopy(buf{i}, arg{i}, size{i});') for i, ty in ptr_args)}
-    auto t1 = std::chrono::high_resolution_clock::now();
 
     {' '.join(f'b.bo_{i}.sync(XCL_BO_SYNC_BO_TO_DEVICE);' for i, ty in ptr_args if i not in write_only)}
-    auto t2 = std::chrono::high_resolution_clock::now();
     std::unique_lock<std::mutex> run_lock(run_mutex());
-    auto t2w = std::chrono::high_resolution_clock::now();
 
     if (verbosity >= 1)
         std::cout << "Running Kernel." << std::endl;
@@ -2327,7 +2376,6 @@ static void _launch(std::string &err, int gridX, int gridY, int gridZ, {', '.joi
     run.start();
     run.wait2();
     {'auto stop = std::chrono::high_resolution_clock::now(); float npu_time = std::chrono::duration_cast<std::chrono::microseconds>(stop - start).count();' if autotune_time else ''}
-    auto t3 = std::chrono::high_resolution_clock::now();
 
     {'std::ofstream file("data.txt"); file << npu_time << std::endl; file.close();' if autotune_time else ''}
 
@@ -2336,20 +2384,7 @@ static void _launch(std::string &err, int gridX, int gridY, int gridZ, {', '.joi
     // TODO: Assuming the last tensor is the only output tensor.
     b.bo_{last_ptr_idx}.sync(XCL_BO_SYNC_BO_FROM_DEVICE);
     run_lock.unlock();
-    auto t4 = std::chrono::high_resolution_clock::now();
     if (buf{last_ptr_idx} != arg{last_ptr_idx}) tritonNpuStagingCopy(arg{last_ptr_idx}, buf{last_ptr_idx}, size{last_ptr_idx});
-    auto t5 = std::chrono::high_resolution_clock::now();
-    if (timing) {{
-      auto us = [](auto a, auto b) {{ return std::chrono::duration_cast<std::chrono::microseconds>(b - a).count(); }};
-      // One write, so lines from overlapping launches do not interleave.
-      std::string line = "[launch] copyin=" + std::to_string(us(t0,t1))
-          + "us syncin=" + std::to_string(us(t1,t2))
-          + "us wait=" + std::to_string(us(t2,t2w))
-          + "us run=" + std::to_string(us(t2w,t3))
-          + "us syncout=" + std::to_string(us(t3,t4))
-          + "us copyout=" + std::to_string(us(t4,t5)) + "us\\n";
-      std::cerr << line;
-    }}
 
     if (verbosity >= 1)
         std::cout << "Launch finished." << std::endl;
@@ -2421,6 +2456,7 @@ static PyMethodDef ModuleMethods[] = {{
   {{"reserve", py_reserve, METH_NOARGS, "Reserve a buffer slot for a later launch; returns its index"}},
   {{"slot_buffer", py_slot_buffer, METH_VARARGS, "(slot, pointer argument position, nbytes) -> writable view of that slot's device buffer"}},
   {{"use_slot", py_use_slot, METH_VARARGS, "Give a reserved slot to the next launch from this thread"}},
+  {{"release_slot", py_release_slot, METH_VARARGS, "Give back a reserved slot that no launch has taken"}},
   {{NULL, NULL, 0, NULL}} // sentinel
 }};
 
