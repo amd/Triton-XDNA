@@ -4,12 +4,13 @@ End-to-end Llama-3.2-1B on the AMD XDNA NPU. The prefill is Triton — this
 repo's kernels, compiled through the `amd_triton_npu` backend. The decode is
 this repo's superkernel (`../llm_q4nx/fd_superkernel/`): every layer and the
 LM head in one dispatch a token, on the dataflow of mlir-air's fused decode.
-`--decode npu` runs mlir-air's Q4NX fused decode itself, unmodified, and
-`make chat` always does.
+`--decode npu` runs mlir-air's Q4NX fused decode itself, unmodified. `make
+chat` takes the same `--decode` (the superkernel by default, mlir-air's with
+`DECODE=npu`) and any `--prefill-engine` but igpu.
 
 ```
 $ make chat
-[session] ready: Triton prefill + AIR decode resident (ATTN_MAXL=2048, ...)
+[session] ready: prefill + decode resident (ATTN_MAXL=2048, ...)
 
 You: What is the capital of France?
 Assistant: The capital of France is Paris.
@@ -169,11 +170,11 @@ make chat                       # interactive REPL  <-- start here
 make run PROMPT="..." N_TOKENS=50
 make prefill                    # prefill only + the Paris gate
 make profile                    # per-operator prefill timing
-make compile-decode             # one-time, for chat and DECODE=npu
+make compile-decode             # one-time, for DECODE=npu
 ```
 
-`make chat` loads the weights once and keeps both the Triton prefill and the
-AIR decode resident, so every turn is prefill compute only. `/clear` resets the
+`make chat` loads the weights once and keeps both the prefill and the decode
+resident, so every turn is prefill compute only. `/clear` resets the
 conversation, `/exit` quits.
 
 Underneath:
