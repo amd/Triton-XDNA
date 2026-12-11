@@ -286,6 +286,7 @@ def main(argv=None):
     )
     args = ap.parse_args(argv)
     model = registry.spec(args.model)
+    registry.require_mlir_air_decode(model)
 
     if args.context_length is not None:
         lower_template(args.context_length, args.out_dir, args.format, model)

@@ -313,6 +313,7 @@ def run_prefill(
     npu_resident=True,
     gpu_decode=False,
     npu_decode=True,
+    decoder=None,
 ):
     """Our prefill -> the handoff npz.
 
@@ -322,7 +323,8 @@ def run_prefill(
     `kv_view()` on it. See `ModelSpec.driver_api`. `kv_path=None` skips the
     npz, which is what the object-handoff models and `--prefill-only` want.
     `gpu_decode` attaches the iGPU decoder before the prefill, so the prefill
-    writes its cache (`attach_gpu_decoder`).
+    writes its cache (`attach_gpu_decoder`); `decoder`, a superkernel decoder
+    the prefill seeds (`driver_api="superkernel"`), is attached the same way.
     """
     import torch
 
@@ -339,6 +341,8 @@ def run_prefill(
     )
     if gpu_decode:
         attach_gpu_decoder(cfg, m)
+    if decoder is not None:
+        m.attach_decoder(decoder)
     t_load = time.time() - t0
     m.timer.enabled = profile
     if profile:  # one warm pass so timings exclude compilation
@@ -413,15 +417,16 @@ def make_session_class(air, prefill_cls, cfg, backend, ops, model):
     return TritonSession
 
 
+def superkernel_decoder_class(spec):
+    """The model's superkernel decoder class (`ModelSpec.superkernel_decoder`)."""
+    mod, cls = spec.superkernel_decoder.split(":")
+    return getattr(importlib.import_module(mod), cls)
+
+
 def install_superkernel_decoder(air, spec):
     """Put the model's superkernel decoder where mlir-air's driver `air`
     looks for its decoder class, so that the driver's generate() runs it."""
-    mod, cls = spec.superkernel_decoder.split(":")
-    setattr(
-        air,
-        spec.decoder_class or "FusedDecoder",
-        getattr(importlib.import_module(mod), cls),
-    )
+    setattr(air, spec.decoder_class or "FusedDecoder", superkernel_decoder_class(spec))
 
 
 def make_decoder(air, spec, cfg, args, max_L=None):
@@ -718,6 +723,32 @@ def generate_via_kv_arrays(air, spec, cfg, args, ids, prefiller, first, ttft):
         out, stop = out
         return list(out) + ([stop] if stop is not None else [])
     return list(out)
+
+
+def generate_superkernel(dec, args, ids, first):
+    """Generation for models whose mlir-air driver has no `generate()`
+    (`driver_api="superkernel"`): the superkernel decoder, already seeded by
+    the prefill, a dispatch a token after the prefill's first token. Greedy,
+    and a fixed count, as the other routes run under the gates."""
+    import numpy as np
+
+    if not args.greedy:
+        raise SystemExit(
+            "this model decodes greedily only (no mlir-air sampler): pass --greedy"
+        )
+    out, p = [first], len(ids)
+    t0 = time.time()
+    while len(out) < args.max_tokens:
+        out.append(int(np.argmax(dec.dispatch(out[-1], p))))
+        p += 1
+    dt = time.time() - t0
+    n = len(out) - 1
+    print(
+        f"[e2e] decode {n} tokens in {dt:.2f}s"
+        + (f" ({1e3 * dt / n:.2f} ms/token)" if n else ""),
+        flush=True,
+    )
+    return out
 
 
 def is_gemma4(cfg):
@@ -1033,6 +1064,11 @@ def main(spec, cfg, prefill_cls, doc=None, argv=None):
             and os.environ.get("AMD_TRITON_NPU_RUNTIME") != "hsa"
             else "npu"
         )
+    if spec.driver_api == "superkernel" and args.decode != "superkernel":
+        raise SystemExit(
+            f"{cfg.MODEL_NAME} has only the superkernel decode (mlir-air's "
+            f"driver for it has no generate()); use --decode superkernel."
+        )
     if args.decode == "superkernel":
         if not spec.superkernel_decoder:
             raise SystemExit(
@@ -1179,7 +1215,7 @@ def main(spec, cfg, prefill_cls, doc=None, argv=None):
     # decode needs neither.
     air = (
         None
-        if args.prefill_only or args.decode == "gpu"
+        if args.prefill_only or args.decode == "gpu" or spec.driver_api == "superkernel"
         else air_inference_module(spec)
     )
     if igpu and air is not None:
@@ -1299,6 +1335,14 @@ def main(spec, cfg, prefill_cls, doc=None, argv=None):
         kv_path = tmp.name
     else:
         kv_path = None
+    # A model the harness decodes itself: the decoder is built first, and the
+    # prefill seeds its cache and takes the first token from its LM head, as
+    # mlir-air's driver for it does.
+    decoder = None
+    if spec.driver_api == "superkernel":
+        decoder = superkernel_decoder_class(spec)(
+            model=args.model or cfg.MODEL_DEFAULT, max_L=len(ids) + args.max_tokens
+        )
     try:
         t_pf = time.time()
         first, P, prefiller = run_prefill(
@@ -1315,6 +1359,7 @@ def main(spec, cfg, prefill_cls, doc=None, argv=None):
             npu_resident=args.decode != "gpu",
             gpu_decode=args.decode == "gpu",
             npu_decode=args.decode == "npu",
+            decoder=decoder,
         )
         ttft = time.time() - t_pf
         # Stop rather than decode from a prefill already known to be wrong.
@@ -1327,6 +1372,8 @@ def main(spec, cfg, prefill_cls, doc=None, argv=None):
         t0 = time.time()
         if args.decode == "gpu":
             out = generate_on_gpu(cfg, args, prefiller, first, ids)
+        elif spec.driver_api == "superkernel":
+            out = generate_superkernel(decoder, args, ids, first)
         elif spec.driver_api == "prefiller":
             out = generate_via_prefiller(air, spec, cfg, args, ids, prefiller)
         elif spec.driver_api == "kv_arrays":

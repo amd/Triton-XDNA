@@ -10,7 +10,9 @@ the LM head on the CPU), by cosine and next token. Then the prompt's time,
 Not an example: `scripts/run_tests.py` runs every *.py directly under an
 example directory, and `llm_q4nx` is excluded from the sweep as a library.
 
-    python test_hy_prefill.py DEVICE [--prompt-len N] [--layers N] [--runs R]
+    python test_hy_prefill.py [DEVICE] [--prompt-len N] [--layers N] [--runs R]
+
+DEVICE defaults to the cached build (`hy_superkernel.prefill.fused_prefill`).
 """
 
 import argparse
@@ -32,7 +34,9 @@ W = GE.W
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("device", help="the build of `hy_superkernel.prefill build`")
+    ap.add_argument(
+        "device", nargs="?", help="a build of `hy_superkernel.prefill build`"
+    )
     ap.add_argument("--prompt", default="The capital of France is")
     ap.add_argument("--prompt-len", type=int, default=0, help="repeat to N tokens")
     ap.add_argument("--layers", type=int, default=W.N_LAYERS)
@@ -47,8 +51,9 @@ def main():
     if a.prompt_len:
         ids = (ids * (a.prompt_len // len(ids) + 1))[: a.prompt_len]
     layers = list(range(a.layers))
+    device = a.device or HP.fused_prefill()["build_dir"]
     t0 = time.perf_counter()
-    pf = HP.HyPrefill(a.device, w, layers, "resident" if a.resident else "stream")
+    pf = HP.HyPrefill(device, w, layers, "resident" if a.resident else "stream")
     print(f"load {time.perf_counter() - t0:.1f} s", flush=True)
     for _ in range(a.runs):
         pf.times = {}

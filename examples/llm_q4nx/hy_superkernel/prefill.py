@@ -147,6 +147,23 @@ def build(out, max_len=S.max_len):
     shutil.rmtree(proj, ignore_errors=True)
 
 
+def fused_prefill(max_len=S.max_len, cache_root=None):
+    """Build (or reuse) the device for prompts of up to `max_len` tokens,
+    cached as `fp_superkernel.build.fused_prefill` caches the dense models'.
+    Returns ``build_dir`` and ``cached``."""
+    from pathlib import Path
+
+    import triton_fused_build as TB
+
+    params = ["hy-memory-30b-a3b", max_len, list(B.AIRCC_ARGS), B.STACK]
+    sources = (*B.SOURCES, os.path.abspath(__file__), S.__file__)
+    tree = Path(D.__file__).parent  # mlir-air's device and packing
+    name = f"hy-memory-30b-a3b-fp_superkernel_{TB.fingerprint(params, sources, [tree])}"
+    return TB.cached_build(
+        name, lambda out: build(out, max_len), B.complete, cache_root
+    )
+
+
 # ---- weights ----
 
 BB = MB.BB
@@ -425,10 +442,10 @@ class HyPrefill(FP.Prefill):
         for c, (r0, t) in enumerate(chunks):
             o = self.gemm_wait(pend[c], t)
             H.add_rms_tile(x[r0 : r0 + t], o, t, None, self.eps, None, None, TM, TK)
-        t0 = time.perf_counter()
         if self.stream:
+            t0 = time.perf_counter()
             self._put_experts(0, self.layers[j])
-        self._t("stream", t0)
+            self._t("stream", t0)
         t0 = time.perf_counter()
         h = H.round_bf16(H.rms(x, self.norms[j]["post_attn"], self.eps))
         n = h.shape[0]
@@ -441,9 +458,13 @@ class HyPrefill(FP.Prefill):
         else:
             self._route(j, h, top_i, top_v)
         self._t("router", t0)
+        # "experts" is what of _experts is not its own "experts_host": the
+        # dispatches and the waits on them, so the profile's rows are disjoint
+        host = self.times.get("experts_host", 0.0)
         t0 = time.perf_counter()
         x += self._experts(j, h, top_i, top_v)
         self._t("experts", t0)
+        self.times["experts"] -= self.times.get("experts_host", 0.0) - host
 
     def _route(self, j, h, top_i, top_v):
         """Layer j's router on h [n, D] into top_i / top_v's first TOP_K

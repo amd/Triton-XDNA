@@ -351,7 +351,8 @@ EXAMPLES = [
             "as Triton superkernels: the superkernel prefill with the experts' "
             "GEMMs on runs of expert blocks, then the decode's 48 layers in one "
             "dispatch with the router fetching each token's experts on the "
-            "device; each token checked against mlir-air's CPU reference."
+            "device; run through the shared Q4NX harness and gated on mlir-air's "
+            "CPU reference's greedy continuation."
         ),
     },
 ]
