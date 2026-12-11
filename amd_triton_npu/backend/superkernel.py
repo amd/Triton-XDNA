@@ -1161,15 +1161,37 @@ def _lower_channels(module, seg, chans):
         holder.owner.erase()
 
 
+def _sent(buf):
+    """Whether a transfer reads core buffer `buf`, or a view of it: a channel
+    put of it, or a copy from it."""
+    from air.ir import OpResult
+
+    views = [buf]
+    for u in buf.uses:
+        if u.owner.name == "memref.reinterpret_cast":
+            views.append(OpResult(u.owner.results[0]))
+    for v in views:
+        for u in v.uses:
+            o = u.owner
+            if o.name == "air.channel.put":
+                return True
+            if o.name == "air.dma_memcpy_nd" and o.opview.src == v:
+                return True
+    return False
+
+
 def _write_through_buffers(m):
     """In each herd of kernel module `m`, make the vector writes into the
     core's own buffers through views of them (memref.reinterpret_cast of a
     1-D buffer, unit stride) write the buffers themselves, at the view's
     offset; only unmasked writes known in bounds, which the view would not
-    clip. AIR orders a buffer's writes before the channel transfers that
-    read it by the buffer they name: through a view, which triton-shared
-    hoists to the top of the herd, a write is not seen, and the core may
-    write a buffer its DMA is still sending (for a packet, its header too)."""
+    clip, and only into buffers the core sends. AIR orders a buffer's writes
+    before the transfers that read it by the buffer they name: through a
+    view, which triton-shared hoists to the top of the herd, a write is not
+    seen, and the core may write a buffer its DMA is still sending (for a
+    packet, its header too). A buffer no transfer reads needs no order, and
+    its writes stay on their views: written through the buffer, they cost
+    program memory a full core does not have."""
     from air.dialects import arith, vector
     from air.ir import (
         ArrayAttr,
@@ -1194,6 +1216,8 @@ def _write_through_buffers(m):
                     if OpResult(src).owner.name != "memref.alloc":
                         continue
                 except ValueError:  # a block argument: a buffer passed in
+                    continue
+                if not _sent(src):
                     continue
                 st, rt = MemRefType(src.type), MemRefType(rc.results[0].type)
                 if st.rank != 1 or rt.rank != 1:
