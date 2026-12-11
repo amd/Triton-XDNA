@@ -58,6 +58,12 @@ class ModelSpec:
               one function is replaced with ours, which is the same trick the
               npz path uses on `run_prefill` and keeps us on their public
               `generate()`.
+            * `"superkernel"` -- Hy-Memory-30B-A3B. mlir-air's driver has no
+              `generate()`, and the model no mlir-air decode build: the harness
+              runs the generation itself on `superkernel_decoder`, which it
+              builds before the prefill so that the prefill seeds its cache
+              and takes the first token from its LM head (`attach_decoder`).
+              `decode_env` and `model_type` are empty, `engine` is "".
     """
 
     name: str
@@ -736,6 +742,19 @@ GEMMA4_E4B = ModelSpec(
     min_host_gib=29.0,
 )
 
+HY_MEMORY_30B_A3B = ModelSpec(
+    name="hy-memory-30b-a3b",
+    # No mlir-air decode build: the decode is the superkernel's only.
+    decode_env={},
+    model_type="",
+    engine="",
+    air_package="hy_memory_30b_a3b_q4nx",
+    air_inference="hy_memory_30b_a3b_q4nx_inference.py",
+    tokenizer_fallback="FastFlowLM/Hy-Memory-30B-A3B-NPU2",
+    driver_api="superkernel",
+    superkernel_decoder="hy_superkernel.decoder:SuperkernelDecoder",
+)
+
 SPECS = {
     s.name: s
     for s in (
@@ -750,8 +769,19 @@ SPECS = {
         GEMMA3_4B,
         GEMMA4_E2B,
         GEMMA4_E4B,
+        HY_MEMORY_30B_A3B,
     )
 }
+
+
+def require_mlir_air_decode(model):
+    """Stop, with the reason, where `model` has no mlir-air decode to build."""
+    if model.driver_api == "superkernel":
+        raise SystemExit(
+            f"{model.name} has no mlir-air decode: its decode is the superkernel "
+            f"({model.superkernel_decoder}), which Triton builds when it first runs."
+        )
+
 
 #: What `--model` defaults to where a single model is implied.
 DEFAULT = LLAMA_3_2_1B.name
