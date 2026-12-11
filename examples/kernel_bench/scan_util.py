@@ -31,7 +31,18 @@ def blocked_scan(ck, kernel, x, BS, dtype, identity, ew):
     """
     rows, K = x.shape
     nb = K // BS
-    st = x.view(rows, nb, BS).permute(2, 1, 0).reshape(BS, nb * rows).contiguous()
+    # (row, block, i) -> (i, block, row) as a 2-D transpose, then a swap that
+    # moves contiguous rows-long runs. A strided 3-D permute copies element by
+    # element: 5x slower here, and 12x for the inverse below.
+    st = (
+        x.contiguous()
+        .t()
+        .contiguous()
+        .view(nb, BS, rows)
+        .transpose(0, 1)
+        .contiguous()
+        .view(BS, nb * rows)
+    )
     per = nb * rows  # elements in one position slice
 
     # 1. sequential within blocks
@@ -50,7 +61,14 @@ def blocked_scan(ck, kernel, x, BS, dtype, identity, ew):
     for i in range(BS):
         ew(kernel, st[i], st[i], pre, per)
 
-    return st.view(BS, nb, rows).permute(2, 1, 0).reshape(rows, K)
+    return (
+        st.view(BS, nb, rows)
+        .transpose(0, 1)
+        .contiguous()
+        .view(K, rows)
+        .t()
+        .contiguous()
+    )
 
 
 def _hillis(ck, kernel, buf, n_rows, width, dtype, identity, ew):
