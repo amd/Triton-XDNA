@@ -41,6 +41,9 @@ DEFAULT_SKIPPED_EXAMPLES = {
     "gemma3_4b_q4nx",
     "gemma4_e2b_q4nx",
     "gemma4_e4b_q4nx",
+    # Same, except that its decode is built on first use, not by
+    # `make compile-decode`.
+    "hy_memory_30b_a3b_q4nx",
     # Same, and they also need an image, pillow, and a decode template of at
     # least 512: an image alone is 256 soft tokens, more than the 128 the text
     # examples build. Their own gate is `make vision`, which needs no hardware
@@ -92,6 +95,7 @@ SCRIPTLESS_UNSUPPORTED = {
         "gemma3_4b_q4nx": "npu2-only example",
         "gemma4_e2b_q4nx": "npu2-only example",
         "gemma4_e4b_q4nx": "npu2-only example",
+        "hy_memory_30b_a3b_q4nx": "npu2-only example",
     },
     "aie2p": {},
 }

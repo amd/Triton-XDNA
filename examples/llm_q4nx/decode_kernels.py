@@ -343,7 +343,9 @@ def main(argv=None):
     ap.add_argument("--out-dir", default=None)
     ap.add_argument("--force", action="store_true", help="ignore the cache")
     args = ap.parse_args(argv)
-    build(registry.spec(args.model), args.src_dir, args.out_dir, force=args.force)
+    spec = registry.spec(args.model)
+    registry.require_mlir_air_decode(spec)
+    build(spec, args.src_dir, args.out_dir, force=args.force)
     return 0
 
 

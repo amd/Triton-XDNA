@@ -32,6 +32,10 @@ on the NPU and compares with numpy:
   segment_fill segment code fills an L2 buffer from DDR that a herd reads
   late_offset a get into DDR at an offset computed before the wave loop
              from an int argument
+  core_put   a core puts slices of two DDR buffers into a channel at
+             offsets it reads from its own L1 buffer, in a loop: the
+             transfers the core starts itself, armed by the host before
+             its own transfers
   q4gemv     a core gets q4 weight blocks into a buffer of its own and
              reads them in parts: 32 rows of a GEMV, in vectors
   proj16     a GEMV on 16 cores: x broadcast through a memtile, weight
@@ -1181,6 +1185,75 @@ EXPLICIT = {
 }
 
 
+# core_put: NE slices of [R][4][B] bytes; a core picks one per step. The
+# steps of a loop are short: a core restarting a transfer of its own does not
+# wait for the last start of it to finish. A long run (B longer than a BD
+# dimension holds) is one step.
+CP_NE = 8
+CP_CASES = ((4, 8, 64), (1, 2, 2048))  # steps, R, B
+
+
+@triton.jit
+def cp_pick(W, W2, L: tl.constexpr, R: tl.constexpr, B: tl.constexpr):
+    """Slice e's first half from W, its second from W2."""
+    ids = air.alloc([16], tl.int32, memory_space=air.L1)
+    air.ChannelGet("cpIdx", ids, sizes=[16])
+    for j in range(L):
+        e = tl.load(ids + j)
+        air.ChannelPut(
+            "cpW",
+            W,
+            indices=[0, 0],
+            offsets=[e, 0, 0, 0],
+            sizes=[1, R, 2, B],
+            strides=[R * 4 * B, 4 * B, B, 1],
+        )
+        air.ChannelPut(
+            "cpW",
+            W2,
+            indices=[0, 1],
+            offsets=[e, 0, 2, 0],
+            sizes=[1, R, 2, B],
+            strides=[R * 4 * B, 4 * B, B, 1],
+        )
+
+
+@triton.jit
+def cp_sink(Y, L: tl.constexpr, HALF: tl.constexpr):
+    for j in range(L):
+        for h in tl.static_range(2):
+            y = air.ChannelGet("cpL1", [HALF], tl.uint8, indices=[h])
+            tl.store(Y + (j * 2 + h) * HALF + tl.arange(0, HALF), y)
+
+
+@triton.jit
+def core_put(
+    W,
+    W2,
+    IDX,
+    Y,
+    L: tl.constexpr,
+    R: tl.constexpr,
+    B: tl.constexpr,
+    HALF: tl.constexpr,
+    S: tl.constexpr,
+):
+    # the transfers a core starts are counted by AIR, not unrolled feeds
+    air.backend(unroll_feed_loops=False)
+    air.Channel("cpIdx")
+    air.Channel("cpW", size=[1, 2])
+    air.Channel("cpL1", size=[2])
+    for wave in range(1):
+        air.ChannelPut("cpIdx", IDX, offsets=[0], sizes=[16])
+        air.herd(cp_pick, (W, W2, L, R, B), 1, S, name="pick", at=(5, 4))
+        for j in range(L):
+            for h in tl.static_range(2):
+                t = air.alloc([HALF], tl.uint8, memory_space=air.L2, memtile_col=5)
+                air.ChannelGet("cpW", t, indices=[0, h], offsets=[0], sizes=[HALF])
+                air.ChannelPut("cpL1", t, indices=[h], offsets=[0], sizes=[HALF])
+        air.herd(cp_sink, (Y, L, HALF), 1, S, name="sink", at=(5, 5))
+
+
 def q4_pack(q, scale, mn):
     """q [32 rows, 256 columns] of 0..15 and scale, mn [8 groups, 32 rows]:
     the 2560 int16 of a q4 block, as q4_group reads it."""
@@ -1224,6 +1297,61 @@ def run_late_offset(script, has_npu, proj):
         bool(np.array_equal(got, want)),
         "late_offset: NPU result at the run-time offset k * T",
     )
+
+
+def run_core_put(script, has_npu, proj):
+    for case, (steps, r, b) in enumerate(CP_CASES):
+        core_put_case(script, has_npu, f"{proj}_{case}", steps, r, b)
+
+
+def core_put_case(script, has_npu, proj, steps, r, b):
+    name = f"core_put ({steps} x {r} x {b} B)"
+    half = r * 2 * b
+    rng = np.random.default_rng(7)
+    w, w2 = (
+        torch.from_numpy(rng.integers(0, 256, (CP_NE, r, 4, b), dtype=np.uint8))
+        for _ in range(2)
+    )
+    picks = [5, 2, 7, 2][:steps]
+    idx = torch.zeros(16, dtype=torch.int32)
+    idx[:steps] = torch.tensor(picks)
+    y = torch.zeros(steps * 2 * half, dtype=torch.uint8)
+    kw = dict(L=steps, R=r, B=b, HALF=half, S=script)
+    text = module_text(core_put, (w, w2, idx, y), kw, proj)
+    # the pick herd's body: up to the sink herd, which follows it
+    herd = text[text.index("air.herd @pick") : text.index("air.herd @sink")]
+    check(
+        bool(re.search(r"air\.channel\.put\s+@cpW\[[^]]*\] \(%\w+\[%\w+, ", herd)),
+        f"{name}: the pick core puts the DDR slices, at an offset it computes",
+    )
+    check("air.transfer" not in text, f"{name}: no transfer calls are left")
+    # AIR arms the core's transfers where its herd is: before the host's own
+    launch = text[text.index("air.launch") :]
+    check(
+        launch.index("air.segment") < launch.index("air.channel.put  @cpIdx"),
+        f"{name}: the host's transfers come after the segment",
+    )
+    sizes = re.findall(
+        r"air\.channel\.put\s+@cpW\[[^]]*\] \(%\w+\[[^]]*\] \[([^]]*)\]", herd
+    )
+    check(
+        bool(sizes) and all(int(v) <= 1023 for z in sizes for v in z.split(",")),
+        f"{name}: the DDR slices' sizes fit a BD's dimensions",
+    )
+    if not has_npu:
+        return
+    from triton.backends.amd_triton_npu.driver_scope import driver_scope
+
+    with driver_scope("npu"):
+        core_put[(1,)](w, w2, idx, y, **kw)
+    want = torch.cat(
+        [
+            t[e, :, 2 * h : 2 * h + 2, :].reshape(-1)
+            for e in picks
+            for h, t in ((0, w), (1, w2))
+        ]
+    )
+    check(torch.equal(y, want), f"{name}: NPU result holds the picked slices")
 
 
 def run_q4gemv(script, has_npu, proj):
@@ -1508,6 +1636,49 @@ def reopen(script):
         run("reopen: chain", kernel, extra, kw, ref, n)
 
 
+def elf_runs(script, direct, tmp):
+    """Kernels built as full ELFs (npu_config.output_format): a host
+    transfer at a run-time offset, a core given a run-time scalar, transfers
+    cores start; each run's scalars written to its scratchpad."""
+    from triton.backends.amd_triton_npu import npu_runner
+    from triton.backends.amd_triton_npu.config import config_context
+    from triton.backends.amd_triton_npu.driver_scope import driver_scope
+
+    # each case must run on an ELF device: the kernels ran as xclbins
+    # earlier in this process, and a launch built for one format must not
+    # serve another
+    opened = []
+    init = npu_runner.ElfDevice.__init__
+
+    def counted(self, *a, **k):
+        opened.append(self)
+        init(self, *a, **k)
+
+    def on_elf(name, before):
+        check(len(opened) > before, f"{name}: on an ELF device")
+
+    npu_runner.ElfDevice.__init__ = counted
+    try:
+        with config_context(output_format="elf"):
+            print("elf late_offset:", flush=True)
+            n0 = len(opened)
+            run_late_offset(direct, True, os.path.join(tmp, "elf_late_offset"))
+            on_elf("elf late_offset", n0)
+            print("elf core_put:", flush=True)
+            n0 = len(opened)
+            run_core_put(direct, True, os.path.join(tmp, "elf_core_put"))
+            on_elf("elf core_put", n0)
+            print("elf table:", flush=True)
+            kernel, extra, kwargs, ref, n = CASES["table"]
+            kw = dict(NW=WAVES, D=n, DP=1 << (n - 1).bit_length(), S=script, **kwargs)
+            n0 = len(opened)
+            with driver_scope("npu"):
+                run("elf table", kernel, extra, kw, ref, n)
+            on_elf("elf table", n0)
+    finally:
+        npu_runner.ElfDevice.__init__ = init
+
+
 def main():
     try:
         import pyxrt
@@ -1538,6 +1709,8 @@ def main():
                 run_explicit(name, direct, has_npu, os.path.join(tmp, name))
             print("late_offset:", flush=True)
             run_late_offset(direct, has_npu, os.path.join(tmp, "late_offset"))
+            print("core_put:", flush=True)
+            run_core_put(direct, has_npu, os.path.join(tmp, "core_put"))
             print("q4gemv:", flush=True)
             run_q4gemv(vector, has_npu, os.path.join(tmp, "q4gemv"))
             print("proj16:", flush=True)
@@ -1555,6 +1728,7 @@ def main():
                         run(name, kernel, extra, kw, ref, n)
             if has_npu:
                 reopen(script)
+                elf_runs(script, direct, tmp)
     if failures:
         print(f"{failures} check(s) failed")
         sys.exit(1)

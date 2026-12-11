@@ -56,6 +56,9 @@ MODELS = {
     "gemma4_e2b_q4nx": "gemma4-e2b",
     # E2B's architecture at larger dims: two KV heads, one per attention CU.
     "gemma4_e4b_q4nx": "gemma4-e4b",
+    # Mixture of experts; its decode is the superkernel only, run by the
+    # harness itself (driver_api "superkernel").
+    "hy_memory_30b_a3b_q4nx": "hy-memory-30b-a3b",
 }
 
 # The dense models `--prefill-engine triton-fused` runs (fp_superkernel), by
@@ -167,7 +170,9 @@ def plan(ex, spec, fused):
         # default decode, gated on the recorded continuation.
         Case("default", entry + gen, d, HIDE_IGPU, npu_decode=not sk_default),
     ]
-    if spec.superkernel_decoder:
+    # A model with an mlir-air decode as well as the superkernel one.
+    both = bool(spec.superkernel_decoder) and spec.driver_api != "superkernel"
+    if both:
         # The default prefill again, and mlir-air's NPU decode.
         cases.append(Case("npu", entry + npu + gen, d, HIDE_IGPU, npu_decode=True))
     if fused:
@@ -290,7 +295,25 @@ def plan(ex, spec, fused):
                 npu_decode=True,
             )
         )
-    if spec.superkernel_decoder:
+    if ex == "hy_memory_30b_a3b_q4nx":
+        # The decode's Q4_K GEMV (bit for bit), its LM head, a layer and a
+        # wave of four against the CPU reference; the prefill's router against
+        # mlir-air's, and its logits against the reference.
+        cases += [
+            Case(name, [sys.executable, *test], SHARED, HIDE_IGPU)
+            for name, test in (
+                ("hy-q4k-gemv", ["test_hy_q4k.py"]),
+                ("hy-lm-head", ["test_hy_lm_head.py"]),
+                ("hy-decode-layer", ["test_hy_decode.py"]),
+                (
+                    "hy-decode-wave",
+                    ["test_hy_decode.py", "--per-wave", "4", "--count", "4"],
+                ),
+                ("hy-router", ["test_hy_router.py"]),
+                ("hy-prefill", ["test_hy_prefill.py", "--prompt-len", "300"]),
+            )
+        ]
+    if both:
         # The Triton prefill and this repo's superkernel decode, gated on the
         # same continuation. Triton builds the decode: no mlir-air build.
         cases.append(
