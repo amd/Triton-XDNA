@@ -84,16 +84,11 @@ BOS = 2
 #: all; the first-token gate above is pure prefill.
 EXPECT_IDS = [9079, 236761, 108, 50429, 563, 496, 4185, 3988, 573, 1610]
 
-#: The superkernel decode's (`--decode superkernel`) after the Triton prefill.
-#: From the sixth token it departs from EXPECT_IDS, mlir-air's decode, and
-#: follows the prefill: a Triton prefill over each prefix predicts each of
-#: these tokens, and an air-fused one the sixth too.
-EXPECT_IDS_SUPERKERNEL = [9079, 236761, 108, 50429, 563, 5628, 528, 506, 8339, 236772]
-
-#: The same after mlir-air's fused prefill: the fused prefill over each prefix
-#: predicts each of these tokens, where mlir-air's decode (EXPECT_IDS) departs
-#: from the fourth.
-EXPECT_IDS_SUPERKERNEL_AIR_FUSED = [
+#: The superkernel decode's (`--decode superkernel`), after the Triton prefill
+#: and mlir-air's fused one alike. The fused prefill over each prefix predicts
+#: each of these tokens, where mlir-air's decode (EXPECT_IDS) departs from the
+#: fourth.
+EXPECT_IDS_SUPERKERNEL = [
     9079,
     236761,
     108,

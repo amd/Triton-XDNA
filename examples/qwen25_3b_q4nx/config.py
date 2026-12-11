@@ -75,41 +75,18 @@ EXPECT_FIRST = 12095  # " Paris"
 #: has no BOS, so this is <|endoftext|> standing in for one.
 BOS = 151643
 
-#: What `--greedy` must generate from PROMPT, first token included.
-#: (" Paris. The capital of Italy is Rome. The")
-#:
-#: **Not** mlir-air's recorded `PARIS_GREEDY` for this model, which is
-#: `[12095, 13, 12095, 374, 279, 7772, 3283, 304, 9625, 13]` and does not
-#: reproduce here. What is recorded instead is what mlir-air's own **numpy
-#: oracle** prefill produces through this same decode -- `generate(...,
-#: numpy_prefill=True)`, which seeds the KV from `forward_prompt` with no NPU
-#: prefill and no Triton code involved. This example reproduces that token for
-#: token.
-#:
-#: The artifacts are not in question: our `decode_L2048.insts.bin` is
-#: byte-identical to what mlir-air's own builder emits for this model under
-#: this environment, checked at the L the run actually uses as well as at 16.
-#: So their oracle and their decode, on their own instruction stream, disagree
-#: with their own recorded constant -- which says the constant was recorded
-#: under a configuration that is not this one (`W_DUAL_CHAN` is the obvious
-#: candidate: this is the only model that sets it to 0, and their Makefile
-#: warns that a warm template built with the other setting must not be reused).
+#: What `--greedy` must generate from PROMPT, first token included, after any
+#: of the prefills: " Paris. The capital of Germany is Berlin. The".
+#: mlir-air's recorded `PARIS_GREEDY` for this model,
+#: `[12095, 13, 12095, 374, 279, 7772, 3283, 304, 9625, 13]`, does not
+#: reproduce here.
 #:
 #: Left as a golden rather than dropped, because it is still the only
 #: assertion here that covers the decode at all: the first-token gate is pure
 #: prefill and cannot see the builder environment, -DMODEL_TYPE, GLU_SLICE or
 #: W_DUAL_CHAN -- and W_DUAL_CHAN is exactly what this model gets wrong if the
 #: harness stops propagating it (see `harness.air_inference_module`).
-EXPECT_IDS = [12095, 13, 576, 6722, 315, 17689, 374, 24081, 13, 576]
-
-#: The same after a fused prefill (`air-fused`, the default, or
-#: `triton-fused`, which computes the same): from the sixth token it departs
-#: from EXPECT_IDS.
-EXPECT_IDS_AIR_FUSED = [12095, 13, 576, 6722, 315, 9856, 374, 19846, 13, 576]
-
-#: The decode's after a hetero prefill (`--backend hetero`: RoPE and attention
-#: on the iGPU). From the third token it departs from EXPECT_IDS.
-EXPECT_IDS_HETERO = [12095, 13, 12095, 374, 7407, 304, 279, 10200, 315, 9625]
+EXPECT_IDS = [12095, 13, 576, 6722, 315, 9856, 374, 19846, 13, 576]
 
 MODEL_DEFAULT = os.environ.get(
     "Q4NX_MODEL_SOURCE", "FastFlowLM/Qwen2.5-3B-Instruct-NPU2"
