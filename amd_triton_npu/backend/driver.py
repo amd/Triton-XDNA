@@ -2682,6 +2682,29 @@ def _aircc_compile(
 # Bypasses the expensive MLIR pipeline on repeated dispatches of the same kernel.
 _global_module_cache = {}
 
+# Launcher modules by .so path. Every launcher is a single-phase extension
+# module named __npu_dispatch, and two kernels can share one cached .so (the
+# same kernel defined in two files). Importing a single-phase extension a second
+# time re-initializes the module CPython has under that name -- the launcher
+# loaded last, which then dispatches this .so's kernel: a wrong kernel, or a
+# "function takes exactly N arguments" error. So each .so is imported once.
+_loaded_launchers = {}
+
+
+def _load_launcher(name, path):
+    """The launcher module in ``path``, imported on first use only."""
+    key = os.path.realpath(path)
+    mod = _loaded_launchers.get(key)
+    if mod is None:
+        spec = importlib.util.spec_from_file_location(name, path)
+        if spec is None:
+            raise RuntimeError(f"Cannot find {name} module in {path}")
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        _loaded_launchers[key] = mod
+    return mod
+
+
 # Last dispatched module — set after each dispatch so callers can capture it
 # for direct fast-path calls (bypassing Triton JIT entirely).
 _last_dispatched_module = None
@@ -3269,11 +3292,7 @@ def compile_module(
                 return None
 
         # Load and launch the compiled kernel.
-        spec = importlib.util.spec_from_file_location(name, cache_path)
-        if spec is None:
-            raise RuntimeError(f"Cannot find {name} module in {cache_path}")
-        mod = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(mod)
+        mod = _load_launcher(name, cache_path)
         if link_profile == "hsa":
             hsaco_path_str = cache_hsaco_path
             if IS_WINDOWS and hsaco_path_str.startswith("\\\\?\\"):
