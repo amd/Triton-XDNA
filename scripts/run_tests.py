@@ -54,6 +54,9 @@ DEFAULT_SKIPPED_EXAMPLES = {
     # libraries, and the two with a __main__ are build steps -- running
     # decode_build.py as a "test" lowers the whole decode.
     "llm_q4nx",
+    # A benchmark harness and its libraries: the entry points take problem
+    # names and need a KernelBench checkout (KBENCH_ROOT).
+    "kernel_bench",
 }
 
 # Examples that cannot run without a transform script on a given device, keyed

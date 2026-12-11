@@ -16,9 +16,23 @@ import os
 import tempfile
 
 #: ops whose operand 0 is the address written
-_WRITES = ("tt.store", "tt.atomic_rmw", "tt.atomic_cas", "tt.descriptor_store")
+_WRITES = (
+    "tt.store",
+    "tt.atomic_rmw",
+    "tt.atomic_cas",
+    "tt.descriptor_store",
+    "tt.descriptor_scatter",
+    "tt.descriptor_reduce",
+)
 #: ops whose operand 0 is the address read
-_READS = ("tt.load", "tt.atomic_rmw", "tt.atomic_cas", "tt.descriptor_load")
+_READS = (
+    "tt.load",
+    "tt.atomic_rmw",
+    "tt.atomic_cas",
+    "tt.descriptor_load",
+    "tt.descriptor_gather",
+    "tt.descriptor_reduce",
+)
 
 
 def _is_ptr(value):
@@ -36,6 +50,15 @@ def read_args(ttir, names):
     """The kernel arguments it reads through, by name, or None if some
     read's address could not be traced. `names` as for `written_args`."""
     return _accessed_args(ttir, names, _READS)
+
+
+def write_only_args(ttir, names):
+    """The kernel arguments it writes through and never reads, by name. Empty
+    when either analysis gives up. `names` as for `written_args`."""
+    written, read = written_args(ttir, names), read_args(ttir, names)
+    if written is None or read is None:
+        return set()
+    return set(written) - set(read)
 
 
 def _accessed_args(ttir, names, ops):

@@ -110,7 +110,8 @@ def _lift_tensor_numel_limit():
     """
     import triton._utils as _tu
 
-    cap = 1 << 22  # 256 (BLOCK_M) x 8192 (largest padded K) = 2**21, with headroom
+    # Matches maxTensorNumElements in third_party/triton.patch.
+    cap = 1 << 26
     cur = getattr(_tu, "TRITON_MAX_TENSOR_NUMEL", None)
     if cur is not None and cur < cap:
         _tu.TRITON_MAX_TENSOR_NUMEL = cap
@@ -2003,8 +2004,21 @@ PyMODINIT_FUNC PyInit___npu_dispatch(void) {{
 """
 
 
-def _generate_elf_launcher(constants, signature, kernel_name):
-    """Generate C++ launcher code using XRT ELF APIs (for NPU2/AIE2P only)."""
+def _common_header_hash():
+    """Hash of the header every generated launcher includes, for the cache key."""
+    path = Path(__file__).resolve().parent / "include" / "npu_dispatch_common.h"
+    try:
+        return hashlib.md5(path.read_bytes()).hexdigest()
+    except OSError:
+        return "missing"
+
+
+def _generate_elf_launcher(constants, signature, kernel_name, write_only=()):
+    """Generate C++ launcher code using XRT ELF APIs (for NPU2/AIE2P only).
+
+    ``write_only`` are positional indices of pointer arguments that are not
+    staged host-to-device (``npu_config.skip_write_only_upload``).
+    """
     arg_decls = ", ".join(f"{ty_to_cpp(ty)} arg{i}" for i, ty in signature.items())
     args_format = "".join([format_of(extracted_type(ty)) for ty in signature.values()])
     format = "iiiOOOO" + args_format
@@ -2031,7 +2045,7 @@ def _generate_elf_launcher(constants, signature, kernel_name):
 
     # Build set_arg lines for kernel invocation
     set_arg_lines = "\n    ".join(
-        f"run.set_arg({idx}, s.bo_{i});" for idx, (i, ty) in enumerate(ptr_args)
+        f"run.set_arg({idx}, b.bo_{i});" for idx, (i, ty) in enumerate(ptr_args)
     )
 
     return f"""
@@ -2046,10 +2060,13 @@ def _generate_elf_launcher(constants, signature, kernel_name):
 #include <chrono>
 #include <cstdlib>
 #include <cstring>
+#include <condition_variable>
 #include <ctime>
 #include <mutex>
 #include <stdexcept>
 #include <string>
+
+#include "npu_dispatch_common.h"
 
 #include "xrt/xrt_bo.h"
 #include "xrt/xrt_device.h"
@@ -2081,12 +2098,25 @@ static char elf_kernel_name[256] = {{0}};
 // on its own (hw_context_impl stores a copy in its m_elf_map, and xrt::elf is
 // a shared_ptr-backed handle), so this is about destruction order, not
 // lifetime.
+//
+// Buffers come in slots so that the staging of one launch can overlap the
+// device run of another. Slots are allocated lazily.
+struct Slot {{
+    {' '.join(f'xrt::bo bo_{i}; long cap{i} = -1;' for i, ty in ptr_args)}
+    bool busy = false;
+    // Handed to a launch by use_slot(); owner is the thread that may give it back.
+    bool handed = false;
+    std::thread::id owner;
+}};
+
+static constexpr int kSlots = 4;
+
 struct Session {{
     xrt::device device;
     xrt::elf elf;
     xrt::hw_context context;
     xrt::kernel kernel;
-    {' '.join(f'xrt::bo bo_{i}; long cap{i} = -1;' for i, ty in ptr_args)}
+    Slot slots[kSlots];
     bool ready = false;
 }};
 
@@ -2098,23 +2128,163 @@ static Session& session() {{
 }}
 
 // Launches run without the GIL, so two threads can reach the same session.
+// Guards building the session and handing out slots.
 static std::mutex& session_mutex() {{
     static std::mutex m;
     return m;
 }}
 
+// Signalled when a slot is returned.
+static std::condition_variable& slot_cv() {{
+    static std::condition_variable cv;
+    return cv;
+}}
+
+// One run on the device at a time, held through the output sync.
+static std::mutex& run_mutex() {{
+    static std::mutex m;
+    return m;
+}}
+
+static bool any_slot_busy(Session& s) {{
+    for (auto& c : s.slots) if (c.busy) return true;
+    return false;
+}}
+
+// reserve() takes a slot, slot_buffer() exposes one of its device buffers,
+// and use_slot() hands the slot to the next launch from the calling thread.
+// A launch skips the copy for an argument that already points at its slot.
+static int& pending_slot() {{
+    static thread_local int slot = -1;
+    return slot;
+}}
+
+// Under session_mutex: the calling thread hands `slot` to its next launch.
+static void hand_over_slot(int slot) {{
+    Slot& b = session().slots[slot];
+    b.handed = true;
+    b.owner = std::this_thread::get_id();
+}}
+
+static PyObject* py_reserve(PyObject* self, PyObject* args) {{
+    Session& s = session();
+    int idx = -1;
+    Py_BEGIN_ALLOW_THREADS
+    {{
+        std::unique_lock<std::mutex> lock(session_mutex());
+        if (s.ready) {{
+            slot_cv().wait(lock, [&] {{
+                for (auto& c : s.slots) if (!c.busy) return true;
+                return false;
+            }});
+            for (int i = 0; i < kSlots; i++)
+                if (!s.slots[i].busy) {{ idx = i; break; }}
+            s.slots[idx].busy = true;
+            s.slots[idx].handed = false;
+            s.slots[idx].owner = std::this_thread::get_id();
+        }}
+    }}
+    Py_END_ALLOW_THREADS
+    if (idx < 0) {{
+        PyErr_SetString(PyExc_RuntimeError, "reserve: the session has not launched yet");
+        return NULL;
+    }}
+    return PyLong_FromLong(idx);
+}}
+
+// The buffer is valid until a larger request for the same argument regrows it.
+static PyObject* py_slot_buffer(PyObject* self, PyObject* args) {{
+    int slot, pos;
+    long nbytes;
+    if (!PyArg_ParseTuple(args, "iil", &slot, &pos, &nbytes)) return NULL;
+    if (slot < 0 || slot >= kSlots) {{
+        PyErr_SetString(PyExc_ValueError, "slot_buffer: no such slot");
+        return NULL;
+    }}
+    Session& s = session();
+    std::lock_guard<std::mutex> lock(session_mutex());
+    Slot& b = s.slots[slot];
+    // Only a reserved slot not yet handed to a launch: regrowing a buffer a
+    // launch is using would free it under that launch.
+    if (!b.busy || b.handed) {{
+        PyErr_SetString(PyExc_ValueError, "slot_buffer: the slot is not reserved, or is handed to a launch");
+        return NULL;
+    }}
+    try {{
+        switch (pos) {{
+        {' '.join(f'case {n}: if (b.cap{i} < nbytes) {{{{ b.bo_{i} = xrt::ext::bo{{s.device, (size_t)nbytes}}; b.cap{i} = nbytes; }}}} return PyMemoryView_FromMemory((char*)b.bo_{i}.map<void *>(), nbytes, PyBUF_WRITE);' for n, (i, ty) in enumerate(ptr_args))}
+        }}
+    }} catch (const std::exception& e) {{
+        PyErr_SetString(PyExc_RuntimeError, e.what());
+        return NULL;
+    }}
+    PyErr_SetString(PyExc_ValueError, "slot_buffer: no such pointer argument");
+    return NULL;
+}}
+
+static PyObject* py_use_slot(PyObject* self, PyObject* args) {{
+    int slot;
+    if (!PyArg_ParseTuple(args, "i", &slot)) return NULL;
+    if (slot < 0 || slot >= kSlots) {{
+        PyErr_SetString(PyExc_ValueError, "use_slot: no such slot");
+        return NULL;
+    }}
+    {{
+        std::lock_guard<std::mutex> lock(session_mutex());
+        Slot& b = session().slots[slot];
+        // Two launches on one slot would share its buffers.
+        if (!b.busy || b.handed) {{
+            PyErr_SetString(PyExc_ValueError, "use_slot: the slot is not reserved, or is already handed to a launch");
+            return NULL;
+        }}
+        hand_over_slot(slot);
+    }}
+    pending_slot() = slot;
+    Py_RETURN_NONE;
+}}
+
+// Give back a slot this thread reserved, or handed to a launch that has not
+// taken it. A slot a launch has taken is returned by that launch; then, and
+// for a slot another thread now holds, this does nothing.
+static PyObject* py_release_slot(PyObject* self, PyObject* args) {{
+    int slot;
+    if (!PyArg_ParseTuple(args, "i", &slot)) return NULL;
+    if (slot < 0 || slot >= kSlots) Py_RETURN_NONE;
+    bool freed = false;
+    {{
+        std::lock_guard<std::mutex> lock(session_mutex());
+        Slot& b = session().slots[slot];
+        bool untaken = !b.handed || pending_slot() == slot;
+        if (b.busy && b.owner == std::this_thread::get_id() && untaken) {{
+            if (pending_slot() == slot) pending_slot() = -1;
+            b.busy = false;
+            b.handed = false;
+            freed = true;
+        }}
+    }}
+    if (freed) slot_cv().notify_all();
+    Py_RETURN_NONE;
+}}
+
 // Give the session back. The device is kept: opening it costs ~11 ms and it is
 // not rationed, so there is nothing to gain by releasing it. Everything built
 // from it goes, innermost first, and the next launch rebuilds what it needs.
+//
+// Returns False, releasing nothing, while a slot is busy: reserved for a
+// launch or in one. Waiting instead could never end when the slot's holder is
+// the calling thread, or a thread that needs the GIL this call holds.
 static PyObject* py_release_session(PyObject* self, PyObject* args) {{
-    std::lock_guard<std::mutex> lock(session_mutex());
     Session& s = session();
-    {' '.join(f's.bo_{i} = xrt::bo(); s.cap{i} = -1;' for i, ty in ptr_args)}
+    std::unique_lock<std::mutex> lock(session_mutex());
+    if (any_slot_busy(s)) Py_RETURN_FALSE;
+    for (auto& b : s.slots) {{
+        {' '.join(f'b.bo_{i} = xrt::bo(); b.cap{i} = -1;' for i, ty in ptr_args)}
+    }}
     s.kernel = xrt::kernel();
     s.context = xrt::hw_context();
     s.elf = xrt::elf();
     s.ready = false;
-    Py_RETURN_NONE;
+    Py_RETURN_TRUE;
 }}
 
 static PyObject* py_set_paths(PyObject* self, PyObject* args) {{
@@ -2136,17 +2306,36 @@ static PyObject* py_set_paths(PyObject* self, PyObject* args) {{
 
 // ELF-based XRT launch:
 static void _launch(std::string &err, int gridX, int gridY, int gridZ, {', '.join(f"long size{i}" for i, ty in ptr_args)}, {arg_decls}) {{
-  std::lock_guard<std::mutex> lock(session_mutex());
+  Session& s = session();
+  // Returns the slot on every way out, including a throw.
+  struct SlotReturn {{
+      Slot* slot = nullptr;
+      ~SlotReturn() {{
+          if (!slot) return;
+          {{
+              std::lock_guard<std::mutex> lock(session_mutex());
+              slot->busy = false;
+              slot->handed = false;
+          }}
+          slot_cv().notify_all();
+      }}
+  }} held;
+  // Take the slot this thread handed over first, so that a launch that fails
+  // before reaching the device, or has nothing to run, still gives it back.
+  if (pending_slot() >= 0) {{
+      held.slot = &s.slots[pending_slot()];
+      pending_slot() = -1;
+  }}
   if (gridX*gridY*gridZ > 0) {{
     try {{
 
     int verbosity = {1 if npu_config.debug else 0};
+    std::unique_lock<std::mutex> lock(session_mutex());
 
     // Build the session if this module does not currently hold one. What each
     // step costs, measured on Strix: device 11 ms, ELF 0.1 ms, hw_context
     // 35 ms, kernel 0.04 ms, a 4 MB buffer 1 ms. None of it depends on the
     // arguments, so none of it belongs in a dispatch.
-    Session& s = session();
     if (!s.ready) {{
         if (!s.device) {{
             unsigned int device_index = 0;
@@ -2171,15 +2360,29 @@ static void _launch(std::string &err, int gridX, int gridY, int gridZ, {', '.joi
         s.ready = true;
     }}
 
+    // Without a handed-over slot, wait for a free one.
+    if (!held.slot) {{
+        slot_cv().wait(lock, [&] {{
+            for (auto& c : s.slots) if (!c.busy) return true;
+            return false;
+        }});
+        for (auto& c : s.slots) if (!c.busy) {{ held.slot = &c; break; }}
+    }}
+    Slot& b = *held.slot;
+    b.busy = true;
+
     // Grow-only buffers. Equal sizes are the expected case; a larger request
-    // reallocates rather than silently overflowing.
-    {' '.join(f'if (s.cap{i} < size{i}) {{{{ s.bo_{i} = xrt::ext::bo{{s.device, (size_t)size{i}}}; s.cap{i} = size{i}; }}}}' for i, ty in ptr_args)}
+    // reallocates rather than silently overflowing -- except for an argument
+    // staged in the buffer itself (slot_buffer), whose data regrowing would free.
+    {' '.join(f'if (b.cap{i} < size{i}) {{{{ if (b.cap{i} >= 0 && (const void*)arg{i} == b.bo_{i}.map<void *>()) throw std::runtime_error("argument {i} was staged in a slot buffer smaller than it"); b.bo_{i} = xrt::ext::bo{{s.device, (size_t)size{i}}}; b.cap{i} = size{i}; }}}}' for i, ty in ptr_args)}
+    lock.unlock();
 
     if (verbosity >= 1)
         std::cout << "Writing data into buffer objects." << std::endl;
-    {' '.join(f'void *buf{i} = s.bo_{i}.map<void *>(); memcpy(buf{i}, arg{i}, size{i});' for i, ty in ptr_args)}
+    {' '.join(f'void *buf{i} = b.bo_{i}.map<void *>();' + ('' if i in write_only else f' if (buf{i} != arg{i}) tritonNpuStagingCopy(buf{i}, arg{i}, size{i});') for i, ty in ptr_args)}
 
-    {' '.join(f's.bo_{i}.sync(XCL_BO_SYNC_BO_TO_DEVICE);' for i, ty in ptr_args)}
+    {' '.join(f'b.bo_{i}.sync(XCL_BO_SYNC_BO_TO_DEVICE);' for i, ty in ptr_args if i not in write_only)}
+    std::unique_lock<std::mutex> run_lock(run_mutex());
 
     if (verbosity >= 1)
         std::cout << "Running Kernel." << std::endl;
@@ -2195,8 +2398,9 @@ static void _launch(std::string &err, int gridX, int gridY, int gridZ, {', '.joi
     if (verbosity >= 1)
         std::cout << "Copying results." << std::endl;
     // TODO: Assuming the last tensor is the only output tensor.
-    s.bo_{last_ptr_idx}.sync(XCL_BO_SYNC_BO_FROM_DEVICE);
-    memcpy(arg{last_ptr_idx}, buf{last_ptr_idx}, size{last_ptr_idx});
+    b.bo_{last_ptr_idx}.sync(XCL_BO_SYNC_BO_FROM_DEVICE);
+    run_lock.unlock();
+    if (buf{last_ptr_idx} != arg{last_ptr_idx}) tritonNpuStagingCopy(arg{last_ptr_idx}, buf{last_ptr_idx}, size{last_ptr_idx});
 
     if (verbosity >= 1)
         std::cout << "Launch finished." << std::endl;
@@ -2264,7 +2468,11 @@ static PyObject* launch(PyObject* self, PyObject* args) {{
 static PyMethodDef ModuleMethods[] = {{
   {{"launch", launch, METH_VARARGS, "Entry point for all kernels with this signature"}},
   {{"set_paths", py_set_paths, METH_VARARGS, "Set path to ELF binary and kernel name"}},
-  {{"release_session", py_release_session, METH_NOARGS, "Release this module's hw_context, kernel and buffers"}},
+  {{"release_session", py_release_session, METH_NOARGS, "Release this module's hw_context, kernel and buffers; False, releasing nothing, while a slot is busy"}},
+  {{"reserve", py_reserve, METH_NOARGS, "Reserve a buffer slot for a later launch; returns its index"}},
+  {{"slot_buffer", py_slot_buffer, METH_VARARGS, "(slot, pointer argument position, nbytes) -> writable view of that slot's device buffer"}},
+  {{"use_slot", py_use_slot, METH_VARARGS, "Give a reserved slot to the next launch from this thread"}},
+  {{"release_slot", py_release_slot, METH_VARARGS, "Give back a reserved slot that no launch has taken"}},
   {{NULL, NULL, 0, NULL}} // sentinel
 }};
 
@@ -2503,9 +2711,14 @@ def _note_session(key, mod):
     if not hasattr(mod, "release_session"):
         return  # xclbin and HSA launchers hold no session
     _live_sessions.pop(key, None)
-    while len(_live_sessions) >= _MAX_LIVE_SESSIONS:
-        _, evicted = _live_sessions.popitem(last=False)
-        evicted.release_session()
+    # Oldest first. A session with a busy slot is not given back (its
+    # release_session returns False) and stays, so the count can stay over the
+    # cap until those launches finish.
+    for old in list(_live_sessions):
+        if len(_live_sessions) < _MAX_LIVE_SESSIONS:
+            break
+        if _live_sessions[old].release_session() is not False:
+            del _live_sessions[old]
     _live_sessions[key] = mod
 
 
@@ -2519,8 +2732,9 @@ def _release_all_sessions(keep=None):
     for key, mod in list(_live_sessions.items()):
         if key == keep:
             continue
-        mod.release_session()
-        del _live_sessions[key]
+        # A session with a busy slot stays (see _note_session).
+        if mod.release_session() is not False:
+            del _live_sessions[key]
 
 
 #: Callables that release hardware contexts held outside this backend by an
@@ -2850,11 +3064,16 @@ def compile_module(
             # the caller never built, only for those with a warm cache, so it
             # reproduces on upgrade and never in CI.
             + f"_launcher_{hashlib.md5(launcher_src.encode()).hexdigest()}"
+            # The included header is part of the cache key.
+            + f"_common_{_common_header_hash()}"
             + f"_timing_{autotune_time}"
             + f"_format_{output_format}"
             + f"_link_{link_profile}"
             + f"_npu_{npu_version}"
             + f"_bf16emu_{effective_bf16}"
+            # Passed to aircc after the IR above is fixed, so it does not show
+            # in the IR: without it a changed stack size reuses the old ELF.
+            + f"_stack_{npu_config.core_stack_size}"
             # Which build of the shared HSA runtime this launcher links. That
             # directory is content-addressed, so naming it here rebuilds the
             # launcher whenever the runtime changes -- and a launcher must not
@@ -2956,6 +3175,9 @@ def compile_module(
                         f"-l{py_lib}",
                         "-fPIC",
                         "-Wall",
+                        # tritonNpuStagingCopy spawns threads for the host<->BO
+                        # copies.
+                        "-pthread",
                     ]
                     if link_profile == "hsa":
                         # Link the shared HSA runtime (libtriton_npu_hsa.so),
@@ -2993,6 +3215,7 @@ def compile_module(
                     npu_version,
                     air_proj_path,
                     bf16_emulation=effective_bf16,
+                    stack_size=npu_config.core_stack_size,
                 )
 
                 # Cache format-specific artifacts first, then the .so last.
@@ -3096,6 +3319,24 @@ def compile_module(
     return launch
 
 
+def _write_only_args(src, metadata):
+    """Positional indices of the pointer arguments the kernel writes and never
+    reads, from its TTIR in Triton's cache (`arg_access.write_only_args`)."""
+    from triton.runtime.cache import get_cache_manager
+
+    from .arg_access import write_only_args
+
+    fn = getattr(src, "fn", None)
+    if not hasattr(fn, "params"):
+        return set()  # compiled from IR: no parameters to name
+    path = get_cache_manager(metadata.hash).get_file(f"{metadata.name}.ttir")
+    if path is None:
+        return set()
+    params = [p.name for p in fn.params if not p.is_constexpr]
+    names = write_only_args(Path(path).read_text(), params)
+    return {i for i, n in enumerate(fn.arg_names) if n in names}
+
+
 class NPULauncher(object):
     # Placeholder replaced with the real kernel name at compile time.
     kernel_placeholder_name = "KERNEL_NAME_PLACEHOLDER"
@@ -3142,7 +3383,14 @@ class NPULauncher(object):
             self.output_format = _get_output_format(runtime=runtime)
             if self.output_format == "elf":
                 launcher_src = _generate_elf_launcher(
-                    constants, signature, self.kernel_placeholder_name
+                    constants,
+                    signature,
+                    self.kernel_placeholder_name,
+                    write_only=(
+                        _write_only_args(src, metadata)
+                        if npu_config.skip_write_only_upload
+                        else ()
+                    ),
                 )
             else:
                 launcher_src = _generate_launcher(

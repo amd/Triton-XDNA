@@ -65,6 +65,8 @@ class _NPUConfig:
         self._xrt_dir = MISSING
         self._shared_cache = MISSING
         self._shared_cache_bytes = MISSING
+        self._core_stack_size = MISSING
+        self._skip_write_only_upload = MISSING
 
     # ---- compile_only ----
 
@@ -345,6 +347,37 @@ class _NPUConfig:
     def shared_cache_bytes(self, value: int):
         self._shared_cache_bytes = int(value)
 
+    @property
+    def skip_write_only_upload(self) -> bool:
+        """Do not stage an argument the kernel only writes into device memory.
+
+        Off by default: an output then no longer keeps its previous value where
+        the kernel does not store. Enable for kernels that write every element
+        of their output. Only arguments proven unread
+        (`arg_access.write_only_args`) are skipped.
+        """
+        if self._skip_write_only_upload is not MISSING:
+            return self._skip_write_only_upload
+        return False
+
+    @skip_write_only_upload.setter
+    def skip_write_only_upload(self, value: bool):
+        self._skip_write_only_upload = bool(value)
+
+    @property
+    def core_stack_size(self) -> int:
+        """AIE core stack size in bytes, passed to aircc as ``--stack-size``.
+
+        Raise it when aircc reports ``stack_size = N is insufficient``.
+        """
+        if self._core_stack_size is not MISSING:
+            return self._core_stack_size
+        return 2048
+
+    @core_stack_size.setter
+    def core_stack_size(self, value: int):
+        self._core_stack_size = int(value)
+
     # ---- utilities ----
 
     def reset(self):
@@ -360,6 +393,8 @@ class _NPUConfig:
         self._xrt_dir = MISSING
         self._shared_cache = MISSING
         self._shared_cache_bytes = MISSING
+        self._core_stack_size = MISSING
+        self._skip_write_only_upload = MISSING
 
 
 # Module-level singleton
@@ -393,6 +428,8 @@ def set_config(**kwargs):
         "xrt_dir",
         "shared_cache",
         "shared_cache_bytes",
+        "core_stack_size",
+        "skip_write_only_upload",
     }
     for key, value in kwargs.items():
         if key not in valid_keys:

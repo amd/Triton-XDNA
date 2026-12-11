@@ -11,6 +11,10 @@
 #include <Python.h>
 #include <stdbool.h>
 
+#include <cstring>
+#include <thread>
+#include <vector>
+
 // Result of resolving a kernel pointer argument: the raw device/host address
 // and whether resolution succeeded (a Python error is set when `valid` is
 // false).
@@ -142,4 +146,41 @@ inline long getElementSizeInBytes(PyObject *obj) {
   }
 
   return size;
+}
+
+// Staging copy between a torch tensor and an XRT buffer, split across threads.
+// The thread count scales with the copy size, up to 16.
+inline int tritonNpuCopyThreadCap() {
+  static int n = [] {
+    unsigned hc = std::thread::hardware_concurrency();
+    return (int)(hc ? (hc > 16 ? 16 : hc) : 4);
+  }();
+  return n;
+}
+
+inline void tritonNpuStagingCopy(void *dst, const void *src, size_t n) {
+  // One thread per 2 MB, which is where the spawn stops being visible.
+  const size_t kBytesPerThread = 2u << 20;
+  int cap = tritonNpuCopyThreadCap();
+  int threads = (int)(n / kBytesPerThread);
+  if (threads > cap)
+    threads = cap;
+  if (threads <= 1) {
+    memcpy(dst, src, n);
+    return;
+  }
+  // Page-aligned split, so no two threads fault the same page.
+  const size_t kPage = 4096;
+  size_t chunk = ((n + threads - 1) / threads + kPage - 1) / kPage * kPage;
+  std::vector<std::thread> pool;
+  pool.reserve(threads - 1);
+  for (size_t off = chunk; off < n; off += chunk) {
+    size_t len = (chunk < n - off) ? chunk : n - off;
+    pool.emplace_back([dst, src, off, len] {
+      memcpy((char *)dst + off, (const char *)src + off, len);
+    });
+  }
+  memcpy(dst, src, chunk < n ? chunk : n);
+  for (auto &t : pool)
+    t.join();
 }
