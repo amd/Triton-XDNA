@@ -14,14 +14,14 @@ import triton.language as tl
 sys.path.append(str(Path(__file__).resolve().parent.parent))
 from triton.backends.amd_triton_npu.config import set_config
 
-from npu_util import UnaryNPU, UNARY_BF16
+from npu_util import UnaryNPU, UNARY_BF16, block_offsets
 
 # Constants are inlined below: @jit cannot read a plain module global.
 
 
 @triton.jit
 def _k(X, Y, BLOCK_SIZE: tl.constexpr):
-    o = tl.program_id(0) * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+    o = tl.program_id(0) * BLOCK_SIZE + block_offsets(BLOCK_SIZE)
     x = tl.load(X + o)
 
     # Stable split: softplus(x) = max(x,0) + softplus(-|x|).

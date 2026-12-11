@@ -16,6 +16,7 @@ from triton.backends.amd_triton_npu.config import set_config
 
 sys.path.append(str(Path(__file__).resolve().parent.parent))
 from npu_util import (
+    block_offsets,
     CachedKernel,
     Fill,
     chunked_apply,
@@ -49,7 +50,7 @@ def _sumsq(X, Y, BLOCK_SIZE: tl.constexpr, R: tl.constexpr):
 
 @triton.jit
 def _rms_inv(S, Y, KVAL: tl.constexpr, EPS: tl.constexpr, BLOCK_SIZE: tl.constexpr):
-    o = tl.program_id(0) * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+    o = tl.program_id(0) * BLOCK_SIZE + block_offsets(BLOCK_SIZE)
     s = tl.load(S + o).to(tl.float32)
     # s * (1/KVAL), not s / KVAL: KVAL is constexpr so the reciprocal folds
     tl.store(Y + o, tl.math.rsqrt(s * (1.0 / KVAL) + EPS).to(tl.bfloat16))
@@ -57,7 +58,7 @@ def _rms_inv(S, Y, KVAL: tl.constexpr, EPS: tl.constexpr, BLOCK_SIZE: tl.constex
 
 @triton.jit
 def _mul(A, B, Y, BLOCK_SIZE: tl.constexpr):
-    o = tl.program_id(0) * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+    o = tl.program_id(0) * BLOCK_SIZE + block_offsets(BLOCK_SIZE)
     tl.store(Y + o, tl.load(A + o) * tl.load(B + o))
 
 

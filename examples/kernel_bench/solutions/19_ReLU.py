@@ -15,9 +15,8 @@ import triton.language as tl
 from triton.backends.amd_triton_npu.config import set_config
 
 sys.path.append(str(Path(__file__).resolve().parent.parent))
-from npu_util import CachedKernel, chunked_apply
+from npu_util import CachedKernel, chunked_apply, block_offsets, UNARY_BF16
 
-_TRANSFORM = str(Path(__file__).with_suffix(".mlir"))
 BLOCK = 65536
 CHUNK = 256 * BLOCK
 
@@ -25,7 +24,7 @@ CHUNK = 256 * BLOCK
 @triton.jit
 def _relu_kernel(X, Y, BLOCK_SIZE: tl.constexpr):
     pid = tl.program_id(0)
-    offs = pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+    offs = pid * BLOCK_SIZE + block_offsets(BLOCK_SIZE)
     x = tl.load(X + offs)
     tl.store(Y + offs, tl.maximum(x, 0.0))
 
@@ -33,7 +32,7 @@ def _relu_kernel(X, Y, BLOCK_SIZE: tl.constexpr):
 class ModelNew(torch.nn.Module):
     def __init__(self):
         super().__init__()
-        set_config(transform_tiling_script=_TRANSFORM)
+        set_config(transform_tiling_script=UNARY_BF16)
         self._ck = CachedKernel()
 
     def forward(self, x):

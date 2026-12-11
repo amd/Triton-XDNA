@@ -15,13 +15,20 @@ import triton.language as tl
 from triton.backends.amd_triton_npu.config import set_config
 
 sys.path.append(str(Path(__file__).resolve().parent.parent))
-from npu_util import CachedKernel, chunked_apply, BINARY_BF16, EW_BLOCK, EW_CHUNK
+from npu_util import (
+    CachedKernel,
+    chunked_apply,
+    BINARY_BF16,
+    EW_BLOCK,
+    EW_CHUNK,
+    block_offsets,
+)
 
 
 @triton.jit
 def _mul(X, Y, Z, BLOCK_SIZE: tl.constexpr):
     pid = tl.program_id(0)
-    offs = pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+    offs = pid * BLOCK_SIZE + block_offsets(BLOCK_SIZE)
     x = tl.load(X + offs)
     y = tl.load(Y + offs)
     tl.store(Z + offs, x * y)

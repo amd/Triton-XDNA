@@ -22,6 +22,7 @@ from triton.backends.amd_triton_npu.config import set_config
 sys.path.append(str(Path(__file__).resolve().parent))
 from matmul_util import MatmulNPU, _mm, BN, MM_TRANSFORM
 from npu_util import (
+    block_offsets,
     CachedKernel,
     chunked_apply,
     scratch,
@@ -43,20 +44,20 @@ BINARY_F32 = str(Path(__file__).resolve().parent / "solutions" / "_binary_f32.ml
 # Elementwise kernels. BLOCK_SIZE must be a multiple of the transform's 4096 tile.
 @triton.jit
 def _dw_mul(X, Y, Z, BLOCK_SIZE: tl.constexpr):
-    o = tl.program_id(0) * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+    o = tl.program_id(0) * BLOCK_SIZE + block_offsets(BLOCK_SIZE)
     tl.store(Z + o, tl.load(X + o) * tl.load(Y + o))
 
 
 @triton.jit
 def _dw_max(X, Y, Z, BLOCK_SIZE: tl.constexpr):
-    o = tl.program_id(0) * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+    o = tl.program_id(0) * BLOCK_SIZE + block_offsets(BLOCK_SIZE)
     tl.store(Z + o, tl.maximum(tl.load(X + o), tl.load(Y + o)))
 
 
 @triton.jit
 def _dw_add_f32(A, B, Z, BLOCK_SIZE: tl.constexpr):
     # f32 accumulate: f32 vector add is legal on AIE2P, f32 multiply is not.
-    o = tl.program_id(0) * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+    o = tl.program_id(0) * BLOCK_SIZE + block_offsets(BLOCK_SIZE)
     tl.store(Z + o, tl.load(A + o) + tl.load(B + o))
 
 

@@ -18,6 +18,7 @@ from triton.backends.amd_triton_npu.config import set_config
 sys.path.append(str(Path(__file__).resolve().parent.parent))
 from matmul_util import MatmulNPU, MM_TRANSFORM
 from npu_util import (
+    block_offsets,
     CachedKernel,
     chunked_apply,
     scratch,
@@ -34,27 +35,27 @@ SMALL_BLOCK = EW_BLOCK
 
 @triton.jit
 def _sub(A, Bp, Z, BLOCK_SIZE: tl.constexpr):
-    o = tl.program_id(0) * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+    o = tl.program_id(0) * BLOCK_SIZE + block_offsets(BLOCK_SIZE)
     tl.store(Z + o, tl.load(A + o) - tl.load(Bp + o))
 
 
 @triton.jit
 def _sqrt(X, Y, BLOCK_SIZE: tl.constexpr):
-    o = tl.program_id(0) * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+    o = tl.program_id(0) * BLOCK_SIZE + block_offsets(BLOCK_SIZE)
     x = tl.load(X + o).to(tl.float32)
     tl.store(Y + o, (x * tl.math.rsqrt(x)).to(tl.bfloat16))
 
 
 @triton.jit
 def _relu_shift(X, Y, MARGIN: tl.constexpr, BLOCK_SIZE: tl.constexpr):
-    o = tl.program_id(0) * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+    o = tl.program_id(0) * BLOCK_SIZE + block_offsets(BLOCK_SIZE)
     x = tl.load(X + o).to(tl.float32) + MARGIN
     tl.store(Y + o, tl.maximum(x, 0.0).to(tl.bfloat16))
 
 
 @triton.jit
 def _sqdiff(A, B, Z, BLOCK_SIZE: tl.constexpr):
-    o = tl.program_id(0) * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+    o = tl.program_id(0) * BLOCK_SIZE + block_offsets(BLOCK_SIZE)
     d = tl.load(A + o) - tl.load(B + o)
     tl.store(Z + o, d * d)
 
