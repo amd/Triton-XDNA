@@ -3035,11 +3035,17 @@ def compile_module(
         # Fast path: check if we've already loaded the .pyd for this kernel.
         # The tiling script path is part of the key so the same kernel compiled
         # with different schedules (or scriptless vs a user script) does not
-        # collide on the in-process module cache.
+        # collide on the in-process module cache. So is the launcher: two
+        # kernels can share a name and their IR yet differ in signature or
+        # constexpr parameters, and a launcher built for one then fails on the
+        # other ("function takes exactly N arguments"). And so is the stack
+        # size, which changes the ELF but not the IR.
         input_key = hashlib.md5(
             asm_src + f"_{gridX}_{gridY}_{gridZ}_{kernel_name}"
             f"_{autotune_time}_{output_format}_{link_profile}"
-            f"_{effective_bf16}_{user_script or ''}".encode()
+            f"_{effective_bf16}_{user_script or ''}"
+            f"_{hashlib.md5(launcher_src.encode()).hexdigest()}"
+            f"_{npu_config.core_stack_size}".encode()
         ).hexdigest()
 
         if input_key in _global_module_cache:
