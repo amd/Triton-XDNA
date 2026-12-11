@@ -278,6 +278,10 @@ runs:
         # fused device's calls sync back. No NPU.
         python3 scripts/test_arg_access.py
 
+        # A launcher .so imported a second time (two kernels can share one)
+        # must not re-initialize the launcher loaded last. No NPU.
+        python3 scripts/test_launcher_load.py
+
         # The TTIR loop-invariant code motion: what leaves a loop and what
         # stays. No NPU.
         python3 scripts/test_npu_licm.py
