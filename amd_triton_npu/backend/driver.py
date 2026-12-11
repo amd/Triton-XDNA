@@ -2204,6 +2204,12 @@ static PyObject* py_slot_buffer(PyObject* self, PyObject* args) {{
     Session& s = session();
     std::lock_guard<std::mutex> lock(session_mutex());
     Slot& b = s.slots[slot];
+    // Only a reserved slot not yet handed to a launch: regrowing a buffer a
+    // launch is using would free it under that launch.
+    if (!b.busy || b.handed) {{
+        PyErr_SetString(PyExc_ValueError, "slot_buffer: the slot is not reserved, or is handed to a launch");
+        return NULL;
+    }}
     try {{
         switch (pos) {{
         {' '.join(f'case {n}: if (b.cap{i} < nbytes) {{{{ b.bo_{i} = xrt::ext::bo{{s.device, (size_t)nbytes}}; b.cap{i} = nbytes; }}}} return PyMemoryView_FromMemory((char*)b.bo_{i}.map<void *>(), nbytes, PyBUF_WRITE);' for n, (i, ty) in enumerate(ptr_args))}
@@ -2225,6 +2231,12 @@ static PyObject* py_use_slot(PyObject* self, PyObject* args) {{
     }}
     {{
         std::lock_guard<std::mutex> lock(session_mutex());
+        Slot& b = session().slots[slot];
+        // Two launches on one slot would share its buffers.
+        if (!b.busy || b.handed) {{
+            PyErr_SetString(PyExc_ValueError, "use_slot: the slot is not reserved, or is already handed to a launch");
+            return NULL;
+        }}
         hand_over_slot(slot);
     }}
     pending_slot() = slot;
@@ -2257,11 +2269,14 @@ static PyObject* py_release_slot(PyObject* self, PyObject* args) {{
 // Give the session back. The device is kept: opening it costs ~11 ms and it is
 // not rationed, so there is nothing to gain by releasing it. Everything built
 // from it goes, innermost first, and the next launch rebuilds what it needs.
+//
+// Returns False, releasing nothing, while a slot is busy: reserved for a
+// launch or in one. Waiting instead could never end when the slot's holder is
+// the calling thread, or a thread that needs the GIL this call holds.
 static PyObject* py_release_session(PyObject* self, PyObject* args) {{
     Session& s = session();
     std::unique_lock<std::mutex> lock(session_mutex());
-    // Wait for launches in flight on other threads.
-    slot_cv().wait(lock, [&] {{ return !any_slot_busy(s); }});
+    if (any_slot_busy(s)) Py_RETURN_FALSE;
     for (auto& b : s.slots) {{
         {' '.join(f'b.bo_{i} = xrt::bo(); b.cap{i} = -1;' for i, ty in ptr_args)}
     }}
@@ -2269,7 +2284,7 @@ static PyObject* py_release_session(PyObject* self, PyObject* args) {{
     s.context = xrt::hw_context();
     s.elf = xrt::elf();
     s.ready = false;
-    Py_RETURN_NONE;
+    Py_RETURN_TRUE;
 }}
 
 static PyObject* py_set_paths(PyObject* self, PyObject* args) {{
@@ -2357,8 +2372,9 @@ static void _launch(std::string &err, int gridX, int gridY, int gridZ, {', '.joi
     b.busy = true;
 
     // Grow-only buffers. Equal sizes are the expected case; a larger request
-    // reallocates rather than silently overflowing.
-    {' '.join(f'if (b.cap{i} < size{i}) {{{{ b.bo_{i} = xrt::ext::bo{{s.device, (size_t)size{i}}}; b.cap{i} = size{i}; }}}}' for i, ty in ptr_args)}
+    // reallocates rather than silently overflowing -- except for an argument
+    // staged in the buffer itself (slot_buffer), whose data regrowing would free.
+    {' '.join(f'if (b.cap{i} < size{i}) {{{{ if (b.cap{i} >= 0 && (const void*)arg{i} == b.bo_{i}.map<void *>()) throw std::runtime_error("argument {i} was staged in a slot buffer smaller than it"); b.bo_{i} = xrt::ext::bo{{s.device, (size_t)size{i}}}; b.cap{i} = size{i}; }}}}' for i, ty in ptr_args)}
     lock.unlock();
 
     if (verbosity >= 1)
@@ -2452,7 +2468,7 @@ static PyObject* launch(PyObject* self, PyObject* args) {{
 static PyMethodDef ModuleMethods[] = {{
   {{"launch", launch, METH_VARARGS, "Entry point for all kernels with this signature"}},
   {{"set_paths", py_set_paths, METH_VARARGS, "Set path to ELF binary and kernel name"}},
-  {{"release_session", py_release_session, METH_NOARGS, "Release this module's hw_context, kernel and buffers"}},
+  {{"release_session", py_release_session, METH_NOARGS, "Release this module's hw_context, kernel and buffers; False, releasing nothing, while a slot is busy"}},
   {{"reserve", py_reserve, METH_NOARGS, "Reserve a buffer slot for a later launch; returns its index"}},
   {{"slot_buffer", py_slot_buffer, METH_VARARGS, "(slot, pointer argument position, nbytes) -> writable view of that slot's device buffer"}},
   {{"use_slot", py_use_slot, METH_VARARGS, "Give a reserved slot to the next launch from this thread"}},
@@ -2695,9 +2711,14 @@ def _note_session(key, mod):
     if not hasattr(mod, "release_session"):
         return  # xclbin and HSA launchers hold no session
     _live_sessions.pop(key, None)
-    while len(_live_sessions) >= _MAX_LIVE_SESSIONS:
-        _, evicted = _live_sessions.popitem(last=False)
-        evicted.release_session()
+    # Oldest first. A session with a busy slot is not given back (its
+    # release_session returns False) and stays, so the count can stay over the
+    # cap until those launches finish.
+    for old in list(_live_sessions):
+        if len(_live_sessions) < _MAX_LIVE_SESSIONS:
+            break
+        if _live_sessions[old].release_session() is not False:
+            del _live_sessions[old]
     _live_sessions[key] = mod
 
 
@@ -2711,8 +2732,9 @@ def _release_all_sessions(keep=None):
     for key, mod in list(_live_sessions.items()):
         if key == keep:
             continue
-        mod.release_session()
-        del _live_sessions[key]
+        # A session with a busy slot stays (see _note_session).
+        if mod.release_session() is not False:
+            del _live_sessions[key]
 
 
 #: Callables that release hardware contexts held outside this backend by an
@@ -3304,12 +3326,15 @@ def _write_only_args(src, metadata):
 
     from .arg_access import write_only_args
 
+    fn = getattr(src, "fn", None)
+    if not hasattr(fn, "params"):
+        return set()  # compiled from IR: no parameters to name
     path = get_cache_manager(metadata.hash).get_file(f"{metadata.name}.ttir")
     if path is None:
         return set()
-    params = [p.name for p in src.fn.params if not p.is_constexpr]
+    params = [p.name for p in fn.params if not p.is_constexpr]
     names = write_only_args(Path(path).read_text(), params)
-    return {i for i, n in enumerate(src.fn.arg_names) if n in names}
+    return {i for i, n in enumerate(fn.arg_names) if n in names}
 
 
 class NPULauncher(object):

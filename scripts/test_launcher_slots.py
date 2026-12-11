@@ -110,6 +110,30 @@ def main():
 
     check(returns(staged_in_place), "a launch on a staged slot gives it back")
 
+    def misuse():
+        s = mod.reserve()
+        ok = mod.release_session() is False  # busy: kept, and no wait
+        mod.use_slot(s)
+        try:
+            mod.slot_buffer(s, 0, N * 2)  # handed to a launch already
+            ok = False
+        except ValueError:
+            pass
+        mod.release_slot(s)
+        try:
+            mod.use_slot(s)  # no longer reserved
+            ok = False
+        except ValueError:
+            pass
+        if not ok:
+            raise AssertionError("a busy session was released, or a misuse accepted")
+
+    check(
+        returns(misuse),
+        "release_session keeps a busy session without waiting; "
+        "use_slot and slot_buffer refuse slots not reserved",
+    )
+
     # Another thread's slot: release_slot from here must leave it busy.
     held = []
     returns(lambda: held.append(mod.reserve()))

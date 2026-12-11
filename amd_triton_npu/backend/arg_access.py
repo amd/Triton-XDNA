@@ -16,9 +16,23 @@ import os
 import tempfile
 
 #: ops whose operand 0 is the address written
-_WRITES = ("tt.store", "tt.atomic_rmw", "tt.atomic_cas", "tt.descriptor_store")
+_WRITES = (
+    "tt.store",
+    "tt.atomic_rmw",
+    "tt.atomic_cas",
+    "tt.descriptor_store",
+    "tt.descriptor_scatter",
+    "tt.descriptor_reduce",
+)
 #: ops whose operand 0 is the address read
-_READS = ("tt.load", "tt.atomic_rmw", "tt.atomic_cas", "tt.descriptor_load")
+_READS = (
+    "tt.load",
+    "tt.atomic_rmw",
+    "tt.atomic_cas",
+    "tt.descriptor_load",
+    "tt.descriptor_gather",
+    "tt.descriptor_reduce",
+)
 
 
 def _is_ptr(value):
