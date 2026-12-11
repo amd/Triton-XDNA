@@ -3,7 +3,9 @@
 """KernelBench level1 / 34_InstanceNorm (NPU).
 Normalizes over (H,W) per (batch, channel) group: y = (x - mean)/sqrt(var + eps).
 Per-group sums via ones-matmul reductions on the NPU, two-pass variance, rsqrt
-with a Newton step, broadcast normalize.
+with a Newton step, broadcast normalize. The centered x - mean stays in f32 and
+the normalize runs in f32: rounding it to bf16 between the two passes was a
+second rounding that torch's bf16 InstanceNorm does not make.
 """
 
 import sys
@@ -16,6 +18,7 @@ from triton.backends.amd_triton_npu.config import set_config
 
 sys.path.append(str(Path(__file__).resolve().parent.parent))
 from matmul_util import MatmulNPU, _rows_sum, _rows_sumsq
+from conv_util import BINARY_F32
 from npu_util import (
     CachedKernel,
     chunked_apply,
@@ -88,17 +91,17 @@ class ModelNew(MatmulNPU):
         set_config(transform_tiling_script=UNARY_BF16)
         mean = self._stat(s, _scale, self._scck, C=1.0 / M)
 
-        # 2. center: t = x - mean (broadcast per group)
-        set_config(transform_tiling_script=BINARY_BF16)
-        t = torch.empty(G * M, dtype=torch.bfloat16)
+        # 2. center: t = x - mean (broadcast per group), in f32
+        set_config(transform_tiling_script=BINARY_F32)
+        t = torch.empty(G * M, dtype=torch.float32)
         chunked_apply(
             self._subbck,
             _sub,
             t,
-            [xf, RowBroadcast(mean[:G], M)],
+            [xf, RowBroadcast(mean[:G].float(), M)],
             EW_BLOCK,
             EW_CHUNK,
-            in_dtype=torch.bfloat16,
+            in_dtype=torch.float32,
         )
 
         # 3. var = mean(t^2) -> rstd
@@ -108,15 +111,15 @@ class ModelNew(MatmulNPU):
         rstd = torch.empty(P, dtype=torch.bfloat16)
         chunked_apply(self._rstck, _rstd, rstd, [var], EW_BLOCK, P, EPSV=EPS)
 
-        # 4. normalize: y = t * rstd (broadcast per group), in place
-        set_config(transform_tiling_script=BINARY_BF16)
+        # 4. normalize: y = t * rstd (broadcast per group), in place, in f32
+        set_config(transform_tiling_script=BINARY_F32)
         chunked_apply(
             self._mulck,
             _mul,
             t,
-            [t, RowBroadcast(rstd[:G], M)],
+            [t, RowBroadcast(rstd[:G].float(), M)],
             EW_BLOCK,
             EW_CHUNK,
-            in_dtype=torch.bfloat16,
+            in_dtype=torch.float32,
         )
         return t.view(BN, C, H, W)
