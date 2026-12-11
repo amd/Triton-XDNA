@@ -2729,11 +2729,16 @@ def _note_session(key, mod):
     """Record that ``mod`` is about to hold a session, evicting if needed.
 
     Called before every launch, so the order tracks actual use rather than
-    creation order.
+    creation order. Several keys can share one module (see _load_launcher), and
+    so one session: the module is listed once, under the key it was last
+    launched by, or it would count twice against the cap and evicting one key
+    would release the session the other is using.
     """
     if not hasattr(mod, "release_session"):
         return  # xclbin and HSA launchers hold no session
     _live_sessions.pop(key, None)
+    for alias in [k for k, m in _live_sessions.items() if m is mod]:
+        del _live_sessions[alias]
     # Oldest first. A session with a busy slot is not given back (its
     # release_session returns False) and stays, so the count can stay over the
     # cap until those launches finish.
