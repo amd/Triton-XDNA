@@ -170,18 +170,34 @@ def derive_tolerance(ref_model, inputs, ref_out):
 
 
 # KernelBench's own check in bf16 (src/kernelbench/eval.py at 423217d9): the
-# reference Model and its inputs cast to bf16, then allclose at this atol and
-# rtol. Reported beside the gate above, which grades against the f32 reference.
+# reference Model and the candidate both run on the inputs cast to bf16, then
+# allclose at this atol and rtol. Reported beside the gate above, which grades
+# against the f32 reference on the f32 inputs.
 KB_BF16_TOL = 1e-2
 
 
-def kernelbench_bf16(ref_model, inputs, out):
-    """KernelBench's bf16 verdict on `out`: True, False, or None when the
+def bf16_rounded(inputs):
+    """The inputs rounded to bf16, kept in their own dtype: the values
+    KernelBench's bf16 mode passes, in the dtype the solutions take."""
+    return [
+        (
+            x.to(torch.bfloat16).to(x.dtype)
+            if torch.is_tensor(x) and x.is_floating_point()
+            else x
+        )
+        for x in inputs
+    ]
+
+
+def kernelbench_bf16(ref_model, inputs, new_model):
+    """KernelBench's bf16 verdict on `new_model`: True, False, or None when the
     reference has no CPU bf16 kernel."""
     try:
         bf_out = bf16_twin(ref_model, inputs)
     except Exception:
         return None
+    with torch.no_grad():
+        out = new_model(*bf16_rounded(inputs))
     ok, _ = compare(out, bf_out, KB_BF16_TOL, KB_BF16_TOL)
     return ok
 

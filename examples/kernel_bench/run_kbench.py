@@ -261,8 +261,10 @@ def run_problem(stem, verbose=False, seeds=SEEDS, timed=True):
                 "atol": atol,
                 "rtol": rtol,
             }
-        kb.append(gate.kernelbench_bf16(ref_model, inputs, out))
         ok, why = gate.compare(out, ref_out, atol, rtol)
+        del out
+        if ok:
+            kb.append(gate.kernelbench_bf16(ref_model, inputs, new_model))
         if not ok:
             return {
                 "stem": stem,
@@ -274,7 +276,6 @@ def run_problem(stem, verbose=False, seeds=SEEDS, timed=True):
                 "dispatches": gate.dispatches(),
                 "constrained": f"{constrained:.4f}",
             }
-        del out
 
     kb_bf16 = "n/a" if None in kb else "pass" if all(kb) else "fail"
     n_disp = gate.dispatches()
