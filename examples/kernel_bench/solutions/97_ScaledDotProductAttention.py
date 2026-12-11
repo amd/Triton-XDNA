@@ -19,6 +19,7 @@ from triton.backends.amd_triton_npu.config import set_config
 sys.path.append(str(Path(__file__).resolve().parent.parent))
 from matmul_util import MatmulNPU, MM_TRANSFORM, _mm, BM, BN
 from npu_util import (
+    block_offsets,
     CachedKernel,
     chunked_apply,
     run_overlapped,
@@ -32,27 +33,27 @@ from npu_util import (
 
 @triton.jit
 def _exp(X, Y, BLOCK_SIZE: tl.constexpr):
-    o = tl.program_id(0) * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+    o = tl.program_id(0) * BLOCK_SIZE + block_offsets(BLOCK_SIZE)
     x = tl.load(X + o).to(tl.float32)
     tl.store(Y + o, tl.exp(x).to(tl.bfloat16))
 
 
 @triton.jit
 def _scale(X, Y, SC: tl.constexpr, BLOCK_SIZE: tl.constexpr):
-    o = tl.program_id(0) * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+    o = tl.program_id(0) * BLOCK_SIZE + block_offsets(BLOCK_SIZE)
     tl.store(Y + o, (tl.load(X + o).to(tl.float32) * SC).to(tl.bfloat16))
 
 
 @triton.jit
 def _recip(S, Y, BLOCK_SIZE: tl.constexpr):
-    o = tl.program_id(0) * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+    o = tl.program_id(0) * BLOCK_SIZE + block_offsets(BLOCK_SIZE)
     s = tl.load(S + o).to(tl.float32)
     tl.store(Y + o, tl.math.rsqrt(s * s).to(tl.bfloat16))  # 1/s (s > 0)
 
 
 @triton.jit
 def _mul(X, Y, Z, BLOCK_SIZE: tl.constexpr):
-    o = tl.program_id(0) * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+    o = tl.program_id(0) * BLOCK_SIZE + block_offsets(BLOCK_SIZE)
     tl.store(Z + o, tl.load(X + o) * tl.load(Y + o))
 
 

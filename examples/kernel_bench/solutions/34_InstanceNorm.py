@@ -20,6 +20,7 @@ sys.path.append(str(Path(__file__).resolve().parent.parent))
 from matmul_util import MatmulNPU, _rows_sum, _rows_sumsq
 from conv_util import BINARY_F32
 from npu_util import (
+    block_offsets,
     CachedKernel,
     chunked_apply,
     RowBroadcast,
@@ -38,19 +39,19 @@ P = 2 * EW_BLOCK  # grid 2; single-program grids do not build
 
 @triton.jit
 def _scale(X, Y, C: tl.constexpr, BLOCK_SIZE: tl.constexpr):
-    o = tl.program_id(0) * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+    o = tl.program_id(0) * BLOCK_SIZE + block_offsets(BLOCK_SIZE)
     tl.store(Y + o, tl.load(X + o).to(tl.float32) * C)
 
 
 @triton.jit
 def _sub(A, B, Z, BLOCK_SIZE: tl.constexpr):
-    o = tl.program_id(0) * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+    o = tl.program_id(0) * BLOCK_SIZE + block_offsets(BLOCK_SIZE)
     tl.store(Z + o, tl.load(A + o) - tl.load(B + o))
 
 
 @triton.jit
 def _rstd(X, Y, EPSV: tl.constexpr, BLOCK_SIZE: tl.constexpr):
-    o = tl.program_id(0) * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+    o = tl.program_id(0) * BLOCK_SIZE + block_offsets(BLOCK_SIZE)
     x = tl.load(X + o).to(tl.float32) + EPSV
     r = tl.math.rsqrt(x)
     r = r * (1.5 - 0.5 * x * r * r)  # one Newton step (aie rsqrt is ~1% approx)
@@ -59,7 +60,7 @@ def _rstd(X, Y, EPSV: tl.constexpr, BLOCK_SIZE: tl.constexpr):
 
 @triton.jit
 def _mul(X, Y, Z, BLOCK_SIZE: tl.constexpr):
-    o = tl.program_id(0) * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+    o = tl.program_id(0) * BLOCK_SIZE + block_offsets(BLOCK_SIZE)
     tl.store(Z + o, tl.load(X + o) * tl.load(Y + o))
 
 

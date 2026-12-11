@@ -18,6 +18,7 @@ from triton.backends.amd_triton_npu.config import set_config
 sys.path.append(str(Path(__file__).resolve().parent.parent))
 from matmul_util import MatmulNPU
 from npu_util import (
+    block_offsets,
     CachedKernel,
     chunked_apply,
     Repeat,
@@ -45,7 +46,7 @@ def _sq(X, Y, BLOCK_SIZE: tl.constexpr, R: tl.constexpr):
 
 @triton.jit
 def _mul(X, Y, Z, BLOCK_SIZE: tl.constexpr):
-    o = tl.program_id(0) * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+    o = tl.program_id(0) * BLOCK_SIZE + block_offsets(BLOCK_SIZE)
     tl.store(Z + o, tl.load(X + o) * tl.load(Y + o))
 
 

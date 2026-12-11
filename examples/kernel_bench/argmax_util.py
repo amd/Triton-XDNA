@@ -22,6 +22,7 @@ from triton.backends.amd_triton_npu.config import set_config
 
 sys.path.append(str(Path(__file__).resolve().parent))
 from npu_util import (
+    block_offsets,
     CachedKernel,
     Repeat,
     chunked_apply,
@@ -39,14 +40,14 @@ BATCH = 64
 
 @triton.jit
 def _max2(A, B, Z, BLOCK_SIZE: tl.constexpr):
-    o = tl.program_id(0) * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+    o = tl.program_id(0) * BLOCK_SIZE + block_offsets(BLOCK_SIZE)
     tl.store(Z + o, tl.maximum(tl.load(A + o), tl.load(B + o)))
 
 
 @triton.jit
 def _min2(A, B, Z, BLOCK_SIZE: tl.constexpr):
     # arith.minnumf on bf16 is illegal while maxnumf is legal.
-    o = tl.program_id(0) * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+    o = tl.program_id(0) * BLOCK_SIZE + block_offsets(BLOCK_SIZE)
     a = tl.load(A + o)
     b = tl.load(B + o)
     tl.store(Z + o, -tl.maximum(-a, -b))
@@ -55,14 +56,14 @@ def _min2(A, B, Z, BLOCK_SIZE: tl.constexpr):
 @triton.jit
 def _apply_mask(CUR, ALIVE, Z, BLOCK_SIZE: tl.constexpr):
     """Z = CUR where ALIVE==1, else -BIG. ALIVE is 0.0/1.0."""
-    o = tl.program_id(0) * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+    o = tl.program_id(0) * BLOCK_SIZE + block_offsets(BLOCK_SIZE)
     tl.store(Z + o, tl.load(CUR + o) + (tl.load(ALIVE + o) - 1.0) * 1.0e30)
 
 
 @triton.jit
 def _eq(A, R, Z, BLOCK_SIZE: tl.constexpr):
     """Z = 1.0 where A == R else 0.0. Both select arms must stay bf16."""
-    o = tl.program_id(0) * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+    o = tl.program_id(0) * BLOCK_SIZE + block_offsets(BLOCK_SIZE)
     a = tl.load(A + o)
     one = a * 0.0 + 1.0
     tl.store(Z + o, tl.where(a == tl.load(R + o), one, a * 0.0))
@@ -71,7 +72,7 @@ def _eq(A, R, Z, BLOCK_SIZE: tl.constexpr):
 @triton.jit
 def _sel(ALIVE, V, Z, BLOCK_SIZE: tl.constexpr):
     """Z = V where ALIVE==1, else BIG (for a subsequent min)."""
-    o = tl.program_id(0) * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+    o = tl.program_id(0) * BLOCK_SIZE + block_offsets(BLOCK_SIZE)
     a = tl.load(ALIVE + o)
     v = tl.load(V + o)
     tl.store(Z + o, tl.where(a == a * 0.0 + 1.0, v, v * 0.0 + 1.0e30))
@@ -79,7 +80,7 @@ def _sel(ALIVE, V, Z, BLOCK_SIZE: tl.constexpr):
 
 @triton.jit
 def _add_f32(A, B, Z, BLOCK_SIZE: tl.constexpr):
-    o = tl.program_id(0) * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+    o = tl.program_id(0) * BLOCK_SIZE + block_offsets(BLOCK_SIZE)
     tl.store(Z + o, tl.load(A + o) + tl.load(B + o))
 
 

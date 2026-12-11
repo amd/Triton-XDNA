@@ -13,13 +13,13 @@ import triton
 import triton.language as tl
 
 sys.path.append(str(Path(__file__).resolve().parent.parent))
-from npu_util import UnaryNPU, UNARY_BF16
+from npu_util import UnaryNPU, UNARY_BF16, block_offsets
 
 
 @triton.jit
 def _k(X, Y, BLOCK_SIZE: tl.constexpr):
     pid = tl.program_id(0)
-    offs = pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+    offs = pid * BLOCK_SIZE + block_offsets(BLOCK_SIZE)
     x = tl.load(X + offs).to(tl.float32)
     inner = 0.7978845608028654 * (x + 0.044715 * x * x * x)
     tanh = (
