@@ -47,9 +47,6 @@ DEFAULT_SKIPPED_EXAMPLES = {
     # or decode build.
     "gemma4_e2b_flash",
     "gemma4_e4b_flash",
-    # Its own driver, not the harness's; needs the weights and mlir-air's
-    # sources. Its gate is `make verify`.
-    "hy_memory_30b_a3b_q4nx",
     # Not an example: the harness the *_q4nx examples share. Its files are
     # libraries, and the two with a __main__ are build steps -- running
     # decode_build.py as a "test" lowers the whole decode.
@@ -92,7 +89,6 @@ SCRIPTLESS_UNSUPPORTED = {
         "gemma3_4b_q4nx": "npu2-only example",
         "gemma4_e2b_q4nx": "npu2-only example",
         "gemma4_e4b_q4nx": "npu2-only example",
-        "hy_memory_30b_a3b_q4nx": "npu2-only example",
     },
     "aie2p": {},
 }

@@ -25,7 +25,6 @@ Complete models—not just single operators—built by composing Triton kernels 
 | [Gemma4-E4B (Q4NX)](gemma4_e4b_q4nx/) | Gemma4-E2B's architecture at D 2560 and 42 layers, with two KV heads. mlir-air's fused NPU prefill, and the superkernel decode or mlir-air's per-layer-embedding one. | bf16 prefill, q4nx decode | [gemma4_e4b_q4nx/](gemma4_e4b_q4nx/) |
 | [Gemma4-E2B flash (image)](gemma4_e2b_flash/) | An image turn on Gemma4-E2B: the vision tower encodes the image's patches into soft tokens that take the place of the image placeholders in the prompt. The tower, the prefill and the decode each run on the NPU or the iGPU. | bf16 vision + prefill, q4nx decode | [gemma4_e2b_flash/](gemma4_e2b_flash/) |
 | [Gemma4-E4B flash (image)](gemma4_e4b_flash/) | Gemma4-E2B flash's image turn on the Gemma4-E4B checkpoint, whose soft tokens are projected to D 2560. | bf16 vision + prefill, q4nx decode | [gemma4_e4b_flash/](gemma4_e4b_flash/) |
-| [Hy-Memory-30B-A3B](hy_memory_30b_a3b_q4nx/) | A mixture-of-experts model (48 layers, 128 experts, 8 a token). The decode as Triton superkernels: the 48 layers in one dispatch with the router fetching each token's experts on the device, and the LM head; each token checked against mlir-air's CPU reference. | q4_k decode | [hy_memory_30b_a3b_q4nx/](hy_memory_30b_a3b_q4nx/) |
 
 ## Operator Dashboard
 
