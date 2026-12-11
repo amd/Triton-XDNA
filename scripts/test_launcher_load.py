@@ -8,7 +8,7 @@ two kernels can share one cached .so. Importing such an extension again makes
 CPython re-initialize the module it has under that name -- the launcher loaded
 last -- with this .so's functions. driver._load_launcher imports each .so once.
 
-Builds three such modules with the C compiler; needs no NPU.
+Builds three such modules with gcc; needs no NPU.
 """
 
 import os
@@ -42,9 +42,8 @@ def build(tmp, n):
     c, so = os.path.join(d, "m.c"), os.path.join(d, "__npu_dispatch.so")
     with open(c, "w") as f:
         f.write(SRC % n)
-    cc = os.environ.get("CC", "gcc")
     inc = sysconfig.get_paths()["include"]
-    subprocess.run([cc, "-shared", "-fPIC", f"-I{inc}", c, "-o", so], check=True)
+    subprocess.run(["gcc", "-shared", "-fPIC", f"-I{inc}", c, "-o", so], check=True)
     return so
 
 
