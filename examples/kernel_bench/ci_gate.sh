@@ -32,6 +32,11 @@ rm -f "$TSV"
 # f32 min normal. Both are full gates (gate.py); anything else fails.
 bad=$(tail -n +2 "$TSV" | awk -F'\t' '$2 !~ /^(correct|correct-f64ref|correct-underflow)$/')
 n=$(($(wc -l < "$TSV") - 1))
+want=$(ls "$KBENCH_ROOT/level1"/*.py | wc -l)
+if [[ "$n" -ne "$want" || "$n" -eq 0 ]]; then
+    echo "❌ KernelBench Level 1: $n results for $want problems"
+    exit 1
+fi
 if [[ -n "$bad" ]]; then
     echo "❌ KernelBench Level 1: problems not graded correct:"
     printf '%s\n' "$bad" | cut -c1-300
