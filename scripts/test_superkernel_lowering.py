@@ -16,9 +16,10 @@
                   or -Xllc each, commas kept
   call buffers    a buffer only a call reads stays, with the call, through the
                   herds' rewrites; one nothing reads goes
-  write through   a core's vector writes into its own buffer through a view
-                  of it name the buffer, at the view's offset, so that AIR
-                  orders them before the transfers that send the buffer
+  write through   a core's vector writes into a buffer it sends, through a
+                  view of it, name the buffer, at the view's offset, so that
+                  AIR orders them before the transfers that send the buffer;
+                  writes into a buffer nothing sends stay on their views
 
 Needs no NPU.
 
@@ -530,6 +531,7 @@ def bd_wraps():
 def write_through():
     text = """
 module {
+  air.channel @c [1]
   func.func @k(%arg: memref<64xbf16, 2 : i32>, %i: index) {
     %c1 = arith.constant 1 : index
     air.herd tile (%tx, %ty) in (%sx=%c1, %sy=%c1) args(%a=%arg, %d=%i) : memref<64xbf16, 2 : i32>, index {
@@ -548,6 +550,10 @@ module {
       vector.transfer_write %v, %w[%c0] {in_bounds = [true]} : vector<16xbf16>, memref<16xbf16, strided<[2]>, 2 : i32>
       %c8 = arith.constant 8 : index
       vector.transfer_write %v, %s[%c8] {in_bounds = [false]} : vector<16xbf16>, memref<16xbf16, strided<[1], offset: 32>, 2 : i32>
+      air.channel.put @c[%c0] (%y[] [] []) : (memref<64xbf16, 2 : i32>)
+      %z = memref.alloc() : memref<64xbf16, 2 : i32>
+      %r = memref.reinterpret_cast %z to offset: [32], sizes: [16], strides: [1] : memref<64xbf16, 2 : i32> to memref<16xbf16, strided<[1], offset: 32>, 2 : i32>
+      vector.transfer_write %v, %r[%c0] {in_bounds = [true]} : vector<16xbf16>, memref<16xbf16, strided<[1], offset: 32>, 2 : i32>
     }
     return
   }
@@ -583,9 +589,10 @@ module {
     )
     others = [w.operands[1].owner.name for w in writes if w not in base]
     check(
-        others.count("memref.reinterpret_cast") == 4,
+        others.count("memref.reinterpret_cast") == 5,
         "write through: a masked write, a view of a buffer the herd is passed, "
-        "a strided view and one not known in bounds are left as they are",
+        "a strided view, one not known in bounds and a view of a buffer no "
+        "transfer reads are left as they are",
     )
 
 
