@@ -5,6 +5,14 @@
 The kernel computes C[BM,BN] = A[BM,K] @ B[K,BN] with full K; the transform
 (_matmul_bf16.mlir) tiles K and maps M/N sub-tiles onto the herd. Transposes
 are expressed through strides.
+
+Precision: the transform is matmul_transform.generate_matmul_transform with
+pack (8, 8, 8), an 8x8x8 contraction, which AIE2P runs as BFP16 (mlir-aie's
+AIE2P_BFP16 recipe): the bf16 operands share one exponent per eight values
+along K, so a small value beside a large one keeps fewer than bf16's eight
+significant bits. Accumulation is f32. Pack (8, 4, 8) selects the exact bf16
+recipe (AIE2P_BF16Elem) instead; it meets KernelBench's bf16 tolerance where
+BFP16 does not, at about 3x the time (README, Precision).
 """
 
 import sys

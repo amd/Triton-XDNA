@@ -61,19 +61,15 @@ CI runs `ci_gate.sh`, which fails unless every problem is `correct`,
 
 ## Results
 
-Measured 2026-12-09 on Strix Halo (90 and 93: 2026-12-10). Times are the
+Measured 2026-12-09 on Strix Halo (90 and 93: 2026-12-10; 34: 2026-12-11). Times are the
 mean `forward()` wall time of three after one warmup, including all host-side
 work. CPU is the stock reference under torch eager, f32, 16 threads.
 
 - 98 correct, 1 correct against an f64 reference [1], 1 correct against an
   f64 reference at the f32 min normal [2].
-- Against KernelBench's own bf16 check [3]: 63 pass, 36 fail, 1 not
-  applicable. On the failing matmul, convolution and scan problems measured
-  (9, 14, 50, 57, 63, 82, 87, 89, 93), the NPU output's worst element is 1.9
-  to 3.5 times further from the f32 reference than KernelBench's bf16
-  reference's is (seed 0); the gate above, at 8 times the bf16 gap, passes
-  them. Matmuls accumulate in f32 (`_matmul_bf16.mlir`); where the extra error
-  comes from is not yet known.
+- Against KernelBench's own bf16 check [3]: 66 pass, 33 fail, 1 not
+  applicable. The failures are the problems built on matmuls, which run in
+  BFP16 (see Precision).
 - The NPU path is at or under the CPU time on 36 of the 100 problems.
 
 | # | Problem | NPU ms | CPU ms | Status | KernelBench bf16 [3] | On NPU | On host CPU |
@@ -111,7 +107,7 @@ work. CPU is the stock reference under torch eager, f32, 16 threads.
 | 31 | ELU | 576 | 297 | correct | pass | ELU | reshape |
 | 32 | HardTanh | 450 | 297 | correct | pass | clamp(x, -1, 1) | reshape |
 | 33 | BatchNorm | 838 | 303 | correct | pass | sums, sums of squares, rsqrt, normalize | reshape, pad, cast, stat broadcast |
-| 34 | InstanceNorm | 1437 | 477 | correct | fail | sums, sums of squares, rsqrt, normalize | reshape, pad, cast, stat broadcast |
+| 34 | InstanceNorm | 2326 | 477 | correct | pass | sums, sums of squares, rsqrt, f32 center and normalize | reshape, pad, cast, stat broadcast |
 | 35 | GroupNorm | 1442 | 404 | correct | pass | sums, sums of squares, rsqrt, normalize | reshape, pad, cast, stat broadcast |
 | 36 | RMSNorm | 796 | 1032 | correct | pass | sum of squares, rsqrt, multiply | permute, pad, cast |
 | 37 | FrobeniusNorm | 764 | 558 | correct vs f64 [1] | pass | square, global sum, multiply by 1/norm | scalar sqrt and reciprocal of the norm |
@@ -128,8 +124,8 @@ work. CPU is the stock reference under torch eager, f32, 16 threads.
 | 48 | Mean_reduction_over_a_dimension | 309 | 89 | correct | pass | sum as ones-matmul | divide by K |
 | 49 | Max_reduction_over_a_dimension | 331 | 485 | correct | pass | max reduction | pad, gather, slice |
 | 50 | conv_standard_2D__square_input__square_kernel | 94 | 39 | correct | fail | matmul (all MACs, bias) | im2col, pad, cast |
-| 51 | Argmax_over_a_dimension | 10699 | 720 | correct | fail | bf16 compare/select/max tree over key bytes, f32 index adds | permute, pad, key bytes from the float bits, int64 cast |
-| 52 | Argmin_over_a_dimension | 11167 | 702 | correct | fail | bf16 compare/select/max tree over key bytes, f32 index adds | permute, pad, key bytes from the float bits, int64 cast |
+| 51 | Argmax_over_a_dimension | 10699 | 720 | correct | pass | bf16 compare/select/max tree over key bytes, f32 index adds | permute, pad, key bytes from the float bits, int64 cast |
+| 52 | Argmin_over_a_dimension | 11167 | 702 | correct | pass | bf16 compare/select/max tree over key bytes, f32 index adds | permute, pad, key bytes from the float bits, int64 cast |
 | 53 | Min_reduction_over_a_dimension | 370 | 456 | correct | pass | min reduction as -max(-x) | pad, reshape |
 | 54 | conv_standard_3D__square_input__square_kernel | 291 | 129 | correct | fail | matmul (all MACs, bias) | im2col, pad, cast |
 | 55 | conv_standard_2D__asymmetric_input__square_kernel | 496 | 506 | correct | fail | matmul (all MACs, bias) | im2col, pad, cast |
@@ -192,10 +188,11 @@ zero. It is graded against f64 with an atol of the f32 min normal
 blocked scan runs 1088 NPU dispatches.
 
 [3] KernelBench's check in bf16 (`src/kernelbench/eval.py` at `423217d9`): the
-reference `Model` and its inputs cast to bf16, then `allclose` at atol = rtol =
-1e-2, over the same three draws (`gate.kernelbench_bf16`, column `kb_bf16` of
-the TSV). Reported, not gated. Not applicable to `46_Average_Pooling_3D`, whose
-reference has no CPU bf16 kernel.
+reference `Model` and the solution both run on the inputs cast to bf16, then
+`allclose` at atol = rtol = 1e-2, over the same three draws
+(`gate.kernelbench_bf16`, column `kb_bf16` of the TSV). Reported, not gated.
+Not applicable to `46_Average_Pooling_3D`, whose reference has no CPU bf16
+kernel.
 
 ### Solutions that pass but are not general
 
@@ -211,6 +208,23 @@ reference has no CPU bf16 kernel.
 | Activations (19 to 32, 88) | The benchmark's inputs are in [0, 1), so the gate does not exercise negative or large inputs |
 | 23, 24, 33, 34, 35, 37, 38, 39, 40 | Input shape hard-coded to the benchmark's |
 | Transposed convs | No bias |
+
+## Precision
+
+Matmuls run in BFP16, not bf16, and so do the convolutions, sums and scans
+built on them. mlir-aie lowers the 8x8x8 bf16 contraction of
+`_matmul_bf16.mlir` to AIE2P's BFP16 multiply: eight values along K share one
+exponent and keep 8-bit mantissas, accumulated in f32. A value much smaller
+than the largest of its eight loses bits. On `9_Tall_skinny` (K = 32) that is
+a 1e-3 median and 9e-3 worst relative error against the exact product of the
+bf16 inputs, where bf16 multiplies with f32 accumulation are within 3e-7.
+
+This is what puts the failing problems in column [3] outside KernelBench's
+bf16 tolerance. Generating the transform with pack (8, 4, 8) selects
+mlir-aie's exact bf16 recipe (AIE2P_BF16Elem) and brings all of them within it
+(99 pass, 1 not applicable; measured 2026-12-11), at 2.9 times the NPU time in
+geometric mean over the level and up to 10 times on the convolutions. The
+solutions keep BFP16.
 
 ## NPU and CPU split
 
