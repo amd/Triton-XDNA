@@ -181,10 +181,23 @@ def _check_pins(herds):
         taken |= got
 
 
+def _append_inputs(f, types):
+    """Function `f`'s type with `types` appended to its inputs (its block's
+    arguments added already)."""
+    from air.ir import FunctionType, TypeAttr
+
+    if not types:
+        return
+    ft = FunctionType(TypeAttr(f.attributes["function_type"]).value)
+    f.attributes["function_type"] = TypeAttr.get(
+        FunctionType.get(list(ft.inputs) + list(types), list(ft.results))
+    )
+
+
 def _herd_ids_as_args(f):
     """Replace kernel function `f`'s herd ids (`air.herd_id`) by i32 arguments
     appended to it. Returns the axes, in the order of the new arguments."""
-    from air.ir import FunctionType, IntegerType, Location, TypeAttr
+    from air.ir import IntegerType, Location
 
     block = f.regions[0].blocks[0]
     prefix = "air.herd_id."
@@ -202,10 +215,7 @@ def _herd_ids_as_args(f):
     for o in ids:
         o.results[0].replace_all_uses_with(args[axis[o]])
         o.operation.erase()
-    ft = FunctionType(TypeAttr(f.attributes["function_type"]).value)
-    f.attributes["function_type"] = TypeAttr.get(
-        FunctionType.get(list(ft.inputs) + [i32] * len(axes), list(ft.results))
-    )
+    _append_inputs(f, [i32] * len(axes))
     return axes
 
 
@@ -213,7 +223,7 @@ def _channels_as_args(f):
     """Replace kernel function `f`'s uses of channels by pointer arguments
     appended to it, one per channel and element type. Returns the channels'
     names, in the order of the new arguments."""
-    from air.ir import FunctionType, Location, TypeAttr
+    from air.ir import Location
 
     block = f.regions[0].blocks[0]
     prefix = "air.channel."
@@ -239,11 +249,7 @@ def _channels_as_args(f):
         v.replace_all_uses_with(args[(name, str(v.type))])
         for op in ops:
             op.erase()
-    if names:
-        ft = FunctionType(TypeAttr(f.attributes["function_type"]).value)
-        f.attributes["function_type"] = TypeAttr.get(
-            FunctionType.get(list(ft.inputs) + types, list(ft.results))
-        )
+    _append_inputs(f, types)
     return names
 
 
@@ -251,7 +257,7 @@ def _locals_as_args(f, funcs):
     """Replace kernel function `f`'s own L1 buffers by pointer arguments
     appended to it. Returns each buffer's (symbol, elements, element type,
     bfp16 layout or None), in the order of the new arguments."""
-    from air.ir import FunctionType, Location, TypeAttr
+    from air.ir import Location
 
     block = f.regions[0].blocks[0]
     calls = [
@@ -275,11 +281,75 @@ def _locals_as_args(f, funcs):
         )
         o.operation.erase()
         types.append(t)
-    if out:
-        ft = FunctionType(TypeAttr(f.attributes["function_type"]).value)
-        f.attributes["function_type"] = TypeAttr.get(
-            FunctionType.get(list(ft.inputs) + types, list(ft.results))
+    _append_inputs(f, types)
+    return out
+
+
+def _transfers_as_scalars(f, funcs, name):
+    """Kernel function `f`'s transfers on buffers it is passed (calls of
+    `air.transfer.*`, as tl.extra.air records them) as calls that take only
+    their offsets, indices and dest; the channel and the buffer go into the
+    record returned, by symbol: the channel, whether it is a put, the sizes
+    and strides, the count of indices, whether a dest is given, and the
+    index of the kernel's argument that is the buffer."""
+    from air.ir import (
+        BlockArgument,
+        FlatSymbolRefAttr,
+        FunctionType,
+        InsertionPoint,
+        IntegerType,
+        OpResult,
+        Operation,
+        TypeAttr,
+    )
+
+    block = f.regions[0].blocks[0]
+    out = {}
+    for o in _walk(f):
+        if o.operation.name != "tt.call" or not _callee(o).startswith("air.transfer."):
+            continue
+        sym = _callee(o)
+        decl = funcs[sym]
+        chan, buf, rest = o.operands[0], o.operands[1], list(o.operands)[2:]
+        try:
+            arg = BlockArgument(buf)
+        except ValueError:
+            arg = None
+        if arg is None or arg.owner != block:
+            raise ValueError(
+                f"{name}: a channel transfer of a buffer the kernel neither "
+                "allocates nor is passed"
+            )
+        ints = lambda k: [int(x) for x in _attr(decl, k).split(",")]  # noqa: E731
+        out[sym] = dict(
+            channel=_attr(decl, "air.dma_channel"),
+            put=bool(_attr(decl, "air.dma_put")),
+            sizes=ints("air.dma_sizes"),
+            strides=ints("air.dma_strides"),
+            indices=_attr(decl, "air.dma_indices"),
+            dest=bool(_attr(decl, "air.dma_dest")),
+            arg=arg.arg_number,
         )
+        i32 = IntegerType.get_signless(32)
+        with InsertionPoint(o):
+            Operation.create(
+                "tt.call",
+                results=[i32],
+                operands=rest,
+                attributes={"callee": FlatSymbolRefAttr.get(sym)},
+            )
+        o.operation.erase()
+        decl.attributes["function_type"] = TypeAttr.get(
+            FunctionType.get([v.type for v in rest], [i32])
+        )
+        # the channel's pointer, a bitcast of its placeholder, if unused now
+        while chan is not None and not list(chan.uses):
+            try:
+                owner = OpResult(chan).owner
+            except ValueError:  # the channel as an argument: left unused
+                break
+            chan = owner.operands[0] if len(owner.operands) else None
+            owner.erase()
     return out
 
 
@@ -290,6 +360,7 @@ def _leaf_module(module, symbol, name):
     the herd ids it reads, which become arguments after its own."""
     import re
 
+    from air.ir import FunctionType, TypeAttr
     from triton._C.libtriton import ir
 
     from .compiler import NPUBackend
@@ -313,7 +384,7 @@ def _leaf_module(module, symbol, name):
     for s in order[1:]:
         for o in _walk(funcs[s]):
             if o.operation.name == "tt.call" and _callee(o).startswith(
-                ("air.channel.", "air.herd_id.")
+                ("air.channel.", "air.herd_id.", "air.transfer.")
             ):
                 raise ValueError(
                     f"{name}: a function it calls reads a herd id or a channel"
@@ -354,11 +425,28 @@ def _leaf_module(module, symbol, name):
     chans = _channels_as_args(funcs[symbol])
     first = len(block.arguments)
     own = _locals_as_args(funcs[symbol], funcs)
+    # after the core's own buffers become arguments: a transfer may be of one
+    transfers = _transfers_as_scalars(funcs[symbol], funcs, name)
     for k, (_, _, _, mark) in enumerate(own):
         if mark is not None:
             marks[first + k] = mark
     texts = []
     for s in order:
+        if s in transfers:
+            # A function of its own, which triton-shared needs a body for and
+            # the inliner leaves alone; public, or triton-shared drops the
+            # arguments of the call. (It appends the grid's ints to them.)
+            ft = FunctionType(TypeAttr(funcs[s].attributes["function_type"]).value)
+            params = ", ".join(f"%a{i}: i32" for i in range(len(ft.inputs)))
+            body = ["%r0 = arith.constant 0 : i32"]
+            for i in range(len(ft.inputs)):
+                body.append(f"%r{i + 1} = arith.xori %r{i}, %a{i} : i32")
+            body.append(f"tt.return %r{len(ft.inputs)} : i32")
+            texts.append(
+                f'tt.func public @"{s}"({params}) -> i32 attributes '
+                "{noinline = true} {\n  " + "\n  ".join(body) + "\n}"
+            )
+            continue
         t = funcs[s].operation.get_asm(print_generic_op_form=True)
         t = t.replace("noinline = true", "noinline = false")
         if s == symbol:
@@ -392,7 +480,8 @@ def _leaf_module(module, symbol, name):
         os.unlink(f.name)
     mod.context = ctx  # make_ttir's pass manager needs it, as in Triton's compile
     NPUBackend.make_ttir(mod, {}, None)
-    return str(mod), axes, chans, [_Local(n, t, sym) for sym, n, t, _ in own]
+    own = [_Local(n, t, sym) for sym, n, t, _ in own]
+    return str(mod), axes, chans, own, transfers
 
 
 def _walk(op):
@@ -602,8 +691,13 @@ def read(ttir, air_project_path, fp_fusion=False):
                 kname = _kernel_name(sym)
                 if sym not in leaves:
                     leaves[sym] = _leaf_module(module, sym, kname)
-                leaf, axes, used, own = leaves[sym]
+                leaf, axes, used, own, transfers = leaves[sym]
                 missing = [n for n in used if n not in chans]
+                missing += [
+                    t["channel"]
+                    for t in transfers.values()
+                    if t["channel"] not in chans
+                ]
                 if missing:
                     raise ValueError(f"{kname}: channel {missing[0]} is not declared")
                 args = (
@@ -624,7 +718,9 @@ def read(ttir, air_project_path, fp_fusion=False):
                     ):
                         raise ValueError(f"{p['name']}: {kname} takes {v!r}")
                     vals.append(v)
-                sk.call(kname, leaf, vals, at, p["name"], schedule, p["cores"])
+                sk.call(
+                    kname, leaf, vals, at, p["name"], schedule, p["cores"], transfers
+                )
         return sk, kinds
 
 
@@ -935,6 +1031,8 @@ def _aircc_options(opts):
     if int(opts.get("trace_size") or 0) > 0:
         args.append(f"--trace-size={opts['trace_size']}")
         args.append(f"--trace-offset={opts.get('trace_offset', 0)}")
+        if opts.get("trace_tiles"):
+            args.append(f"--trace-tiles={opts['trace_tiles']}")
     out = dict(extra_args=tuple(args), feed_args=tuple(feeds))
     if opts.get("stack_size"):
         out["stack_size"] = int(opts["stack_size"])
@@ -1000,8 +1098,17 @@ class Launcher:
     def __init__(self, src, metadata):
         self.signature = list(src.signature.values())
         self.fp_fusion = bool(getattr(metadata, "enable_fp_fusion", False))
-        self.built = None
+        self.built = self.built_format = None
         self.device = self._run = None
+
+    @staticmethod
+    def _format():
+        """What a launch builds: an ELF when one is asked for
+        (npu_config.output_format), an xclbin otherwise, as before ELFs were
+        built."""
+        from .config import npu_config
+
+        return "elf" if npu_config.output_format == "elf" else "xclbin"
 
     def _build(self, ttir):
         import json
@@ -1016,9 +1123,12 @@ class Launcher:
         for path in sorted(set(re.findall(r'air\.schedule = "([^"]*)"', ttir))):
             with open(path, "rb") as f:
                 key.update(f.read())
+        fmt = self._format()
         key.update(
             f"{detect_npu_version()} {npu_config.bf16_emulation} {self.fp_fusion}".encode()
         )
+        if fmt == "elf":
+            key.update(b" elf")
         # The code that lowers it, so that a change to it rebuilds.
         here = os.path.dirname(__file__)
         for f in ("superkernel.py", "superkernel_jit.py", "transform_inject.py"):
@@ -1034,6 +1144,7 @@ class Launcher:
             xclbin, header = sk.compile(
                 runtime_loop_tiling_sizes=(),
                 bf16_emulation=npu_config.bf16_emulation,
+                output_format=fmt,
                 **_aircc_options(sk.backend),
             )
             with open(done, "w") as f:
@@ -1055,9 +1166,12 @@ class Launcher:
         from . import driver
         from .config import npu_config
 
-        if self.built is None:
+        # built once per format: a launch asking for another rebuilds, on a
+        # device of its own
+        if self.built is None or self.built_format != self._format():
+            self.release_session()
             ttir = function.decode() if isinstance(function, bytes) else function
-            self.built = self._build(ttir)
+            self.built, self.built_format = self._build(ttir), self._format()
         if npu_config.compile_only:
             return
         # Triton passes the launch metadata and hooks, then every argument.
@@ -1131,20 +1245,25 @@ class Launcher:
 
 
 def _open_device(xclbin, nargs, header):
-    """A `Device` on `xclbin`. If the device has no hw_context to give, the
-    ones this process can reopen later are given back and it is tried once
-    more."""
+    """A `Device` on `xclbin`, or an `ElfDevice` where it is an ELF (no
+    header). If the device has no hw_context to give, the ones this process
+    can reopen later are given back and it is tried once more."""
     from . import driver
-    from .npu_runner import Device
+    from .npu_runner import Device, ElfDevice
+
+    def open_():
+        if header is None:
+            return ElfDevice(xclbin, nargs, os.path.dirname(xclbin))
+        return Device(xclbin, nargs, header)
 
     try:
-        return Device(xclbin, nargs, header)
+        return open_()
     except RuntimeError as e:
         if driver._NO_HWCTX not in str(e):
             raise
     driver.release_external_contexts()
     driver._release_all_sessions()
-    return Device(xclbin, nargs, header)
+    return open_()
 
 
 class Resident:
