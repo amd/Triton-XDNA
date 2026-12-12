@@ -107,13 +107,17 @@ def _rewrite_func(f):
                 if mids:
                     for mid in mids:
                         _rewrite_store(f, a, rc, layout, mid)
-                    for v in reversed(views):
+                    for v in reversed(views[1:]):
                         _check(
                             not list(v.results[0].uses),
                             "the argument is used other than by tile loads and stores",
                         )
                         v.erase()
-                    continue
+                    if not list(rc.results[0].uses):
+                        rc.erase()
+                        continue
+                    # An in-place update: the tile's load shares the view
+                    # (CSE merges identical views).
                 _rewrite_load(a, rc, layout)
             _check(
                 not list(cast.results[0].uses),
