@@ -2682,6 +2682,29 @@ def _aircc_compile(
 # Bypasses the expensive MLIR pipeline on repeated dispatches of the same kernel.
 _global_module_cache = {}
 
+# Launcher modules by .so path. Every launcher is a single-phase extension
+# module named __npu_dispatch, and two kernels can share one cached .so (the
+# same kernel defined in two files). Importing a single-phase extension a second
+# time re-initializes the module CPython has under that name -- the launcher
+# loaded last, which then dispatches this .so's kernel: a wrong kernel, or a
+# "function takes exactly N arguments" error. So each .so is imported once.
+_loaded_launchers = {}
+
+
+def _load_launcher(name, path):
+    """The launcher module in ``path``, imported on first use only."""
+    key = os.path.realpath(path)
+    mod = _loaded_launchers.get(key)
+    if mod is None:
+        spec = importlib.util.spec_from_file_location(name, path)
+        if spec is None:
+            raise RuntimeError(f"Cannot find {name} module in {path}")
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        _loaded_launchers[key] = mod
+    return mod
+
+
 # Last dispatched module — set after each dispatch so callers can capture it
 # for direct fast-path calls (bypassing Triton JIT entirely).
 _last_dispatched_module = None
@@ -2706,11 +2729,16 @@ def _note_session(key, mod):
     """Record that ``mod`` is about to hold a session, evicting if needed.
 
     Called before every launch, so the order tracks actual use rather than
-    creation order.
+    creation order. Several keys can share one module (see _load_launcher), and
+    so one session: the module is listed once, under the key it was last
+    launched by, or it would count twice against the cap and evicting one key
+    would release the session the other is using.
     """
     if not hasattr(mod, "release_session"):
         return  # xclbin and HSA launchers hold no session
     _live_sessions.pop(key, None)
+    for alias in [k for k, m in _live_sessions.items() if m is mod]:
+        del _live_sessions[alias]
     # Oldest first. A session with a busy slot is not given back (its
     # release_session returns False) and stays, so the count can stay over the
     # cap until those launches finish.
@@ -3012,11 +3040,17 @@ def compile_module(
         # Fast path: check if we've already loaded the .pyd for this kernel.
         # The tiling script path is part of the key so the same kernel compiled
         # with different schedules (or scriptless vs a user script) does not
-        # collide on the in-process module cache.
+        # collide on the in-process module cache. So is the launcher: two
+        # kernels can share a name and their IR yet differ in signature or
+        # constexpr parameters, and a launcher built for one then fails on the
+        # other ("function takes exactly N arguments"). And so is the stack
+        # size, which changes the ELF but not the IR.
         input_key = hashlib.md5(
             asm_src + f"_{gridX}_{gridY}_{gridZ}_{kernel_name}"
             f"_{autotune_time}_{output_format}_{link_profile}"
-            f"_{effective_bf16}_{user_script or ''}".encode()
+            f"_{effective_bf16}_{user_script or ''}"
+            f"_{hashlib.md5(launcher_src.encode()).hexdigest()}"
+            f"_{npu_config.core_stack_size}".encode()
         ).hexdigest()
 
         if input_key in _global_module_cache:
@@ -3269,11 +3303,7 @@ def compile_module(
                 return None
 
         # Load and launch the compiled kernel.
-        spec = importlib.util.spec_from_file_location(name, cache_path)
-        if spec is None:
-            raise RuntimeError(f"Cannot find {name} module in {cache_path}")
-        mod = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(mod)
+        mod = _load_launcher(name, cache_path)
         if link_profile == "hsa":
             hsaco_path_str = cache_hsaco_path
             if IS_WINDOWS and hsaco_path_str.startswith("\\\\?\\"):

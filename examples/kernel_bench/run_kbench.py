@@ -264,7 +264,12 @@ def run_problem(stem, verbose=False, seeds=SEEDS, timed=True):
         ok, why = gate.compare(out, ref_out, atol, rtol)
         del out
         if ok:
-            kb.append(gate.kernelbench_bf16(ref_model, inputs, new_model))
+            try:
+                kb.append(gate.kernelbench_bf16(ref_model, inputs, new_model))
+            except Exception as e:  # reported in kb_bf16, not a crash of the run
+                if verbose:
+                    traceback.print_exc()
+                kb.append(f"error ({type(e).__name__})")
         if not ok:
             return {
                 "stem": stem,
@@ -277,7 +282,13 @@ def run_problem(stem, verbose=False, seeds=SEEDS, timed=True):
                 "constrained": f"{constrained:.4f}",
             }
 
-    kb_bf16 = "n/a" if None in kb else "pass" if all(kb) else "fail"
+    errors = [v for v in kb if isinstance(v, str)]
+    if errors:
+        kb_bf16 = errors[0]
+    elif None in kb:
+        kb_bf16 = "n/a"
+    else:
+        kb_bf16 = "pass" if all(kb) else "fail"
     n_disp = gate.dispatches()
     if n_disp == 0:
         return {

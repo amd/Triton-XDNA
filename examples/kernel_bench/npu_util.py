@@ -14,6 +14,7 @@ from pathlib import Path
 import torch
 import torch.nn.functional as F
 import triton
+import triton.language as tl
 from triton.backends.amd_triton_npu.config import set_config
 from triton.backends.amd_triton_npu.driver import NPUDriver
 
@@ -63,6 +64,17 @@ def _realize_output(args):
         ):
             return
     out.zero_()
+
+
+@triton.jit
+def block_offsets(BLOCK_SIZE: tl.constexpr):
+    """tl.arange(0, BLOCK_SIZE) as an [8, BLOCK_SIZE // 8] block: the same offsets in
+    the same order, in the shape the elementwise transforms split over the 8 x 4
+    array (solutions/_unary_bf16.mlir, _binary_bf16.mlir, _binary_f32.mlir)."""
+    return (
+        tl.arange(0, 8)[:, None] * (BLOCK_SIZE // 8)
+        + tl.arange(0, BLOCK_SIZE // 8)[None, :]
+    )
 
 
 class CachedKernel:

@@ -15,6 +15,7 @@ from triton.backends.amd_triton_npu.config import set_config
 
 sys.path.append(str(Path(__file__).resolve().parent.parent))
 from npu_util import (
+    block_offsets,
     CachedKernel,
     tree_reduce_dim1,
     rows_reduce_dim1,
@@ -25,7 +26,7 @@ from npu_util import (
 
 @triton.jit
 def _max2(A, B, Y, BLOCK_SIZE: tl.constexpr):
-    o = tl.program_id(0) * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+    o = tl.program_id(0) * BLOCK_SIZE + block_offsets(BLOCK_SIZE)
     tl.store(Y + o, tl.maximum(tl.load(A + o), tl.load(B + o)))
 
 

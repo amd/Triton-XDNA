@@ -10,13 +10,13 @@ import triton
 import triton.language as tl
 
 sys.path.append(str(Path(__file__).resolve().parent.parent))
-from npu_util import UnaryNPU, UNARY_BF16
+from npu_util import UnaryNPU, UNARY_BF16, block_offsets
 
 
 @triton.jit
 def _k(X, Y, BLOCK_SIZE: tl.constexpr):
     pid = tl.program_id(0)
-    offs = pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+    offs = pid * BLOCK_SIZE + block_offsets(BLOCK_SIZE)
     x = tl.load(X + offs).to(tl.float32)
     neg = -tl.maximum(-x, 0.0)  # min(x,0) = -max(-x,0); minnumf unsupported
     y = tl.maximum(x, 0.0) + 1.0 * (tl.exp(neg) - 1.0)
