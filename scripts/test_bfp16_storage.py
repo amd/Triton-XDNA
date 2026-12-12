@@ -702,6 +702,16 @@ def tile_store(
 
 
 @triton.jit
+def tile_update(Q):
+    """An in-place update of one tile: the load and the store use the same
+    pointers, so they can share one view of the argument."""
+    Q = bfp16(Q, "air_tiles")
+    om, ok = tl.arange(0, 32), tl.arange(0, 128)
+    p = Q + om[:, None] * 128 + ok[None, :]
+    tl.store(p, tl.load(p) * 2.0)
+
+
+@triton.jit
 def two_tile_stores(X, Q):
     Q = bfp16(Q, "air_tiles")
     om, ok = tl.arange(0, 32), tl.arange(0, 128)
@@ -798,6 +808,19 @@ def test_air_tiles_stores_share_scratch():
     got = _store_offsets(ir)
     if got != [(0, 0, 16), (128, 2304, 16), (0, 4608, 16), (128, 6912, 16)]:
         raise AssertionError(f"encodes: {got}")
+
+
+def test_air_tiles_update_in_place():
+    """A load and a store of the same tile: the load becomes a decode, the
+    store an encode of the doubled values, even when the two share a view."""
+    q = torch.zeros(4608, dtype=torch.uint8)
+    ir = _asm(tile_update, q)["ttsharedir"]
+    if "attrs =  {bfp16_decode}" not in ir:
+        raise AssertionError("the load is not decoded")
+    if re.search(r"memref\.reinterpret_cast %arg0 to .*xbf16", ir):
+        raise AssertionError("the argument is still read or written as bf16")
+    if _store_offsets(ir) != [(0, 0, 16), (128, 2304, 16)]:
+        raise AssertionError(f"encodes: {_store_offsets(ir)}")
 
 
 def test_rejects_unsupported_stores():
