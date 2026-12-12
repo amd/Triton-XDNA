@@ -2,9 +2,10 @@
 # SPDX-License-Identifier: MIT
 """argmax_util against torch on the values random inputs never produce.
 
-The KernelBench gate (51, 52) draws from randn, so it never sees ties at the
-extreme, signed zeros, infinities, subnormals or NaN. This places each of them
-in its own lane, for argmax and argmin, and compares every lane with torch.
+The KernelBench gate (51, 52) draws from randn at one shape, so it never sees
+ties at the extreme, signed zeros, infinities, subnormals or NaN, nor other
+shapes. This places each of those values in its own lane, runs a few other
+shapes, and compares every lane with torch, for argmax and argmin.
 Needs an NPU (aie2p).
 """
 
@@ -48,18 +49,29 @@ def inputs():
     return x
 
 
+# Shapes away from KernelBench's (128, 4096, 4095): a reduction of a single
+# block of rows, and batches whose lanes fill no whole grid block of the
+# final index kernel (1 to 3 of them, none at all).
+SHAPES = [(64, 16, 4095), (5, 4096, 4095), (3, 16, 4095)]
+
+
 def main():
-    x = inputs()
     m = ArgReduceNPU()
     failed = 0
-    for largest, ref in ((True, x.argmax(1)), (False, x.argmin(1))):
-        got = m.forward_arg(x, 1, largest)
-        bad = (got != ref).nonzero().tolist()
-        name = "argmax" if largest else "argmin"
-        print(
-            f"  {'ok  ' if not bad else 'FAIL'} {name}: {len(bad)} lanes differ {bad[:5]}"
-        )
-        failed += bool(bad)
+    torch.manual_seed(2)
+    cases = [("edge values", inputs())]
+    cases += [(str(s), torch.randn(*s)) for s in SHAPES]
+    for what, x in cases:
+        for largest in (True, False):
+            ref = x.argmax(1) if largest else x.argmin(1)
+            got = m.forward_arg(x, 1, largest)
+            bad = (got != ref).nonzero().tolist()
+            name = "argmax" if largest else "argmin"
+            print(
+                f"  {'ok  ' if not bad else 'FAIL'} {name} {what}: "
+                f"{len(bad)} lanes differ {bad[:5]}"
+            )
+            failed += bool(bad)
     if failed:
         print("FAIL: argmax_util")
         return 1
