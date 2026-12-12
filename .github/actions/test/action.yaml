@@ -233,6 +233,9 @@ runs:
         # Strix Halo); the largest problem (37) peaks near 45 GB of host
         # memory. npu2-only.
         if [ "$DEVICE" = "aie2p" ]; then
+          # argmax/argmin on what randn never draws: ties at the extreme,
+          # signed zeros, infinities, subnormals, NaN.
+          ( cd examples/kernel_bench && python3 test_argmax.py )
           ( cd examples/kernel_bench \
               && CUDA_VISIBLE_DEVICES="" HIP_VISIBLE_DEVICES="" ROCR_VISIBLE_DEVICES="" \
                  ./ci_gate.sh "${RUNNER_TEMP:-/tmp}/kernel_bench" )

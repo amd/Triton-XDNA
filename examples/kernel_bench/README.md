@@ -13,6 +13,7 @@ compiled through Triton-XDNA for `aie2p` and run on the NPU.
 | `npu_util.py` | Kernel cache, chunked dispatch, elementwise and reduction helpers |
 | `matmul_util.py`, `conv_util.py`, `scan_util.py`, `argmax_util.py` | Shared matmul, conv/pooling, prefix-sum and argmax implementations |
 | `run_kbench.py`, `gate.py` | Harness and correctness gate |
+| `test_argmax.py` | `argmax_util.py` against torch on ties, signed zeros, infinities, subnormals and NaN |
 | `check_correct.py` | `run_kbench.py`'s gate on one seed, no timing; exits non-zero unless all correct |
 | `sweep.sh` | Whole level, one process per problem |
 | `ci_gate.sh` | CI gate: fetches KernelBench, runs `sweep.sh`, fails unless every problem is correct |
