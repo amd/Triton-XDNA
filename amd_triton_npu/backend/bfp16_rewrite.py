@@ -2,7 +2,8 @@
 # SPDX-License-Identifier: MIT
 
 """Loads from kernel arguments marked ``tl.extra.air.bfp16`` become a copy of
-their bfp16ebs8 blocks and a decode, after triton-shared.
+their bfp16ebs8 blocks and a decode, after triton-shared; "air_tiles" stores
+become an encode into the blocks.
 
 triton-shared lowers such a load of the tile [m0:m0+TM, k0:k0+TK] (row stride
 S elements) to a reinterpret_cast of the argument, a copy into a new buffer and
@@ -21,6 +22,14 @@ memory, [TM/32][TK/128][2][16][2]; the decode writes D as
 blocks and padding each, copied whole; its decode writes [TM/64][4][2][8]
 rows by [TK/128][2][8][8] columns and a collapse makes that [TM, TK], with no
 unpack.
+
+A store to an "air_tiles" argument takes one whole 32x128 tile, or one of its
+K halves (64 columns), at a static offset on the tiles. The stored tensor is
+transposed into a scratch buffer in a packed accumulator's order,
+[TK/8][4][8][8], so that a computation writing it needs no other view of its
+operands; per row block pair, aievec.encode_bfp16_blocks then converts the
+8x8 tiles and writes their blocks in the layout's order. The function keeps one
+scratch buffer per shape, at its entry, shared by its stores.
 """
 
 import re
@@ -73,7 +82,7 @@ def _rewrite_func(f):
                 continue
             _check(
                 cast.name == "builtin.unrealized_conversion_cast",
-                f"the argument is used other than by tile loads ({cast.name})",
+                f"the argument is used other than by tile loads and stores ({cast.name})",
             )
             # (a view of the bytes as integers, such as a core reading a
             # buffer that also holds packets of other formats: no blocks)
@@ -82,12 +91,37 @@ def _rewrite_func(f):
             for rc in list(_users(cast.results[0])):
                 _check(
                     rc.name == "memref.reinterpret_cast",
-                    f"the argument is used other than by tile loads ({rc.name})",
+                    f"the argument is used other than by tile loads and stores ({rc.name})",
                 )
+                # A store: triton-shared materializes the stored tensor into
+                # the view, or into a memref.cast of it.
+                views = [rc] + [
+                    u for u in _users(rc.results[0]) if u.name == "memref.cast"
+                ]
+                mids = [
+                    u
+                    for v in views
+                    for u in _users(v.results[0])
+                    if u.name == "bufferization.materialize_in_destination"
+                ]
+                if mids:
+                    for mid in mids:
+                        _rewrite_store(f, a, rc, layout, mid)
+                    for v in reversed(views[1:]):
+                        _check(
+                            not list(v.results[0].uses),
+                            "the argument is used other than by tile loads and stores",
+                        )
+                        v.erase()
+                    if not list(rc.results[0].uses):
+                        rc.erase()
+                        continue
+                    # An in-place update: the tile's load shares the view
+                    # (CSE merges identical views).
                 _rewrite_load(a, rc, layout)
             _check(
                 not list(cast.results[0].uses),
-                f"the argument is used other than by tile loads",
+                "the argument is used other than by tile loads and stores",
             )
             cast.erase()
 
@@ -559,3 +593,100 @@ def _rewrite_copy(arg, rc, layout, cp):
         o.erase()
     if not list(rc.results[0].uses):
         rc.erase()
+
+
+def _snippet_store_air_tiles(tk, et, bo, half):
+    """MLIR that stores `x`, one [32, tk] tile (tk 128: a whole tile; tk 64:
+    K half `half` of one), as "air_tiles" blocks at byte `bo` of the argument.
+
+    `x` is first transposed into a buffer in a packed accumulator's order,
+    [tk/8][4][8][8], so that the computation producing it needs no other view
+    of its operands. Then, for each of the tile's two row block pairs,
+    aievec.encode_bfp16_blocks encodes the pair's 8x8 tiles and writes their
+    blocks in the layout's order: for each column block, the pair's two row
+    blocks. A row block pair takes 2304 bytes, a K half 1152 of them; the
+    second half starts 1152 bytes in."""
+    cbn = tk // 8
+    bt = f"{cbn}x4x8x8x{et}"
+    et_e = f"4x8x{cbn}x8x{et}"
+    n_all = 32 * tk
+    runs = [(p * 2 * 64, bo + p * 2304 + half * 1152) for p in range(2)]
+    end = max(o + cbn * 2 * 72 for _, o in runs)
+    calls = []
+    for i, (f0, o) in enumerate(runs):
+        calls.append(
+            f"""  %o{i} = arith.constant {o} : index
+  %f{i} = arith.constant {f0} : index
+  aievec.encode_bfp16_blocks %flat[%f{i}], %dst[%o{i}] {{blocks = {cbn} : i64, inner = 2 : i64, stride = 256 : i64}} : memref<{n_all}x{et}>, memref<{end}xi8>"""
+        )
+    return f"""
+func.func @snip(%arg: memref<*xi8>, %x: tensor<32x{tk}x{et}>) {{
+  %buf = memref.alloc() : memref<{bt}>
+  %e = tensor.expand_shape %x [[0, 1], [2, 3]] output_shape [4, 8, {cbn}, 8] : tensor<32x{tk}x{et}> into tensor<{et_e}>
+  %ini = tensor.empty() : tensor<{bt}>
+  %t = linalg.transpose ins(%e : tensor<{et_e}>) outs(%ini : tensor<{bt}>) permutation = [2, 0, 1, 3]
+  bufferization.materialize_in_destination %t in restrict writable %buf : (tensor<{bt}>, memref<{bt}>) -> ()
+  %flat = memref.collapse_shape %buf [[0, 1, 2, 3]] : memref<{bt}> into memref<{n_all}x{et}>
+  %dst = memref.reinterpret_cast %arg to offset: [0], sizes: [{end}], strides: [1] : memref<*xi8> to memref<{end}xi8>
+{chr(10).join(calls)}
+  return
+}}"""
+
+
+def _rewrite_store(f, arg, rc, layout, mid):
+    """Rewrites a store through view `rc` of the argument, which triton-shared
+    lowers to a materialize_in_destination into the view. Only "air_tiles"
+    stores of one whole 32x128 tile, or of one K half of it, at a static offset
+    on the tiles are supported."""
+    from air.ir import Module, UnitAttr
+
+    _check(layout == 2, 'stores take the "air_tiles" layout only')
+    offs = _static(rc.attributes["static_offsets"])
+    sizes = _static(rc.attributes["static_sizes"])
+    _check(len(sizes) == 2, f"a store of a {len(sizes)}-D tile")
+    tm, tk = sizes
+    s, one = _static(rc.attributes["static_strides"])
+    _check(
+        DYN not in (tm, tk, s, one) and offs[0] != DYN,
+        "stores need static sizes, strides and offset",
+    )
+    _check(
+        one == 1 and tm == 32 and s % 128 == 0 and tk in (64, 128),
+        f'an "air_tiles" store takes one 32x128 tile or one of its K halves '
+        f"(tile {tm}x{tk}, row stride {s})",
+    )
+    m0, k0 = divmod(offs[0], s)
+    _check(
+        m0 % 32 == 0 and k0 % (64 if tk == 64 else 128) == 0,
+        f"store at ({m0}, {k0}) is not on its tiles",
+    )
+    bo = m0 // 32 * (s // 128 * 4608) + k0 // 128 * 4608
+    x = mid.operands[0]
+    et = str(x.type).split("x")[-1].rstrip(">")
+    sm = Module.parse(_snippet_store_air_tiles(tk, et, bo, (k0 % 128) // 64))
+    body = list(sm.body.operations)[0].operation.regions[0].blocks[0]
+    sarg, sx = body.arguments
+    sops = list(body.operations)[:-1]
+    # The function's stores of one shape share one scratch buffer, allocated
+    # at its entry: each store has encoded its blocks before the next store
+    # writes the buffer, and core memory is small.
+    buf = sops[0]
+    entry = f.regions[0].blocks[0]
+    same = [
+        o
+        for o in entry.operations
+        if o.operation.name == "memref.alloc"
+        and "bfp16_scratch" in o.operation.attributes
+        and o.operation.results[0].type == buf.operation.results[0].type
+    ]
+    if same:
+        buf.operation.results[0].replace_all_uses_with(same[0].operation.results[0])
+        buf.operation.erase()
+    else:
+        buf.operation.attributes["bfp16_scratch"] = UnitAttr.get()
+        buf.operation.move_before(list(entry.operations)[0])
+    for o in sops[1:]:
+        o.operation.move_before(mid)
+    sarg.replace_all_uses_with(arg)
+    sx.replace_all_uses_with(x)
+    mid.erase()

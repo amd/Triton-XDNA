@@ -9,7 +9,9 @@ A block holds 8x8 values in 72 bytes: per row a shared exponent byte, then 8
 int8 mantissas. The kernel loads the tensor by its logical [rows, cols]
 indices, as if it were ``dtype``; after triton-shared the backend turns each
 such load into a copy of the blocks and a decode (``bfp16_rewrite.py``), which
-the cores' compiler reads as bfp16 blocks directly.
+the cores' compiler reads as bfp16 blocks directly. An "air_tiles" tensor can
+also be stored, a whole tile or a K half of one at a time: the backend encodes
+the bf16 or f32 values into the tile's blocks.
 
 Layouts (``blocks``):
 
