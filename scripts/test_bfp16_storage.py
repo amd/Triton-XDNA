@@ -3,7 +3,8 @@
 # SPDX-License-Identifier: MIT
 
 """`tl.extra.air.bfp16`: the argument mark, and the backend's rewrite of the
-marked loads into a copy of bfp16 blocks and a decode (bfp16_rewrite.py).
+marked loads into a copy of bfp16 blocks and a decode, and of "air_tiles"
+stores into an encode (bfp16_rewrite.py).
 
 Compiles small kernels to the ttshared stage and checks the IR. Needs no NPU.
 
@@ -679,6 +680,134 @@ def test_unmarked_untouched():
     text = "module {\n  func.func @k(%arg0: memref<*xbf16>) {\n    return\n  }\n}\n"
     if bfp16_rewrite.rewrite(text) is not text:
         raise AssertionError("an unmarked module was rewritten")
+
+
+@triton.jit
+def tile_store(
+    X,
+    Q,
+    R0: tl.constexpr,
+    K0: tl.constexpr,
+    BK: tl.constexpr,
+    S: tl.constexpr,
+    F32: tl.constexpr = False,
+):
+    if F32:
+        Q = bfp16(Q, "air_tiles", tl.float32)
+    else:
+        Q = bfp16(Q, "air_tiles")
+    om, ok = tl.arange(0, 32), tl.arange(0, BK)
+    x = tl.load(X + om[:, None] * BK + ok[None, :])
+    tl.store(Q + (R0 + om)[:, None] * S + (K0 + ok)[None, :], x)
+
+
+@triton.jit
+def two_tile_stores(X, Q):
+    Q = bfp16(Q, "air_tiles")
+    om, ok = tl.arange(0, 32), tl.arange(0, 128)
+    x = tl.load(X + om[:, None] * 128 + ok[None, :])
+    tl.store(Q + om[:, None] * 256 + ok[None, :], x)
+    tl.store(Q + om[:, None] * 256 + (128 + ok)[None, :], x * 2.0)
+
+
+@triton.jit
+def rows_store(X, Q):
+    Q = bfp16(Q, "rows")
+    om, ok = tl.arange(0, 32), tl.arange(0, 128)
+    tl.store(
+        Q + om[:, None] * 128 + ok[None, :],
+        tl.load(X + om[:, None] * 128 + ok[None, :]),
+    )
+
+
+@triton.jit
+def tile_store_dyn(X, Q, r0):
+    Q = bfp16(Q, "air_tiles")
+    om, ok = tl.arange(0, 32), tl.arange(0, 128)
+    x = tl.load(X + om[:, None] * 128 + ok[None, :])
+    tl.store(Q + (r0 + om)[:, None] * 128 + ok[None, :], x)
+
+
+def _store_ir(kernel, dtype, *args, **kw):
+    x = torch.zeros(32, 128, dtype=dtype)
+    q = torch.zeros(4608 * 4, dtype=torch.uint8)
+    return _asm(kernel, x, q, *args, **kw)["ttsharedir"]
+
+
+def _encodes(ir):
+    return re.findall(
+        r"aievec\.encode_bfp16_blocks %\w+\[%(\w+)\], %\w+\[%(\w+)\] "
+        r"\{blocks = (\d+) : i64, inner = 2 : i64, stride = 256 : i64\}",
+        ir,
+    )
+
+
+def _constants(ir):
+    return dict(re.findall(r"%(\w+) = arith\.constant (\d+) : index", ir))
+
+
+def _store_offsets(ir):
+    c = _constants(ir)
+    return [(int(c[f]), int(c[o]), int(n)) for f, o, n in _encodes(ir)]
+
+
+def test_air_tiles_store():
+    """A store of a whole tile: the tile transposed into a scratch buffer in a
+    packed accumulator's order, then one encode per row block pair, 16 column
+    blocks each, the second pair 2304 bytes after the first. The tile at row
+    32, column 128 of a 256-column tensor starts at byte 2 * 4608 + 4608."""
+    ir = _store_ir(tile_store, torch.bfloat16, 32, 128, 128, 256)
+    if "memref.alloc() {bfp16_scratch} : memref<16x4x8x8xbf16>" not in ir:
+        raise AssertionError("no bf16 scratch buffer in the accumulator's order")
+    if "permutation = [2, 0, 1, 3]" not in ir:
+        raise AssertionError("the tile is not transposed into the scratch")
+    got = _store_offsets(ir)
+    if got != [(0, 13824, 16), (128, 16128, 16)]:
+        raise AssertionError(f"encodes (source, byte offset, blocks): {got}")
+
+
+def test_air_tiles_store_k_half():
+    """A K half of a tile: 8 column blocks a row block pair, the second half
+    1152 bytes into the tile."""
+    got = _store_offsets(_store_ir(tile_store, torch.bfloat16, 0, 64, 64, 128))
+    if got != [(0, 1152, 8), (128, 3456, 8)]:
+        raise AssertionError(f"second half: {got}")
+    got = _store_offsets(_store_ir(tile_store, torch.bfloat16, 0, 0, 64, 128))
+    if got != [(0, 0, 8), (128, 2304, 8)]:
+        raise AssertionError(f"first half: {got}")
+
+
+def test_air_tiles_store_f32():
+    """Through an f32 mark, f32 values are encoded from an f32 scratch buffer,
+    not rounded to bf16 first."""
+    ir = _store_ir(tile_store, torch.float32, 0, 0, 128, 128, F32=True)
+    if (
+        "{bfp16_scratch} : memref<16x4x8x8xf32>" not in ir
+        or "memref<4096xf32>" not in ir
+    ):
+        raise AssertionError("the f32 store does not encode from f32")
+
+
+def test_air_tiles_stores_share_scratch():
+    """Two stores of one shape in a function share one scratch buffer."""
+    x = torch.zeros(32, 128, dtype=torch.bfloat16)
+    q = torch.zeros(4608 * 2, dtype=torch.uint8)
+    ir = _asm(two_tile_stores, x, q)["ttsharedir"]
+    if ir.count("{bfp16_scratch}") != 1:
+        raise AssertionError(f"{ir.count('{bfp16_scratch}')} scratch buffers")
+    got = _store_offsets(ir)
+    if got != [(0, 0, 16), (128, 2304, 16), (0, 4608, 16), (128, 6912, 16)]:
+        raise AssertionError(f"encodes: {got}")
+
+
+def test_rejects_unsupported_stores():
+    """Stores the rewrite does not support are errors, not byte writes."""
+    x = torch.zeros(32, 128, dtype=torch.bfloat16)
+    q = torch.zeros(4608 * 4, dtype=torch.uint8)
+    _raises('stores take the "air_tiles" layout only', rows_store, x, q)
+    _raises("one 32x128 tile or one of its K halves", tile_store, x, q, 0, 0, 32, 128)
+    _raises("is not on its tiles", tile_store, x, q, 0, 32, 64, 128)
+    _raises("stores need static sizes, strides and offset", tile_store_dyn, x, q, 32)
 
 
 if __name__ == "__main__":
