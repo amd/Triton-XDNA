@@ -70,6 +70,14 @@ Backend capabilities rather than single operators, demonstrated end to end.
 |:--------|:------------|:------------|:--------|
 | [Zero-Copy iGPU/NPU Buffers](zero_copy/) | Buffers the iGPU and the NPU can both address, so a tensor handed from one to the other never moves -- with a benchmark of the hand-off with and without copies, under both NPU runtimes. | f32 | [zero_copy/](zero_copy/) |
 
+## Benchmark Suites
+
+Published operator suites, every problem run on the NPU and checked against the suite's reference.
+
+| Suite | Description | Datatype(s) | Example |
+|:------|:------------|:------------|:--------|
+| [KernelBench Level 1](kernel_bench/) | All 100 problems of KernelBench Level 1 as Triton kernels on the NPU, each graded against its reference model; CI requires all 100 correct. | f32, bf16 | [kernel_bench/](kernel_bench/) |
+
 ## Running Examples
 
 Make sure XRT is sourced and a virtual environment with `triton-xdna` is active (see top-level [README](../README.md)):
