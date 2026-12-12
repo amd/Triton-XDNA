@@ -15,7 +15,7 @@ import triton.language as tl
 from triton.backends.amd_triton_npu.config import set_config
 
 sys.path.append(str(Path(__file__).resolve().parent.parent))
-from npu_util import CachedKernel, BINARY_BF16, EW_BLOCK, EW_CHUNK
+from npu_util import CachedKernel, BINARY_BF16, EW_BLOCK, EW_CHUNK, block_offsets
 from scan_util import blocked_scan, BLOCK_ROWS
 
 #: Rows per call; rows are independent, so this bounds peak memory.
@@ -24,7 +24,7 @@ ROWS = 4096
 
 @triton.jit
 def _mul(A, Bb, Z, BLOCK_SIZE: tl.constexpr):
-    o = tl.program_id(0) * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+    o = tl.program_id(0) * BLOCK_SIZE + block_offsets(BLOCK_SIZE)
     tl.store(Z + o, tl.load(A + o) * tl.load(Bb + o))
 
 

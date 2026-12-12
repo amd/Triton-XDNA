@@ -17,12 +17,19 @@ from triton.backends.amd_triton_npu.config import set_config
 
 sys.path.append(str(Path(__file__).resolve().parent.parent))
 from scan_util import PrefixSumNPU
-from npu_util import CachedKernel, chunked_apply, BINARY_BF16, EW_BLOCK, EW_CHUNK
+from npu_util import (
+    CachedKernel,
+    chunked_apply,
+    BINARY_BF16,
+    EW_BLOCK,
+    EW_CHUNK,
+    block_offsets,
+)
 
 
 @triton.jit
 def _mul(A, B, Y, BLOCK_SIZE: tl.constexpr):
-    o = tl.program_id(0) * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+    o = tl.program_id(0) * BLOCK_SIZE + block_offsets(BLOCK_SIZE)
     tl.store(Y + o, tl.load(A + o) * tl.load(B + o))
 
 

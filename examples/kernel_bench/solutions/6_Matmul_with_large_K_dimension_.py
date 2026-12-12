@@ -16,7 +16,13 @@ from triton.backends.amd_triton_npu.config import set_config
 
 sys.path.append(str(Path(__file__).resolve().parent.parent))
 from matmul_util import MatmulNPU, MM_TRANSFORM, _mm, BM, BN
-from npu_util import CachedKernel, chunked_apply, run_overlapped, EW_BLOCK
+from npu_util import (
+    CachedKernel,
+    chunked_apply,
+    run_overlapped,
+    EW_BLOCK,
+    block_offsets,
+)
 
 KCHUNK = 16384
 BINARY_F32 = str(Path(__file__).resolve().parent / "_binary_f32.mlir")
@@ -24,7 +30,7 @@ BINARY_F32 = str(Path(__file__).resolve().parent / "_binary_f32.mlir")
 
 @triton.jit
 def _add_f32(A, B, Y, BLOCK_SIZE: tl.constexpr):
-    o = tl.program_id(0) * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+    o = tl.program_id(0) * BLOCK_SIZE + block_offsets(BLOCK_SIZE)
     tl.store(Y + o, tl.load(A + o) + tl.load(B + o))
 
 

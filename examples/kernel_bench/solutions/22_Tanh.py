@@ -13,12 +13,12 @@ import triton
 import triton.language as tl
 
 sys.path.append(str(Path(__file__).resolve().parent.parent))
-from npu_util import UnaryNPU, UNARY_BF16
+from npu_util import UnaryNPU, UNARY_BF16, block_offsets
 
 
 @triton.jit
 def _k(X, Y, BLOCK_SIZE: tl.constexpr):
-    o = tl.program_id(0) * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+    o = tl.program_id(0) * BLOCK_SIZE + block_offsets(BLOCK_SIZE)
     x = tl.load(X + o)
     y2 = x * x
     # Horner, innermost first; unrolled because a @jit range loop makes the index a tensor.

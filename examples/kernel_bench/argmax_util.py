@@ -2,254 +2,228 @@
 # SPDX-License-Identifier: MIT
 """Exact argmax/argmin over a dimension, on the NPU.
 
-f32 compare is illegal on AIE2P; bf16 compare and select are legal. Each float
-is mapped to a 32-bit key whose integer order matches float order, and the
-argmax is taken lexicographically over its four bytes, most significant
-first. A byte is at most 255, so it is exact in bf16.
+f32 compare is illegal on AIE2P, but int32 compare, select and max/min
+reductions are legal. A float's bits, read as an int32, order like the float
+once the 31 low bits of the negatives are flipped: that key is compared
+exactly. -0.0 and +0.0 count as equal and NaN as the extreme, as in torch.
 
-The index k is split as k = g + 16*p (g < 16, p < 256) so both parts are
-exact in bf16; ties resolve to the lowest index. The reduction axis is laid
-out outermost, (K, M), so tree levels pair contiguous slices.
+The input is read once, in blocks of R = 16 rows (npu_util.rows_reduce_dim1):
+
+1. The extreme of each block, per lane: K / R rows of block extremes.
+2. The extreme of those: the lane's extreme.
+3. The first block whose extreme equals it. A level stores the row it found
+   within its R rows, or 2**30; the level reducing k rows combines R of those
+   as `row * S + p`, with S = K // k the rows each covered.
+4. That block's R rows, gathered on the host (data movement only), and the
+   first of them equal to the extreme.
+5. `block * R + row`, in f32 (exact below 2**24).
+
+Steps 2-5 read about 1/R of the input between them. Ties resolve to the lowest
+index, as in torch.
+
+A launch's index never enters the arithmetic: on a core, a value computed from
+the program id hangs the launch (ERT_CMD_STATE_TIMEOUT).
 """
 
 import sys
 from pathlib import Path
 
 import torch
+import torch.nn.functional as F
 import triton
 import triton.language as tl
 from triton.backends.amd_triton_npu.config import set_config
 
 sys.path.append(str(Path(__file__).resolve().parent))
 from npu_util import (
-    CachedKernel,
-    Repeat,
+    block_offsets,
     chunked_apply,
-    run_overlapped,
-    BINARY_BF16,
+    CachedKernel,
+    rows_reduce_dim1,
     EW_BLOCK,
-    EW_CHUNK,
+    REDUCE_ROWS,
 )
 
 BINARY_F32 = str(Path(__file__).resolve().parent / "solutions" / "_binary_f32.mlir")
 
-# Batches folded into one (K, M) panel. M must be a multiple of EW_BLOCK.
-BATCH = 64
+
+@triton.jit
+def _key(x, LARGEST: tl.constexpr):
+    """int32 whose signed order is the order of the float with bits x.
+
+    -0.0 is +0.0, and a NaN is the extreme sought, as torch's argmax and argmin
+    return the first NaN.
+    """
+    x = tl.where(x == -2147483648, 0, x)
+    # Arithmetic shifts are illegal on int32 vectors, so the sign is a compare.
+    k = tl.where(x < 0, x ^ 0x7FFFFFFF, x)
+    nan = (x & 0x7FFFFFFF) > 0x7F800000
+    return tl.where(nan, 2147483647 if LARGEST else -2147483648, k)
 
 
 @triton.jit
-def _max2(A, B, Z, BLOCK_SIZE: tl.constexpr):
-    o = tl.program_id(0) * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
-    tl.store(Z + o, tl.maximum(tl.load(A + o), tl.load(B + o)))
+def _rows_extreme(
+    X, Y, BLOCK_SIZE: tl.constexpr, R: tl.constexpr, LARGEST: tl.constexpr
+):
+    """The largest (smallest) of R rows, as the float's bits."""
+    pid = tl.program_id(0)
+    W: tl.constexpr = BLOCK_SIZE // R
+    cols = tl.arange(0, W)
+    k = _key(
+        tl.load(X + pid * BLOCK_SIZE + tl.arange(0, R)[:, None] * W + cols[None, :]),
+        LARGEST,
+    )
+    if LARGEST:
+        m = tl.max(k, axis=0)
+    else:
+        m = tl.min(k, axis=0)
+    # The key undone, up to which zero or NaN. It is also the elementwise op
+    # the transform expects after the reduction.
+    tl.store(Y + pid * W + cols, tl.where(m < 0, m ^ 0x7FFFFFFF, m))
 
 
 @triton.jit
-def _min2(A, B, Z, BLOCK_SIZE: tl.constexpr):
-    # arith.minnumf on bf16 is illegal while maxnumf is legal.
-    o = tl.program_id(0) * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+def _rows_first_hit(
+    X,
+    E,
+    Y,
+    BLOCK_SIZE: tl.constexpr,
+    R: tl.constexpr,
+    KR: tl.constexpr,
+    LARGEST: tl.constexpr,
+):
+    """The first of R rows whose key equals E's, or 2**30.
+
+    E holds a row per batch; a batch is KR blocks.
+    """
+    pid = tl.program_id(0)
+    W: tl.constexpr = BLOCK_SIZE // R
+    cols = tl.arange(0, W)
+    rows = tl.arange(0, R)
+    x = tl.load(X + pid * BLOCK_SIZE + rows[:, None] * W + cols[None, :])
+    e = tl.load(E + (pid // KR) * W + cols)
+    hit = tl.where(
+        _key(x, LARGEST) == _key(e, LARGEST)[None, :], rows[:, None], 1 << 30
+    )
+    # A no-op minimum: the elementwise op the transform expects after the reduction.
+    tl.store(Y + pid * W + cols, tl.minimum(tl.min(hit, axis=0), 1 << 30))
+
+
+@triton.jit
+def _rows_first(P, Y, BLOCK_SIZE: tl.constexpr, R: tl.constexpr, S: tl.constexpr):
+    """The first of R partial results, each covering S, that found a row."""
+    pid = tl.program_id(0)
+    W: tl.constexpr = BLOCK_SIZE // R
+    cols = tl.arange(0, W)
+    rows = tl.arange(0, R)
+    p = tl.load(P + pid * BLOCK_SIZE + rows[:, None] * W + cols[None, :])
+    v = tl.where(p < (1 << 30), rows[:, None] * S + p, 1 << 30)
+    tl.store(Y + pid * W + cols, tl.minimum(tl.min(v, axis=0), 1 << 30))
+
+
+@triton.jit
+def _index_f32(A, B, Z, BLOCK_SIZE: tl.constexpr, DOUBLINGS: tl.constexpr):
+    """Z = A * 2**DOUBLINGS + B, by doubling A."""
+    o = tl.program_id(0) * BLOCK_SIZE + block_offsets(BLOCK_SIZE)
     a = tl.load(A + o)
-    b = tl.load(B + o)
-    tl.store(Z + o, -tl.maximum(-a, -b))
+    for _ in tl.static_range(DOUBLINGS):
+        a = a + a
+    tl.store(Z + o, a + tl.load(B + o))
 
 
-@triton.jit
-def _apply_mask(CUR, ALIVE, Z, BLOCK_SIZE: tl.constexpr):
-    """Z = CUR where ALIVE==1, else -BIG. ALIVE is 0.0/1.0."""
-    o = tl.program_id(0) * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
-    tl.store(Z + o, tl.load(CUR + o) + (tl.load(ALIVE + o) - 1.0) * 1.0e30)
+class BatchRows:
+    """`chunked_apply` input: the row of each batch that a launch covers.
+
+    `rows` is (B, W). A batch is `per` elements of the reduced input, so a
+    launch over `chunk` of them covers max(1, chunk // per) batches.
+    """
+
+    def __init__(self, rows, per):
+        self.rows, self.per = rows, per
+
+    def numel_per(self, chunk):
+        return max(1, chunk // self.per) * self.rows.shape[1]
+
+    def fill(self, buf, sl):
+        W = self.rows.shape[1]
+        b0 = sl.start // self.per
+        buf.view(-1, W).copy_(self.rows[b0 : b0 + buf.numel() // W])
 
 
-@triton.jit
-def _eq(A, R, Z, BLOCK_SIZE: tl.constexpr):
-    """Z = 1.0 where A == R else 0.0. Both select arms must stay bf16."""
-    o = tl.program_id(0) * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
-    a = tl.load(A + o)
-    one = a * 0.0 + 1.0
-    tl.store(Z + o, tl.where(a == tl.load(R + o), one, a * 0.0))
-
-
-@triton.jit
-def _sel(ALIVE, V, Z, BLOCK_SIZE: tl.constexpr):
-    """Z = V where ALIVE==1, else BIG (for a subsequent min)."""
-    o = tl.program_id(0) * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
-    a = tl.load(ALIVE + o)
-    v = tl.load(V + o)
-    tl.store(Z + o, tl.where(a == a * 0.0 + 1.0, v, v * 0.0 + 1.0e30))
-
-
-@triton.jit
-def _add_f32(A, B, Z, BLOCK_SIZE: tl.constexpr):
-    o = tl.program_id(0) * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
-    tl.store(Z + o, tl.load(A + o) + tl.load(B + o))
+def _padded(t, width):
+    """(B, N) `t` copied into the first N lanes of a zeroed (B, width)."""
+    out = torch.zeros(t.shape[0], width, dtype=t.dtype)
+    out[:, : t.shape[1]] = t
+    return out
 
 
 class ArgReduceNPU(torch.nn.Module):
-    """argmax/argmin over dim=1 of a 3-D tensor, exact, computed on the NPU."""
+    """argmax/argmin over dim=1 of a 3-D f32 tensor, exact, computed on the NPU."""
+
+    R = 16
 
     def __init__(self):
         super().__init__()
         self._ck = CachedKernel()
-        self._pv = {}  # cached per-shape index-value panels
 
-    def _ew(self, kernel, out, a, b, n, dtype, chunk=None):
-        """Elementwise over n contiguous elements.
+    def _reduce(self, kernel, x, **kw):
+        y = rows_reduce_dim1(self._ck, kernel, x, self.R, torch.int32, **kw)
+        assert y is not None, f"{tuple(x.shape)} does not fit rows_reduce_dim1"
+        return y
 
-        Callers pin `chunk` to limit distinct grids: each (kernel, grid) holds
-        its own hw_context and the driver allows about 16.
-        """
-        chunk = min(EW_CHUNK, n) if chunk is None else chunk
-        if chunk == EW_CHUNK:
-            return chunked_apply(
-                self._ck,
-                kernel,
-                out[:n],
-                [a[:n], b[:n]],
-                EW_BLOCK,
-                EW_CHUNK,
-                in_dtype=dtype,
-            )
-        grid = (chunk // EW_BLOCK,)
-
-        def job(base):
-            s = slice(base, base + chunk)
-            return lambda: self._ck(
-                kernel, grid, a[s], b[s], out[s], BLOCK_SIZE=EW_BLOCK
-            )
-
-        run_overlapped(job(base) for base in range(0, n, chunk))
-        return out
-
-    def _ew_row(self, kernel, out, a, row_tile, n):
-        """Elementwise where the second operand is a row pre-tiled to one chunk."""
-        chunk = row_tile.numel()
-        if chunk == EW_CHUNK:
-            return chunked_apply(
-                self._ck,
-                kernel,
-                out[:n],
-                [a[:n], Repeat(row_tile)],
-                EW_BLOCK,
-                EW_CHUNK,
-                in_dtype=row_tile.dtype,
-            )
-        grid = (chunk // EW_BLOCK,)
-
-        def job(base):
-            s = slice(base, base + chunk)
-            return lambda: self._ck(
-                kernel, grid, a[s], row_tile, out[s], BLOCK_SIZE=EW_BLOCK
-            )
-
-        run_overlapped(job(base) for base in range(0, n, chunk))
-        return out
-
-    def _tile(self, row, M, chunk):
-        return row.view(1, M).expand(chunk // M, M).reshape(-1).contiguous()
-
-    def _tree(self, kernel, buf, rows, M, dtype):
-        """Reduce a (rows, M) panel to (M,) by pairwise halving.
-
-        Returns the intermediate at every power-of-two row count, keyed by row count.
-        """
-        out = {rows: buf}
-        cur = buf
-        while rows > 1:
-            half = rows // 2
-            ln = half * M
-            nxt = torch.empty(ln, dtype=dtype)
-            # Two chunk sizes only, so each kernel compiles at most two grids.
-            chunk = EW_CHUNK if ln % EW_CHUNK == 0 else M
-            self._ew(kernel, nxt, cur[:ln], cur[ln : 2 * ln], ln, dtype, chunk=chunk)
-            cur = nxt
-            rows = half
-            out[rows] = cur
-        return out
-
-    def _argmax_panel(self, panel, largest, K, M):
-        """panel: f32 (K*M,). Returns (M,) f32: index of the max (min if not largest)
-        along K, ties to the lowest index."""
-        n = K * M
-        by = panel.view(torch.uint8).view(n, 4)
-        flip = (by[:, 3] >> 7) * 255  # 0xFF where the float is negative
-        alive = torch.ones(n, dtype=torch.bfloat16)
-        masked = torch.empty(n, dtype=torch.bfloat16)
-
-        # Lexicographic argmax over four 8-bit chunks, most significant first.
-        set_config(transform_tiling_script=BINARY_BF16)
-        for i in (3, 2, 1, 0):
-            chunk = self._key_byte(by, flip, i, largest).to(torch.bfloat16)
-            self._ew(_apply_mask, masked, chunk, alive, n, torch.bfloat16)
-            mx = self._tree(_max2, masked, K, M, torch.bfloat16)[1]
-            tile = self._tile(mx, M, min(EW_CHUNK, n))
-            alive = torch.empty(n, dtype=torch.bfloat16)
-            self._ew_row(_eq, alive, masked, tile, n)
-            del chunk
-
-        # index extraction; all values <= 256, exact in bf16
-        set_config(transform_tiling_script=BINARY_BF16)
-        pv, gv = self._index_panels(K, M)
-        sel = torch.empty(n, dtype=torch.bfloat16)
-        self._ew(_sel, sel, alive, pv, n, torch.bfloat16)
-        tree = self._tree(_min2, sel, K, M, torch.bfloat16)
-        pmin = tree[16]  # (16, M): min p within each group
-        pstar = self._tree(_min2, pmin, 16, M, torch.bfloat16)[1]  # (M,)
-
-        # chunk == M keeps the same grid as the tree
-        hit = torch.empty(16 * M, dtype=torch.bfloat16)
-        self._ew_row(_eq, hit, pmin, pstar, 16 * M)
-        sel2 = torch.empty(16 * M, dtype=torch.bfloat16)
-        self._ew(_sel, sel2, hit, gv, 16 * M, torch.bfloat16, chunk=M)
-        gstar = self._tree(_min2, sel2, 16, M, torch.bfloat16)[1]  # (M,)
-
-        # k = g* + 16*p* in f32; x16 as four doublings (no f32 multiply).
-        set_config(transform_tiling_script=BINARY_F32)
-        acc = pstar.to(torch.float32)
-        for _ in range(4):
-            dbl = torch.empty(M, dtype=torch.float32)
-            self._ew(_add_f32, dbl, acc, acc, M, torch.float32)
-            acc = dbl
-        res = torch.empty(M, dtype=torch.float32)
-        self._ew(_add_f32, res, acc, gstar.to(torch.float32), M, torch.float32)
-        return res
-
-    @staticmethod
-    def _key_byte(by, flip, i, largest):
-        """Byte i (3 = most significant) of a key whose unsigned order matches float order.
-
-        Negatives map to their complement and non-negatives get the top bit
-        set. Argmin uses the complemented key.
-        """
-        c = by[:, i] ^ (flip | 0x80 if i == 3 else flip)
-        return c if largest else c ^ 0xFF
-
-    def _index_panels(self, K, M):
-        """(pv, gv): pv[k] = k div 16 over (K, M); gv[g] = g over (16, M). Cached per shape."""
-        key = (K, M)
-        if key not in self._pv:
-            p = (torch.arange(K) // 16).to(torch.bfloat16)
-            pv = p.view(K, 1).expand(K, M).reshape(-1).contiguous()
-            g = torch.arange(16).to(torch.bfloat16)
-            gv = g.view(16, 1).expand(16, M).reshape(-1).contiguous()
-            self._pv[key] = (pv, gv)
-        return self._pv[key]
+    def _first_hit(self, x, ext, largest):
+        """(B, N): the first k along x's dim 1 equal to ext."""
+        B, K, N = x.shape
+        R = self.R
+        Np = 1 << (N - 1).bit_length()
+        return self._reduce(
+            _rows_first,
+            x,
+            first=(_rows_first_hit, [BatchRows(_padded(ext, Np), K * Np)]),
+            level_args=lambda k: (
+                {"KR": K // R, "LARGEST": largest} if k == K else {"S": K // k}
+            ),
+        )
 
     def forward_arg(self, x, dim, largest=True):
-        assert dim == 1 and x.dim() == 3
+        assert dim == 1 and x.dim() == 3 and x.dtype == torch.float32
         B, K, N = x.shape
-        assert K & (K - 1) == 0, f"reduction length {K} must be a power of two"
-        assert B % BATCH == 0, f"batch {B} must be a multiple of {BATCH}"
-        # Lanes are padded so M = BATCH * Np is a multiple of EW_BLOCK.
-        lane = EW_BLOCK // BATCH
-        Np = -(-N // lane) * lane
-        assert (BATCH * Np) % EW_BLOCK == 0
-        out = torch.empty(B, N, dtype=torch.int64)
-
-        for b0 in range(0, B, BATCH):
-            nb = BATCH
-            panel = torch.empty((K, nb, Np), dtype=torch.float32)
-            panel[:, :, :N] = x[b0 : b0 + nb].permute(1, 0, 2)
-            panel[:, :, N:] = -float("inf") if largest else float("inf")
-            idx = self._argmax_panel(panel.view(-1), largest, K, nb * Np)
-            del panel
-            out[b0 : b0 + nb] = idx.view(nb, Np)[:, :N].round().to(torch.int64)
-        return out
+        R = self.R
+        assert K % R == 0, f"reduction length {K} must be a multiple of {R}"
+        bits = x.contiguous().view(torch.int32)
+        set_config(transform_tiling_script=REDUCE_ROWS)
+        extreme = {"LARGEST": largest}
+        blocks = self._reduce(
+            _rows_extreme, bits.view(B * K // R, R, N), level_args=lambda k: extreme
+        ).view(B, K // R, N)
+        if K == R:
+            # One block: its extreme is the lane's, and it is the first.
+            ext = blocks[:, 0]
+            block = torch.zeros(B, N, dtype=torch.int32)
+        else:
+            ext = self._reduce(_rows_extreme, blocks, level_args=lambda k: extreme)
+            block = self._first_hit(blocks, ext, largest)
+        rows = bits.view(B, K // R, R, N).gather(
+            1, block.to(torch.int64).view(B, 1, 1, N).expand(B, 1, R, N)
+        )
+        within = self._first_hit(rows.view(B, R, N), ext, largest)
+        # block * R + within, below 2**24, so exact in f32.
+        set_config(transform_tiling_script=BINARY_F32)
+        # One launch over the lanes, padded to whole blocks of the grid.
+        Np = 1 << (N - 1).bit_length()
+        n = B * Np
+        pad = -n % EW_BLOCK
+        a, b = (
+            F.pad(_padded(t, Np).view(-1).to(torch.float32), (0, pad))
+            for t in (block, within)
+        )
+        idx = chunked_apply(
+            self._ck,
+            _index_f32,
+            torch.empty_like(a),
+            [a, b],
+            EW_BLOCK,
+            n + pad,
+            DOUBLINGS=R.bit_length() - 1,
+        )
+        return idx[:n].view(B, Np)[:, :N].to(torch.int64)

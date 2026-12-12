@@ -56,8 +56,9 @@ BOS = 128000  # <|begin_of_text|>, for the session warmup
 
 #: The superkernel decode's (`--decode superkernel`) after the Triton prefill,
 #: which mlir-air's decode gives too. The model records no continuation of
-#: its own for mlir-air's decode.
-EXPECT_IDS_SUPERKERNEL = [12366, 13, 1102, 374, 7559, 304, 279, 10411, 85181, 961]
+#: its own for mlir-air's decode. The Triton prefill runs attention in torch
+#: on the host, so this follows the torch build too: recorded with the CI's.
+EXPECT_IDS_SUPERKERNEL = [12366, 13, 1102, 374, 279, 7928, 3363, 304, 9822, 323]
 
 #: The same after mlir-air's fused prefill, the default engine.
 EXPECT_IDS_SUPERKERNEL_AIR_FUSED = [

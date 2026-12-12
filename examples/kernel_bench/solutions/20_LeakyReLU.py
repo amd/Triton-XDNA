@@ -9,13 +9,13 @@ import triton
 import triton.language as tl
 
 sys.path.append(str(Path(__file__).resolve().parent.parent))
-from npu_util import UnaryNPU, UNARY_BF16
+from npu_util import UnaryNPU, UNARY_BF16, block_offsets
 
 
 @triton.jit
 def _k(X, Y, BLOCK_SIZE: tl.constexpr):
     pid = tl.program_id(0)
-    offs = pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+    offs = pid * BLOCK_SIZE + block_offsets(BLOCK_SIZE)
     x = tl.load(X + offs).to(tl.float32)
     y = tl.maximum(x, 0.01 * x)
     tl.store(Y + offs, y.to(tl.bfloat16))

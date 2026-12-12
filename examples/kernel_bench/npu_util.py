@@ -14,6 +14,7 @@ from pathlib import Path
 import torch
 import torch.nn.functional as F
 import triton
+import triton.language as tl
 from triton.backends.amd_triton_npu.config import set_config
 from triton.backends.amd_triton_npu.driver import NPUDriver
 
@@ -63,6 +64,17 @@ def _realize_output(args):
         ):
             return
     out.zero_()
+
+
+@triton.jit
+def block_offsets(BLOCK_SIZE: tl.constexpr):
+    """tl.arange(0, BLOCK_SIZE) as an [8, BLOCK_SIZE // 8] block: the same offsets in
+    the same order, in the shape the elementwise transforms split over the 8 x 4
+    array (solutions/_unary_bf16.mlir, _binary_bf16.mlir, _binary_f32.mlir)."""
+    return (
+        tl.arange(0, 8)[:, None] * (BLOCK_SIZE // 8)
+        + tl.arange(0, BLOCK_SIZE // 8)[None, :]
+    )
 
 
 class CachedKernel:
@@ -227,6 +239,11 @@ class Repeat:
         buf.copy_(self.chunk)
 
 
+def _numel(t, chunk):
+    """Elements of input `t` one launch of `chunk` elements reads."""
+    return t.numel_per(chunk) if hasattr(t, "numel_per") else chunk
+
+
 def _fill(t, buf, sl):
     if hasattr(t, "fill"):
         t.fill(buf, sl)
@@ -251,7 +268,8 @@ def chunked_apply(
     The kernel signature is (*inputs, out, <constexpr...>) and the grid is
     chunk // block. Requires len % chunk == 0. With `in_dtype`, each input
     slice is cast as it is submitted. `out_div` is the reduction factor of a
-    kernel that writes one element per `out_div` read.
+    kernel that writes one element per `out_div` read. An input with a
+    `numel_per(chunk)` method reads that many elements a launch, not `chunk`.
     """
     n = out_flat.numel() * out_div
     assert n % chunk == 0, f"n={n} not divisible by chunk={chunk}"
@@ -268,7 +286,7 @@ def chunked_apply(
                 if slot is None:
                     ins = [
                         (
-                            _fill(t, torch.empty(chunk, dtype=in_dtype), sl)
+                            _fill(t, torch.empty(_numel(t, chunk), dtype=in_dtype), sl)
                             if hasattr(t, "fill")
                             else t[sl] if in_dtype is None else t[sl].to(in_dtype)
                         )
@@ -281,7 +299,9 @@ def chunked_apply(
                 ins = []
                 for i, t in enumerate(in_flats):
                     buf = torch.frombuffer(
-                        mod.slot_buffer(slot, i, chunk * _itemsize(in_dtype)),
+                        mod.slot_buffer(
+                            slot, i, _numel(t, chunk) * _itemsize(in_dtype)
+                        ),
                         dtype=in_dtype,
                     )
                     ins.append(_fill(t, buf, sl))
@@ -368,41 +388,52 @@ def tree_reduce_dim1(
     return cur if keepdim else cur.reshape(B, N)
 
 
-def rows_reduce_dim1(cached, kernel, x, R=16):
+def rows_reduce_dim1(
+    cached, kernel, x, R=16, dtype=torch.bfloat16, first=None, level_args=None
+):
     """Reduce (B, K, N) over the middle axis R rows at a time; None if the shape does not fit.
 
     `kernel(X, Y, BLOCK_SIZE, R)` loads a block as R rows and stores their
-    reduction (`_reduce_rows.mlir`).
+    reduction (`_reduce_rows.mlir`); every level reads and writes `dtype`.
+    `first`, if given, is `(kernel, inputs)` for the first level: that kernel
+    runs instead, with `inputs` (`chunked_apply` inputs) after x's block.
+    `level_args(k)`, if given, returns more constexprs for the level that
+    reduces k rows to k // R.
     """
     B, K, N = x.shape
     Np = 1 << (N - 1).bit_length()
     k = K
     while k % R == 0:
         k //= R
-    if k != 1 or R * Np != EW_STREAM_BLOCK or (B * K * Np) % EW_CHUNK:
+    n = B * K * Np
+    if k != 1 or R * Np != EW_STREAM_BLOCK or (n % EW_CHUNK and n > EW_CHUNK):
         return None
-    cur, k = Batches(x, Np), K
+    cur, k = [Batches(x, Np)], K
+    if first is not None:
+        kernel0, extra = first
+        cur += extra
     while k > 1:
         n = B * k * Np
         chunk = EW_CHUNK if n % EW_CHUNK == 0 else n
         out = (
-            scratch(cached, ("rows", k), n // R, torch.bfloat16)
+            scratch(cached, ("rows", k), n // R, dtype)
             if k > R
-            else torch.empty(n // R, dtype=torch.bfloat16)
+            else torch.empty(n // R, dtype=dtype)
         )
         chunked_apply(
             cached,
-            kernel,
+            kernel0 if first is not None and k == K else kernel,
             out,
-            [cur],
+            cur,
             EW_STREAM_BLOCK,
             chunk,
-            in_dtype=torch.bfloat16,
+            in_dtype=dtype,
             out_div=R,
             R=R,
+            **(level_args(k) if level_args is not None else {}),
         )
-        cur, k = out, k // R
-    return cur.view(B, Np)[:, :N]
+        cur, k = [out], k // R
+    return cur[0].view(B, Np)[:, :N]
 
 
 class Batches:

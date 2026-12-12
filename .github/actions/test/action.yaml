@@ -233,6 +233,9 @@ runs:
         # Strix Halo); the largest problem (37) peaks near 45 GB of host
         # memory. npu2-only.
         if [ "$DEVICE" = "aie2p" ]; then
+          # argmax/argmin on what randn never draws: ties at the extreme,
+          # signed zeros, infinities, subnormals, NaN.
+          ( cd examples/kernel_bench && python3 test_argmax.py )
           ( cd examples/kernel_bench \
               && CUDA_VISIBLE_DEVICES="" HIP_VISIBLE_DEVICES="" ROCR_VISIBLE_DEVICES="" \
                  ./ci_gate.sh "${RUNNER_TEMP:-/tmp}/kernel_bench" )
@@ -277,6 +280,15 @@ runs:
         # Which pointer arguments a kernel writes, read from its TTIR: what a
         # fused device's calls sync back. No NPU.
         python3 scripts/test_arg_access.py
+
+        # A launcher .so imported a second time (two kernels can share one)
+        # must not re-initialize the launcher loaded last. No NPU.
+        python3 scripts/test_launcher_load.py
+
+        # The in-process module cache keeps kernels that share IR but not a
+        # launcher or a stack size apart, and the session LRU counts a module
+        # that several keys share once. No NPU.
+        python3 scripts/test_module_cache.py
 
         # The TTIR loop-invariant code motion: what leaves a loop and what
         # stays. No NPU.
