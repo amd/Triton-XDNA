@@ -13,6 +13,7 @@ compiled through Triton-XDNA for `aie2p` and run on the NPU.
 | `npu_util.py` | Kernel cache, chunked dispatch, elementwise and reduction helpers |
 | `matmul_util.py`, `conv_util.py`, `scan_util.py`, `argmax_util.py` | Shared matmul, conv/pooling, prefix-sum and argmax implementations |
 | `run_kbench.py`, `gate.py` | Harness and correctness gate |
+| `test_argmax.py` | `argmax_util.py` against torch on ties, signed zeros, infinities, subnormals and NaN |
 | `check_correct.py` | `run_kbench.py`'s gate on one seed, no timing; exits non-zero unless all correct |
 | `sweep.sh` | Whole level, one process per problem |
 | `ci_gate.sh` | CI gate: fetches KernelBench, runs `sweep.sh`, fails unless every problem is correct |
@@ -71,110 +72,110 @@ threads.
 - Against KernelBench's own bf16 check [3]: 66 pass, 33 fail, 1 not
   applicable. The failures are the problems built on matmuls, which run in
   BFP16 (see Precision).
-- The NPU path is at or under the CPU time on 24 of the 100 problems.
+- The NPU path is at or under the CPU time on 27 of the 100 problems.
 
 | # | Problem | NPU ms | CPU ms | Status | KernelBench bf16 [3] | On NPU | On host CPU |
 | --- | --- | ---: | ---: | --- | --- | --- | --- |
-| 1 | Square_matrix_multiplication | 46 | 99 | correct | pass | matmul | cast |
-| 2 | Standard_matrix_multiplication | 46 | 98 | correct | pass | matmul | cast |
-| 3 | Batched_matrix_multiplication | 137 | 197 | correct | pass | matmul per batch | cast |
-| 4 | Matrix_vector_multiplication | 414 | 248 | correct | pass | matmul against the padded vector, sum of partials | pad, cast, reshape |
-| 5 | Matrix_scalar_multiplication | 187 | 82 | correct | pass | x * s | reshape |
-| 6 | Matmul_with_large_K_dimension | 51 | 86 | correct | pass | matmul per K chunk, f32 adds of partials | cast, reshape |
-| 7 | Matmul_with_small_K_dimension | 277 | 267 | correct | pass | matmul | pad K, cast |
-| 8 | Matmul_with_irregular_shapes | 140 | 197 | correct | pass | matmul | pad, cast, slice |
-| 9 | Tall_skinny_matrix_multiplication | 279 | 250 | correct | fail | matmul | pad K, cast |
-| 10 | 3D_tensor_matrix_multiplication | 24 | 37 | correct | pass | matmul | reshape, cast |
-| 11 | 4D_tensor_matrix_multiplication | 230 | 310 | correct | pass | matmul | reshape, cast |
-| 12 | Matmul_with_diagonal_matrices | 8 | 2 | correct | pass | elementwise multiply | expand diagonal to rows, cast |
-| 13 | Matmul_for_symmetric_matrices | 46 | 108 | correct | pass | matmul | cast |
-| 14 | Matmul_for_upper_triangular_matrices | 57 | 101 | correct | fail | matmul, multiply by mask | build triu mask, cast |
-| 15 | Matmul_for_lower_triangular_matrices | 60 | 108 | correct | fail | matmul, multiply by mask | build tril mask, cast |
-| 16 | Matmul_with_transposed_A | 61 | 106 | correct | pass | matmul | transpose copy, cast |
-| 17 | Matmul_with_transposed_B | 76 | 92 | correct | pass | matmul | transpose copy, cast |
-| 18 | Matmul_with_transposed_both | 94 | 115 | correct | pass | matmul | transpose copies, cast |
-| 19 | ReLU | 277 | 141 | correct | pass | max(x, 0) | reshape |
-| 20 | LeakyReLU | 274 | 126 | correct | pass | max(x, 0.01x) | reshape |
-| 21 | Sigmoid | 273 | 126 | correct | pass | 1/(1+exp(-x)) | reshape |
-| 22 | Tanh | 368 | 211 | correct | pass | rational approximation, clamp | reshape |
-| 23 | Softmax | 790 | 172 | correct | pass | exp, row sum, reciprocal, multiply | reshape, pad, cast |
-| 24 | LogSoftmax | 779 | 153 | correct | pass | exp, row sum, Newton log, subtract | one scalar log for the Newton start, pad, cast |
-| 25 | Swish | 288 | 308 | correct | pass | x * sigmoid(x) | reshape |
-| 26 | GELU | 398 | 124 | correct | pass | tanh-form GELU | reshape |
-| 27 | SELU | 285 | 124 | correct | pass | SELU | reshape |
-| 28 | HardSigmoid | 273 | 124 | correct | pass | clamp(x/6 + 0.5, 0, 1) | reshape |
-| 29 | Softplus | 704 | 134 | correct | pass | rational and series approximation | reshape |
-| 30 | Softsign | 283 | 429 | correct | pass | x * 1/(1+abs(x)) | reshape |
-| 31 | ELU | 280 | 120 | correct | pass | ELU | reshape |
+| 1 | Square_matrix_multiplication | 46 | 92 | correct | pass | matmul | cast |
+| 2 | Standard_matrix_multiplication | 45 | 92 | correct | pass | matmul | cast |
+| 3 | Batched_matrix_multiplication | 138 | 187 | correct | pass | matmul per batch | cast |
+| 4 | Matrix_vector_multiplication | 414 | 247 | correct | pass | matmul against the padded vector, sum of partials | pad, cast, reshape |
+| 5 | Matrix_scalar_multiplication | 186 | 82 | correct | pass | x * s | reshape |
+| 6 | Matmul_with_large_K_dimension | 52 | 84 | correct | pass | matmul per K chunk, f32 adds of partials | cast, reshape |
+| 7 | Matmul_with_small_K_dimension | 278 | 283 | correct | pass | matmul | pad K, cast |
+| 8 | Matmul_with_irregular_shapes | 142 | 203 | correct | pass | matmul | pad, cast, slice |
+| 9 | Tall_skinny_matrix_multiplication | 278 | 248 | correct | fail | matmul | pad K, cast |
+| 10 | 3D_tensor_matrix_multiplication | 22 | 32 | correct | pass | matmul | reshape, cast |
+| 11 | 4D_tensor_matrix_multiplication | 230 | 298 | correct | pass | matmul | reshape, cast |
+| 12 | Matmul_with_diagonal_matrices | 8 | 1 | correct | pass | elementwise multiply | expand diagonal to rows, cast |
+| 13 | Matmul_for_symmetric_matrices | 46 | 90 | correct | pass | matmul | cast |
+| 14 | Matmul_for_upper_triangular_matrices | 57 | 93 | correct | fail | matmul, multiply by mask | build triu mask, cast |
+| 15 | Matmul_for_lower_triangular_matrices | 56 | 98 | correct | fail | matmul, multiply by mask | build tril mask, cast |
+| 16 | Matmul_with_transposed_A | 62 | 104 | correct | pass | matmul | transpose copy, cast |
+| 17 | Matmul_with_transposed_B | 79 | 87 | correct | pass | matmul | transpose copy, cast |
+| 18 | Matmul_with_transposed_both | 92 | 106 | correct | pass | matmul | transpose copies, cast |
+| 19 | ReLU | 271 | 124 | correct | pass | max(x, 0) | reshape |
+| 20 | LeakyReLU | 273 | 119 | correct | pass | max(x, 0.01x) | reshape |
+| 21 | Sigmoid | 274 | 123 | correct | pass | 1/(1+exp(-x)) | reshape |
+| 22 | Tanh | 316 | 216 | correct | pass | rational approximation, clamp | reshape |
+| 23 | Softmax | 793 | 171 | correct | pass | exp, row sum, reciprocal, multiply | reshape, pad, cast |
+| 24 | LogSoftmax | 779 | 149 | correct | pass | exp, row sum, Newton log, subtract | one scalar log for the Newton start, pad, cast |
+| 25 | Swish | 276 | 307 | correct | pass | x * sigmoid(x) | reshape |
+| 26 | GELU | 308 | 123 | correct | pass | tanh-form GELU | reshape |
+| 27 | SELU | 278 | 122 | correct | pass | SELU | reshape |
+| 28 | HardSigmoid | 271 | 123 | correct | pass | clamp(x/6 + 0.5, 0, 1) | reshape |
+| 29 | Softplus | 502 | 137 | correct | pass | rational and series approximation | reshape |
+| 30 | Softsign | 275 | 420 | correct | pass | x * 1/(1+abs(x)) | reshape |
+| 31 | ELU | 273 | 119 | correct | pass | ELU | reshape |
 | 32 | HardTanh | 272 | 120 | correct | pass | clamp(x, -1, 1) | reshape |
-| 33 | BatchNorm | 742 | 154 | correct | pass | sums, sums of squares, rsqrt, normalize | reshape, pad, cast, stat broadcast |
-| 34 | InstanceNorm | 1970 | 265 | correct | pass | sums, sums of squares, rsqrt, f32 center and normalize | reshape, pad, cast, stat broadcast |
-| 35 | GroupNorm | 1267 | 200 | correct | pass | sums, sums of squares, rsqrt, normalize | reshape, pad, cast, stat broadcast |
-| 36 | RMSNorm | 673 | 836 | correct | pass | sum of squares, rsqrt, multiply | permute, pad, cast |
-| 37 | FrobeniusNorm | 710 | 323 | correct vs f64 [1] | pass | square, global sum, multiply by 1/norm | scalar sqrt and reciprocal of the norm |
-| 38 | L1Norm | 852 | 394 | correct | pass | abs, row sum, reciprocal, multiply | pad, cast, slice |
-| 39 | L2Norm | 760 | 234 | correct | pass | square, row sum, rsqrt, multiply | pad, cast, slice |
-| 40 | LayerNorm | 94 | 10 | correct | pass | sums, variance, rsqrt, normalize | transpose, pad, cast, stat broadcast |
-| 41 | Max_Pooling_1D | 602 | 81 | correct | pass | max over window taps | pad, window gather, cast |
-| 42 | Max_Pooling_2D | 543 | 830 | correct | pass | max over window taps | pad, window gather, cast |
-| 43 | Max_Pooling_3D | 461 | 493 | correct | pass | max over window taps | pad, window gather, cast |
-| 44 | Average_Pooling_1D | 214 | 196 | correct | pass | window sum and scale | pad, window gather, cast |
-| 45 | Average_Pooling_2D | 986 | 181 | correct | pass | window sum and scale | pad, row gather, reshape |
-| 46 | Average_Pooling_3D | 983 | 240 | correct | n/a | window sum and scale | pad, window gather, reshape |
-| 47 | Sum_reduction_over_a_dimension | 313 | 83 | correct | pass | sum as ones-matmul | reshape |
-| 48 | Mean_reduction_over_a_dimension | 311 | 81 | correct | pass | sum as ones-matmul | divide by K |
-| 49 | Max_reduction_over_a_dimension | 335 | 458 | correct | pass | max reduction | pad, gather, slice |
-| 50 | conv_standard_2D__square_input__square_kernel | 87 | 36 | correct | fail | matmul (all MACs, bias) | im2col, pad, cast |
-| 51 | Argmax_over_a_dimension | 8140 | 501 | correct | pass | bf16 compare/select/max tree over key bytes, f32 index adds | permute, pad, key bytes from the float bits, int64 cast |
-| 52 | Argmin_over_a_dimension | 8277 | 548 | correct | pass | bf16 compare/select/max tree over key bytes, f32 index adds | permute, pad, key bytes from the float bits, int64 cast |
-| 53 | Min_reduction_over_a_dimension | 379 | 460 | correct | pass | min reduction as -max(-x) | pad, reshape |
-| 54 | conv_standard_3D__square_input__square_kernel | 182 | 49 | correct | fail | matmul (all MACs, bias) | im2col, pad, cast |
-| 55 | conv_standard_2D__asymmetric_input__square_kernel | 398 | 257 | correct | fail | matmul (all MACs, bias) | im2col, pad, cast |
-| 56 | conv_standard_2D__asymmetric_input__asymmetric_kernel | 312 | 183 | correct | fail | matmul (all MACs, bias) | im2col, pad, cast |
-| 57 | conv_transposed_2D__square_input__square_kernel | 899 | 560 | correct | fail | matmul (all MACs) | zero-insert, pad, weight flip, im2col, cast |
-| 58 | conv_transposed_3D__asymmetric_input__asymmetric_kernel | 280 | 17 | correct | fail | matmul (all MACs) | zero-insert, pad, weight flip, im2col, cast |
-| 59 | conv_standard_3D__asymmetric_input__square_kernel | 731 | 456 | correct | fail | matmul (all MACs, bias) | im2col, pad, cast |
+| 33 | BatchNorm | 734 | 157 | correct | pass | sums, sums of squares, rsqrt, normalize | reshape, pad, cast, stat broadcast |
+| 34 | InstanceNorm | 1961 | 267 | correct | pass | sums, sums of squares, rsqrt, f32 center and normalize | reshape, pad, cast, stat broadcast |
+| 35 | GroupNorm | 1266 | 203 | correct | pass | sums, sums of squares, rsqrt, normalize | reshape, pad, cast, stat broadcast |
+| 36 | RMSNorm | 672 | 850 | correct | pass | sum of squares, rsqrt, multiply | permute, pad, cast |
+| 37 | FrobeniusNorm | 712 | 326 | correct-f64ref | pass | square, global sum, multiply by 1/norm | scalar sqrt and reciprocal of the norm |
+| 38 | L1Norm | 850 | 392 | correct | pass | abs, row sum, reciprocal, multiply | pad, cast, slice |
+| 39 | L2Norm | 768 | 231 | correct | pass | square, row sum, rsqrt, multiply | pad, cast, slice |
+| 40 | LayerNorm | 94 | 8 | correct | pass | sums, variance, rsqrt, normalize | transpose, pad, cast, stat broadcast |
+| 41 | Max_Pooling_1D | 600 | 77 | correct | pass | max over window taps | pad, window gather, cast |
+| 42 | Max_Pooling_2D | 533 | 838 | correct | pass | max over window taps | pad, window gather, cast |
+| 43 | Max_Pooling_3D | 463 | 493 | correct | pass | max over window taps | pad, window gather, cast |
+| 44 | Average_Pooling_1D | 215 | 158 | correct | pass | window sum and scale | pad, window gather, cast |
+| 45 | Average_Pooling_2D | 985 | 172 | correct | pass | window sum and scale | pad, row gather, reshape |
+| 46 | Average_Pooling_3D | 976 | 244 | correct | n/a | window sum and scale | pad, window gather, reshape |
+| 47 | Sum_reduction_over_a_dimension | 312 | 81 | correct | pass | sum as ones-matmul | reshape |
+| 48 | Mean_reduction_over_a_dimension | 310 | 81 | correct | pass | sum as ones-matmul | divide by K |
+| 49 | Max_reduction_over_a_dimension | 337 | 465 | correct | pass | max reduction | pad, gather, slice |
+| 50 | conv_standard_2D__square_input__square_kernel | 88 | 33 | correct | fail | matmul (all MACs, bias) | im2col, pad, cast |
+| 51 | Argmax_over_a_dimension | 496 | 501 | correct | pass | int32 key max/min and first-match reductions, f32 index add | pad, gather of one 16-row block per lane, casts |
+| 52 | Argmin_over_a_dimension | 495 | 547 | correct | pass | int32 key max/min and first-match reductions, f32 index add | pad, gather of one 16-row block per lane, casts |
+| 53 | Min_reduction_over_a_dimension | 376 | 416 | correct | pass | min reduction as -max(-x) | pad, reshape |
+| 54 | conv_standard_3D__square_input__square_kernel | 181 | 51 | correct | fail | matmul (all MACs, bias) | im2col, pad, cast |
+| 55 | conv_standard_2D__asymmetric_input__square_kernel | 395 | 247 | correct | fail | matmul (all MACs, bias) | im2col, pad, cast |
+| 56 | conv_standard_2D__asymmetric_input__asymmetric_kernel | 312 | 170 | correct | fail | matmul (all MACs, bias) | im2col, pad, cast |
+| 57 | conv_transposed_2D__square_input__square_kernel | 895 | 561 | correct | fail | matmul (all MACs) | zero-insert, pad, weight flip, im2col, cast |
+| 58 | conv_transposed_3D__asymmetric_input__asymmetric_kernel | 281 | 16 | correct | fail | matmul (all MACs) | zero-insert, pad, weight flip, im2col, cast |
+| 59 | conv_standard_3D__asymmetric_input__square_kernel | 734 | 455 | correct | fail | matmul (all MACs, bias) | im2col, pad, cast |
 | 60 | conv_standard_3D__square_input__asymmetric_kernel | 215 | 65 | correct | fail | matmul (all MACs, bias) | im2col, pad, cast |
 | 61 | conv_transposed_3D__square_input__square_kernel | 412 | 108 | correct | fail | matmul (all MACs) | zero-insert, pad, weight flip, im2col, cast |
-| 62 | conv_standard_2D__square_input__asymmetric_kernel | 454 | 129 | correct | fail | matmul (all MACs, bias) | im2col, pad, cast |
-| 63 | conv_standard_2D__square_input__square_kernel | 1325 | 1545 | correct | fail | matmul (all MACs, bias) | im2col, pad, cast |
-| 64 | conv_transposed_1D | 319 | 308 | correct | fail | matmul (all MACs) | zero-insert, pad, weight flip, im2col, cast |
-| 65 | conv_transposed_2D__square_input__asymmetric_kernel | 378 | 129 | correct | fail | matmul (all MACs) | zero-insert, pad, weight flip, im2col, cast |
-| 66 | conv_standard_3D__asymmetric_input__asymmetric_kernel | 110 | 32 | correct | fail | matmul (all MACs, bias) | im2col, pad, cast |
-| 67 | conv_standard_1D | 208 | 157 | correct | fail | matmul (all MACs, bias) | im2col, pad, cast |
-| 68 | conv_transposed_3D__square_input__asymmetric_kernel | 1396 | 404 | correct | pass | matmul (all MACs) | zero-insert, pad, weight flip, im2col, cast |
-| 69 | conv_transposed_2D__asymmetric_input__asymmetric_kernel | 293 | 192 | correct | pass | matmul (all MACs) | zero-insert, pad, weight flip, im2col, cast |
-| 70 | conv_transposed_3D__asymmetric_input__square_kernel | 1286 | 349 | correct | fail | matmul (all MACs) | zero-insert, pad, weight flip, im2col, cast |
-| 71 | conv_transposed_2D__asymmetric_input__square_kernel | 275 | 57 | correct | fail | matmul (all MACs) | zero-insert, pad, weight flip, im2col, cast |
-| 72 | conv_transposed_3D_asymmetric_input_asymmetric_kernel___strided_padded_grouped | 496 | 5 | correct | pass | matmul per group (all MACs) | zero-insert, pad, weight flip, im2col, cast, channel concat |
-| 73 | conv_transposed_3D_asymmetric_input_square_kernel__strided_padded__grouped | 1096 | 224 | correct | pass | matmul per group (all MACs) | zero-insert, pad, weight flip, im2col, cast, channel concat |
-| 74 | conv_transposed_1D_dilated | 212 | 86 | correct | pass | matmul (all MACs) | zero-insert, pad, weight flip, im2col, cast |
-| 75 | conv_transposed_2D_asymmetric_input_asymmetric_kernel_strided__grouped____padded____dilated | 631 | 81 | correct | pass | matmul per group (all MACs) | zero-insert, pad, weight flip, im2col, cast, channel concat |
-| 76 | conv_standard_1D_dilated_strided | 783 | 637 | correct | fail | matmul (all MACs, bias) | im2col, cast |
-| 77 | conv_transposed_3D_square_input_square_kernel___padded____dilated____strided | 351 | 67 | correct | pass | matmul (all MACs) | zero-insert, pad, weight flip, im2col, cast |
-| 78 | conv_transposed_2D_asymmetric_input_asymmetric_kernel___padded | 455 | 80 | correct | fail | matmul (all MACs) | zero-insert, pad, weight flip, im2col, cast |
-| 79 | conv_transposed_1D_asymmetric_input_square_kernel___padded____strided____dilated | 250 | 98 | correct | fail | matmul (all MACs) | zero-insert, pad, weight flip, im2col, cast |
-| 80 | conv_standard_2D_square_input_asymmetric_kernel___dilated____padded | 446 | 116 | correct | fail | matmul (all MACs, bias) | im2col, pad, cast |
-| 81 | conv_transposed_2D_asymmetric_input_square_kernel___dilated____padded____strided | 257 | 36 | correct | pass | matmul (all MACs) | zero-insert, pad, weight flip, im2col, cast |
-| 82 | conv_depthwise_2D_square_input_square_kernel | 369 | 85 | correct | fail | matmul with block-diagonal weight | dense weight build, im2col, cast |
-| 83 | conv_depthwise_2D_square_input_asymmetric_kernel | 695 | 65 | correct | fail | matmul with block-diagonal weight | dense weight build, im2col, cast |
-| 84 | conv_depthwise_2D_asymmetric_input_square_kernel | 1192 | 645 | correct | fail | matmul with block-diagonal weight | dense weight build, im2col, cast |
+| 62 | conv_standard_2D__square_input__asymmetric_kernel | 454 | 117 | correct | fail | matmul (all MACs, bias) | im2col, pad, cast |
+| 63 | conv_standard_2D__square_input__square_kernel | 1326 | 1551 | correct | fail | matmul (all MACs, bias) | im2col, pad, cast |
+| 64 | conv_transposed_1D | 320 | 316 | correct | fail | matmul (all MACs) | zero-insert, pad, weight flip, im2col, cast |
+| 65 | conv_transposed_2D__square_input__asymmetric_kernel | 376 | 135 | correct | fail | matmul (all MACs) | zero-insert, pad, weight flip, im2col, cast |
+| 66 | conv_standard_3D__asymmetric_input__asymmetric_kernel | 111 | 32 | correct | fail | matmul (all MACs, bias) | im2col, pad, cast |
+| 67 | conv_standard_1D | 210 | 157 | correct | fail | matmul (all MACs, bias) | im2col, pad, cast |
+| 68 | conv_transposed_3D__square_input__asymmetric_kernel | 1392 | 418 | correct | pass | matmul (all MACs) | zero-insert, pad, weight flip, im2col, cast |
+| 69 | conv_transposed_2D__asymmetric_input__asymmetric_kernel | 294 | 192 | correct | pass | matmul (all MACs) | zero-insert, pad, weight flip, im2col, cast |
+| 70 | conv_transposed_3D__asymmetric_input__square_kernel | 1280 | 374 | correct | fail | matmul (all MACs) | zero-insert, pad, weight flip, im2col, cast |
+| 71 | conv_transposed_2D__asymmetric_input__square_kernel | 274 | 54 | correct | fail | matmul (all MACs) | zero-insert, pad, weight flip, im2col, cast |
+| 72 | conv_transposed_3D_asymmetric_input_asymmetric_kernel___strided_padded_grouped | 495 | 5 | correct | pass | matmul per group (all MACs) | zero-insert, pad, weight flip, im2col, cast, channel concat |
+| 73 | conv_transposed_3D_asymmetric_input_square_kernel__strided_padded__grouped | 1116 | 203 | correct | pass | matmul per group (all MACs) | zero-insert, pad, weight flip, im2col, cast, channel concat |
+| 74 | conv_transposed_1D_dilated | 214 | 86 | correct | pass | matmul (all MACs) | zero-insert, pad, weight flip, im2col, cast |
+| 75 | conv_transposed_2D_asymmetric_input_asymmetric_kernel_strided__grouped____padded____dilated | 630 | 80 | correct | pass | matmul per group (all MACs) | zero-insert, pad, weight flip, im2col, cast, channel concat |
+| 76 | conv_standard_1D_dilated_strided | 780 | 637 | correct | fail | matmul (all MACs, bias) | im2col, cast |
+| 77 | conv_transposed_3D_square_input_square_kernel___padded____dilated____strided | 349 | 78 | correct | pass | matmul (all MACs) | zero-insert, pad, weight flip, im2col, cast |
+| 78 | conv_transposed_2D_asymmetric_input_asymmetric_kernel___padded | 452 | 82 | correct | fail | matmul (all MACs) | zero-insert, pad, weight flip, im2col, cast |
+| 79 | conv_transposed_1D_asymmetric_input_square_kernel___padded____strided____dilated | 250 | 83 | correct | fail | matmul (all MACs) | zero-insert, pad, weight flip, im2col, cast |
+| 80 | conv_standard_2D_square_input_asymmetric_kernel___dilated____padded | 449 | 144 | correct | fail | matmul (all MACs, bias) | im2col, pad, cast |
+| 81 | conv_transposed_2D_asymmetric_input_square_kernel___dilated____padded____strided | 252 | 36 | correct | pass | matmul (all MACs) | zero-insert, pad, weight flip, im2col, cast |
+| 82 | conv_depthwise_2D_square_input_square_kernel | 369 | 84 | correct | fail | matmul with block-diagonal weight | dense weight build, im2col, cast |
+| 83 | conv_depthwise_2D_square_input_asymmetric_kernel | 696 | 64 | correct | fail | matmul with block-diagonal weight | dense weight build, im2col, cast |
+| 84 | conv_depthwise_2D_asymmetric_input_square_kernel | 1192 | 626 | correct | fail | matmul with block-diagonal weight | dense weight build, im2col, cast |
 | 85 | conv_depthwise_2D_asymmetric_input_asymmetric_kernel | 296 | 39 | correct | fail | matmul with block-diagonal weight | dense weight build, im2col, cast |
-| 86 | conv_depthwise_separable_2D | 391 | 316 | correct | pass | one matmul for both convs | weights fused at load, im2col, cast |
-| 87 | conv_pointwise_2D | 709 | 947 | correct | fail | matmul | reshape, cast |
-| 88 | MinGPTNewGelu | 24 | 53 | correct | pass | whole expression | reshape |
-| 89 | cumsum | 548 | 85 | correct | fail | two matmul passes | constant matrices, block offsets split into 7-bit terms |
-| 90 | cumprod | 3854 | 83 | correct-underflow [2] | pass | all products (blocked scan, bf16) | permute, reshape |
-| 91 | cumsum_reverse | 547 | 252 | correct | fail | two matmul passes | constant matrices, block offsets split into 7-bit terms |
-| 92 | cumsum_exclusive | 551 | 251 | correct | fail | two matmul passes | constant matrices, block offsets split into 7-bit terms |
-| 93 | masked_cumsum | 760 | 288 | correct | fail | mask multiply, two matmul passes | constant matrices, block offsets split into 7-bit terms |
-| 94 | MSELoss | 262 | 241 | correct | pass | subtract, square, sum | final divide by n |
-| 95 | CrossEntropyLoss | 218 | 12 | correct | pass | exp, row sums, Newton log, subtract, sum | gather of the target logit, final divide |
-| 96 | HuberLoss | 453 | 155 | correct | pass | Huber expression, sum | final divide by n |
-| 97 | ScaledDotProductAttention | 1227 | 891 | correct | pass | scale, Q@K^T, softmax, P@V | transpose copy, reshape, cast |
-| 98 | KLDivLoss | 194 | 136 | correct | pass | reciprocal, series log, multiply, sum | final divide |
-| 99 | TripletMarginLoss | 236 | 121 | correct | pass | squared distances, sqrt, margin relu, sum | final divide |
-| 100 | HingeLoss | 282 | 286 | correct | pass | 1 - a*b, max with 0, sum | target repeat, final divide by n |
+| 86 | conv_depthwise_separable_2D | 394 | 301 | correct | pass | one matmul for both convs | weights fused at load, im2col, cast |
+| 87 | conv_pointwise_2D | 711 | 935 | correct | fail | matmul | reshape, cast |
+| 88 | MinGPTNewGelu | 20 | 50 | correct | pass | whole expression | reshape |
+| 89 | cumsum | 546 | 85 | correct | fail | two matmul passes | constant matrices, block offsets split into 7-bit terms |
+| 90 | cumprod | 3786 | 96 | correct-underflow | pass | all products (blocked scan, bf16) | permute, reshape |
+| 91 | cumsum_reverse | 546 | 250 | correct | fail | two matmul passes | constant matrices, block offsets split into 7-bit terms |
+| 92 | cumsum_exclusive | 546 | 256 | correct | fail | two matmul passes | constant matrices, block offsets split into 7-bit terms |
+| 93 | masked_cumsum | 760 | 276 | correct | fail | mask multiply, two matmul passes | constant matrices, block offsets split into 7-bit terms |
+| 94 | MSELoss | 263 | 240 | correct | pass | subtract, square, sum | final divide by n |
+| 95 | CrossEntropyLoss | 211 | 12 | correct | pass | exp, row sums, Newton log, subtract, sum | gather of the target logit, final divide |
+| 96 | HuberLoss | 455 | 157 | correct | pass | Huber expression, sum | final divide by n |
+| 97 | ScaledDotProductAttention | 1211 | 906 | correct | pass | scale, Q@K^T, softmax, P@V | transpose copy, reshape, cast |
+| 98 | KLDivLoss | 151 | 137 | correct | pass | reciprocal, series log, multiply, sum | final divide |
+| 99 | TripletMarginLoss | 238 | 122 | correct | pass | squared distances, sqrt, margin relu, sum | final divide |
+| 100 | HingeLoss | 282 | 295 | correct | pass | 1 - a*b, max with 0, sum | target repeat, final divide by n |
 
 [1] `37_FrobeniusNorm`: the stock f32 reference saturates at this input size, so
 the output is graded against the same model recomputed in f64. Its 1.9e9-element
@@ -185,7 +186,7 @@ peaks at 45 GB.
 [2] `90_cumprod`: the product of `rand[0,1)` values falls below the f32 min
 normal after about 88 of the 32768 elements of a row, so 99.7% of the output is
 zero. It is graded against f64 with an atol of the f32 min normal
-(`correct-underflow`, see Correctness gate). A forward takes about 3.9 s, of
+(`correct-underflow`, see Correctness gate). A forward takes about 3.8 s, of
 which about 1.4 s is the blocked scan's 1088 NPU dispatches.
 
 [3] KernelBench's check in bf16 (`src/kernelbench/eval.py` at `423217d9`): the

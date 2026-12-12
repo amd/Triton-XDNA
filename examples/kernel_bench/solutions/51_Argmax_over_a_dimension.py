@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: MIT
 """KernelBench level1 / 51_Argmax (NPU).
 
-argmax over dim=1 as a tree of exact 8-bit bf16 compares and selects on the
+argmax over dim=1 from exact int32 compares of the floats' bits on the
 NPU (argmax_util.py). Ties break to the lowest index, as torch does.
 """
 
