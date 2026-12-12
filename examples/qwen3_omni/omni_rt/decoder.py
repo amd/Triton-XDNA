@@ -213,6 +213,8 @@ class Decoder:
                 device,
             )
         self.dws = DecodeWorkspace(max_seqs, self.QH, self.HD, max_seq_len, 512, device)
+        # the longest sequence the workspaces and the rotary table cover
+        self.max_seq_len = min(max_seq_len, self.cos_sin.shape[0])
         f = dict(device=device)
         T = max_tokens
         self.max_tokens = T

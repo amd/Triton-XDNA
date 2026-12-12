@@ -359,7 +359,8 @@ class Loop:
             if hasattr(r, "talk") and r.talk and r.talk.get("wav"):
                 wav = torch.cat(r.talk["wav"]).float().cpu().numpy()
                 d["wav_samples"] = int(wav.size)
-                d["wav"] = f"{r.phase}-{r.session}.wav"
+                # a session can complete several requests in a round
+                d["wav"] = f"{r.phase}-{r.session}-{len(self.done)}.wav"
                 sf.write(str(self.out / d["wav"]), wav, 24000)
         self.log.write(json.dumps(d) + "\n")
         self.log.flush()

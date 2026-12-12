@@ -1,5 +1,7 @@
-"""Dual KV cache (decode reads the int8 copy) vs bf16: logits drift and greedy
-text, short and 32K contexts.
+"""Dual KV cache (decode reads the int8 copy) vs bf16, short and 32K contexts:
+the int8 run is fed the bf16 run's tokens, so every step compares logits for the
+same context. Fails on non-finite logits, a median step drift (rel L2) of 0.1 or
+more, or greedy tokens agreeing on fewer than 90% of the steps.
 
 python tests/test_kv_int8.py
 """
@@ -18,11 +20,14 @@ from omni_rt.tokenizer import Tokenizer  # noqa: E402
 from omni_rt.weights import Checkpoint  # noqa: E402
 
 
-def run(eng, m, ids, n):
+def run(eng, m, ids, n, forced=None):
+    """Greedy for n tokens, or fed `forced` (the tokens of another run)."""
     s = Sequence(0)
     out = [eng.prefill(s, ids)]
     logits = [m.logits[0].clone()]
-    for _ in range(n - 1):
+    for i in range(n - 1):
+        if forced is not None:
+            s.next_token = forced[i]
         out += eng.decode([s])
         logits.append(m.logits[0].clone())
     eng.release(s)
@@ -67,13 +72,18 @@ def main():
             )
         a, la = run(bf, m, ids, 40)
         torch.cuda.synchronize()
-        b, lb = run(i8, m, ids, 40)
-        errs = [((x - y).norm() / y.norm()).item() for x, y in zip(lb[:5], la[:5])]
-        same = next((i for i, (x, y) in enumerate(zip(a, b)) if x != y), len(a))
+        b, lb = run(i8, m, ids, 40, forced=a)
+        errs = [((x - y).norm() / y.norm()).item() for x, y in zip(lb, la)]
+        agree = sum(x == y for x, y in zip(a, b))
+        med = sorted(errs)[len(errs) // 2]
         print(
-            f"{name}: first 5 steps rel L2 {['%.1e' % e for e in errs]}; tokens agree for {same}/{len(a)}"
+            f"{name}: rel L2 per step median {med:.1e}, max {max(errs):.1e}; "
+            f"greedy tokens agree on {agree}/{len(a)} steps"
         )
-        print(f"  bf16: {tok.decode(a)!r}\n  int8: {tok.decode(b)!r}")
+        print(f"  bf16: {tok.decode(a)!r}")
+        assert all(torch.isfinite(x).all() for x in lb), f"{name}: non-finite logits"
+        assert med < 0.1, f"{name}: median drift {med:.2e}"
+        assert agree >= 0.9 * len(a), f"{name}: tokens agree on {agree}/{len(a)}"
     s = Sequence(1)
     i8.prefill(s, ids)
     torch.cuda.synchronize()

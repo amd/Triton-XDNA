@@ -312,8 +312,7 @@ class Runtime:
         if last:
             tok = int(self.th.greedy(self.th.logits[:1], self._bans([r]))[0])
             r.events["prefill_done"] = time.time() - r.start
-            r.reply.append(tok)
-            r.text_ts.append(time.time())
+            self._take(r, tok, time.time())
             r.pending = None
         r.offset = c1
         return last
@@ -378,10 +377,17 @@ class Runtime:
         ps = self.pf_stream
         ps.wait_stream(torch.cuda.current_stream())
         with torch.cuda.stream(ps):
+            # Inputs made on the issuing stream (media slices, concatenated when
+            # a turn has several) are freed when `items` goes: keep their memory
+            # from being reused before this pass has read it.
             for it in items:
                 cap = it.get("capture")
                 if cap is not None:
                     cap[2].record_stream(ps)
+                md = it.get("media")
+                if md is not None:
+                    for t in md.embeds + [x for d in md.deep for x in d]:
+                        t.record_stream(ps)
             logits = self.eng_pf.prefill_many(items)
             done = [m for m in metas if m[3]]
             toks = None
@@ -424,8 +430,7 @@ class Runtime:
             r.offset = c1
         for (r, c0, c1, last), tok in zip(done, toks):
             r.events["prefill_done"] = now - r.start
-            r.reply.append(tok)
-            r.text_ts.append(now)
+            self._take(r, tok, now)
             r.pending = None
             out.append(r)
         return out
@@ -449,12 +454,17 @@ class Runtime:
         toks = toks.tolist()
         now = time.time()
         for r, t in zip(rs, toks):
-            r.reply.append(t)
-            r.text_ts.append(now)
-            if len(r.reply) >= r.max_tokens or (
-                len(r.reply) >= r.min_tokens and t in self.stop
-            ):
-                r.text_done = True
+            self._take(r, t, now)
+
+    def _take(self, r, t, now):
+        """Append reply token t; the text is done at max_tokens or at a stop
+        token once min_tokens are there (the first token included)."""
+        r.reply.append(t)
+        r.text_ts.append(now)
+        if len(r.reply) >= r.max_tokens or (
+            len(r.reply) >= r.min_tokens and t in self.stop
+        ):
+            r.text_done = True
 
     def talker_prefill(self, r):
         """Issued on the Talker stream after everything already issued on the

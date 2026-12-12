@@ -467,17 +467,17 @@ runs:
         # Last: its install.sh puts ROCm PyTorch for gfx1151 into the environment.
         # The checkpoint (26 GB) stays in $HOME across runs.
         if [ "$LLM_SCOPE" = "nightly" ] && [ "$DEVICE" = "aie2p" ]; then
+          # A chain of &&: set -e has no effect in a subshell on the left of ||.
           omni_rc=0
           (
-            set -e
-            export MODEL_PATH="$HOME/qwen3_omni/Qwen3-Omni-30B-A3B-Instruct-AWQ-4bit"
-            bash examples/qwen3_omni/setup/install.sh
-            source examples/qwen3_omni/setup/env.sh
-            cd examples/qwen3_omni
-            python qwen3_omni_inference.py
-            python tests/test_npu_vision.py
-            python tests/test_npu_c2w.py
-            python tests/test_multimodal.py
+            export MODEL_PATH="$HOME/qwen3_omni/Qwen3-Omni-30B-A3B-Instruct-AWQ-4bit" &&
+              bash examples/qwen3_omni/setup/install.sh &&
+              source examples/qwen3_omni/setup/env.sh &&
+              cd examples/qwen3_omni &&
+              python qwen3_omni_inference.py &&
+              python tests/test_npu_vision.py &&
+              python tests/test_npu_c2w.py &&
+              python tests/test_multimodal.py
           ) || omni_rc=$?
           exit $omni_rc
         else

@@ -30,7 +30,17 @@ class Engine:
         self.cache = cache
         self.device = device
 
+    def _fits(self, lens):
+        """Raise before anything is allocated if a length is past the decoder's."""
+        for n in lens:
+            if n > self.m.max_seq_len:
+                raise ValueError(
+                    f"a sequence of {n} tokens: the decoder takes at most "
+                    f"{self.m.max_seq_len}"
+                )
+
     def _reserve(self, seq, new_len):
+        self._fits([new_len])
         need = -(-new_len // BLOCK_SIZE) - len(seq.blocks)
         if need > 0:
             seq.blocks += self.cache.alloc(need)
@@ -167,6 +177,7 @@ class Engine:
         seqs = [it["seq"] for it in items]
         counts = [len(it["ids"]) for it in items]
         starts = [len(s) for s in seqs]
+        self._fits([st + n for st, n in zip(starts, counts)])
         for s, st, n in zip(seqs, starts, counts):
             self._reserve(s, st + n)
         positions = [[], [], []]
@@ -225,6 +236,7 @@ class Engine:
     def decode_raw(self, seqs, ids=None, inputs=None, head=True):
         """One step for each seq: ids [S] (list) or inputs [S, H] fp32."""
         starts = [len(s) for s in seqs]
+        self._fits([st + 1 for st in starts])
         for s, st in zip(seqs, starts):
             self._reserve(s, st + 1)
         p = [st + s.rope_delta for s, st in zip(seqs, starts)]
