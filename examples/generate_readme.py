@@ -366,6 +366,18 @@ EXAMPLES = [
             "100 correct."
         ),
     },
+    {
+        "kind": "model",
+        "name": "Qwen3-Omni-30B-A3B (iGPU + NPU)",
+        "path": "qwen3_omni",
+        "datatypes": "W4A16 + bf16 on the iGPU, bfp16 / bf16 on the NPU",
+        "description": (
+            "Text, image and audio in, text and streaming speech out, in one "
+            "process: the Thinker, Talker and encoders on the iGPU; the vision "
+            "encoder's GEMMs (one bfp16 superkernel) and Code2Wav's "
+            "convolutions on the NPU, sharing memory with the iGPU."
+        ),
+    },
 ]
 
 # Directories under examples/ that are not examples. Keep in step with
