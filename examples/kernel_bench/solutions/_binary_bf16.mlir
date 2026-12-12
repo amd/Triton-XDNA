@@ -42,11 +42,12 @@ module attributes {transform.with_named_sequence} {
         (%arg1) : (!transform.any_op) -> ()
     transform.include @post_bufferize_cleanup failures(propagate)
         (%arg1) : (!transform.any_op) -> ()
-    // The tile a core gets is [1, n]: vectorize its row 16 lanes at a time.
+    // The tile a core gets is [1, n]: vectorize its row 32 bf16 lanes at a time,
+    // one 512-bit register (16 lanes: 1.2-1.4x slower on compute-bound kernels).
     %generics = transform.structured.match ops{["linalg.generic"]} in %arg1
         : (!transform.any_op) -> !transform.any_op
     %vec_tiled, %vec_loops:2 = transform.structured.tile_using_for %generics
-        tile_sizes [1, 16]
+        tile_sizes [1, 32]
         : (!transform.any_op) -> (!transform.any_op, !transform.any_op, !transform.any_op)
     %vh = transform.include @air_herd_mapping_and_vectorize
         failures(propagate) (%arg1) : (!transform.any_op) -> !transform.any_op
