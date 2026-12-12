@@ -455,7 +455,31 @@ runs:
             fi
           done
 
-          exit $hetero_rc
+          [ "$hetero_rc" -eq 0 ] || exit "$hetero_rc"
         else
           echo "Skipping hetero run: gpt2/qwen are npu2-only (device=$DEVICE)."
+        fi
+
+        echo ""
+        echo "=========================================="
+        echo "STEP 11: Qwen3-Omni (iGPU + NPU), nightly"
+        echo "=========================================="
+        # Last: its install.sh puts ROCm PyTorch for gfx1151 into the environment.
+        # The checkpoint (26 GB) stays in $HOME across runs.
+        if [ "$LLM_SCOPE" = "nightly" ] && [ "$DEVICE" = "aie2p" ]; then
+          omni_rc=0
+          (
+            set -e
+            export MODEL_PATH="$HOME/qwen3_omni/Qwen3-Omni-30B-A3B-Instruct-AWQ-4bit"
+            bash examples/qwen3_omni/setup/install.sh
+            source examples/qwen3_omni/setup/env.sh
+            cd examples/qwen3_omni
+            python qwen3_omni_inference.py
+            python tests/test_npu_vision.py
+            python tests/test_npu_c2w.py
+            python tests/test_multimodal.py
+          ) || omni_rc=$?
+          exit $omni_rc
+        else
+          echo "Skipping Qwen3-Omni: nightly on npu2 only (scope=$LLM_SCOPE, device=$DEVICE)."
         fi

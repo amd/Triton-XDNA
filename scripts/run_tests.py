@@ -44,6 +44,9 @@ DEFAULT_SKIPPED_EXAMPLES = {
     # Same, except that its decode is built on first use, not by
     # `make compile-decode`.
     "hy_memory_30b_a3b_q4nx",
+    # Needs ROCm PyTorch, a 26 GB checkpoint and its own setup
+    # (qwen3_omni/README.md); CI runs it in its own nightly step.
+    "qwen3_omni",
     # Same, and they also need an image, pillow, and a decode template of at
     # least 512: an image alone is 256 soft tokens, more than the 128 the text
     # examples build. Their own gate is `make vision`, which needs no hardware
