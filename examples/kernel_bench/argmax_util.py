@@ -29,6 +29,7 @@ import sys
 from pathlib import Path
 
 import torch
+import torch.nn.functional as F
 import triton
 import triton.language as tl
 from triton.backends.amd_triton_npu.config import set_config
@@ -195,23 +196,34 @@ class ArgReduceNPU(torch.nn.Module):
         blocks = self._reduce(
             _rows_extreme, bits.view(B * K // R, R, N), level_args=lambda k: extreme
         ).view(B, K // R, N)
-        ext = self._reduce(_rows_extreme, blocks, level_args=lambda k: extreme)
-        block = self._first_hit(blocks, ext, largest)
+        if K == R:
+            # One block: its extreme is the lane's, and it is the first.
+            ext = blocks[:, 0]
+            block = torch.zeros(B, N, dtype=torch.int32)
+        else:
+            ext = self._reduce(_rows_extreme, blocks, level_args=lambda k: extreme)
+            block = self._first_hit(blocks, ext, largest)
         rows = bits.view(B, K // R, R, N).gather(
             1, block.to(torch.int64).view(B, 1, 1, N).expand(B, 1, R, N)
         )
         within = self._first_hit(rows.view(B, R, N), ext, largest)
         # block * R + within, below 2**24, so exact in f32.
         set_config(transform_tiling_script=BINARY_F32)
+        # One launch over the lanes, padded to whole blocks of the grid.
         Np = 1 << (N - 1).bit_length()
-        a, b = (_padded(t, Np).view(-1).to(torch.float32) for t in (block, within))
+        n = B * Np
+        pad = -n % EW_BLOCK
+        a, b = (
+            F.pad(_padded(t, Np).view(-1).to(torch.float32), (0, pad))
+            for t in (block, within)
+        )
         idx = chunked_apply(
             self._ck,
             _index_f32,
             torch.empty_like(a),
             [a, b],
             EW_BLOCK,
-            a.numel(),
+            n + pad,
             DOUBLINGS=R.bit_length() - 1,
         )
-        return idx.view(B, -1)[:, :N].to(torch.int64)
+        return idx[:n].view(B, Np)[:, :N].to(torch.int64)
