@@ -5,17 +5,63 @@
 programs are flash attention's -- the q tile loaded once, a loop of key
 blocks with tl.dot(q, k^T), exp2 and tl.dot(p, v, acc), the output tile and
 the row statistics stored -- runs on attn_prog (a program a launch
-iteration). Roles come from the inlined kernel (which kernel argument each
-load / store site reads or writes) and the census (shapes, counts per
-program); the first call of a specialization is checked against the kernel
-itself on triton-cpu for one program before the template is trusted."""
+iteration). Only a kernel whose code is one the template computes (`KNOWN`,
+up to the names of its locals) is taken. Roles come from the inlined kernel
+(which kernel argument each load / store site reads or writes) and the census
+(shapes, counts per program); the first call of a specialization is checked
+against the kernel itself on triton-cpu for one program before the template
+is trusted."""
 
 import ast
+import copy
+import hashlib
 import math
 
 import torch
 
-_checked = {}
+
+def fingerprint(fdef):
+    """The inlined kernel's code up to the names of its locals: the names of
+    its parameters and of what it assigns renamed in order of appearance,
+    docstrings and decorators dropped; the globals it reads (tl, ...), the
+    attributes and the constants kept."""
+    t = copy.deepcopy(fdef)
+    local = {a.arg for a in t.args.args}
+    for n in ast.walk(t):
+        if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store):
+            local.add(n.id)
+    names = {}
+
+    class Rename(ast.NodeTransformer):
+        def visit_Name(self, n):
+            if n.id in local:
+                n.id = names.setdefault(n.id, f"v{len(names)}")
+            return n
+
+        def visit_arg(self, a):
+            a.arg = names.setdefault(a.arg, f"v{len(names)}")
+            self.generic_visit(a)
+            return a
+
+    t.name, t.decorator_list = "k", []
+    for n in ast.walk(t):
+        body = getattr(n, "body", None)
+        if (
+            isinstance(body, list)
+            and body
+            and isinstance(body[0], ast.Expr)
+            and isinstance(body[0].value, ast.Constant)
+            and isinstance(body[0].value.value, str)
+        ):
+            del body[0]
+    t = Rename().visit(t)
+    dump = ast.dump(t, annotate_fields=False, include_attributes=False)
+    return hashlib.sha256(dump.encode()).hexdigest()[:16]
+
+
+#: the kernels the template computes: the fingerprints of the forward kernel
+#: of Triton's fused-attention tutorial (`_attn_fwd`, its inner loop inlined)
+KNOWN = frozenset({"da40f24b3f82a0a3"})
 
 
 def _base(name, assigns, params, seen=()):
@@ -145,6 +191,12 @@ def run(s, grid, args, kwargs):
     from . import attention_prog as A
     from triton.backends.amd_triton_npu.driver_scope import driver_scope
 
+    # The template replaces the whole kernel, so it takes only a kernel it is
+    # known to compute; the recognizer below then finds the arguments' roles.
+    if "_afp" not in s.__dict__:
+        s._afp = fingerprint(s.fdef)
+    if s._afp not in KNOWN:
+        return False
     bound, opts = s.bind(args, dict(kwargs))
     g = grid(bound) if callable(grid) else grid
     g = tuple(g) + (1,) * (3 - len(g))

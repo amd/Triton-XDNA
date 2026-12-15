@@ -51,7 +51,8 @@ from . import slicer
 TL = "tl"
 
 
-#: what a locked accumulation may target: types float32 holds exactly
+#: what a locked accumulation may target: types float32 holds exactly (each
+#: add is rounded to the target's type, as the kernel's own adds are)
 _SUMMED = (torch.float16, torch.bfloat16, torch.float32)
 
 
@@ -413,6 +414,8 @@ class LockAcc:
                 t = bound[n]
                 if torch.is_tensor(t) and t.dtype not in _SUMMED:
                     raise NotLockAcc(f"{n} is {t.dtype}; the sum is in float32")
+                if torch.is_tensor(t) and not t.is_contiguous():
+                    raise NotLockAcc(f"{n} is not contiguous")
         # the tiles' sizes (one program, the shape pass), then the addresses
         n_ = torch.zeros(max(self.nv, 1), dtype=torch.int64)
         dummy = torch.zeros(1, dtype=torch.int64)
@@ -437,16 +440,26 @@ class LockAcc:
         V = [torch.zeros(nprog * n, dtype=torch.float32) for n in ns]
         dargs = list(user) + V
         launch_device(self.dev, grid, dargs, opts)
-        # the sum per address, in f32, then Count set (the lock is free)
+        # The programs take the lock one at a time: here in the order of
+        # their index, which is one of the orders they may take it in. The
+        # first program of a lock whose Count is not yet set stores its
+        # contribution; every other adds its own, rounded to the target's type
+        # as the kernel's add would round it. Every target is found and checked
+        # before any is written.
         lockt = bound[self.lock]
+        if not lockt.is_contiguous():
+            raise NotLockAcc("the lock's tensor is not contiguous")
         lk_base, lk_esz = lockt.data_ptr(), lockt.element_size()
         cidx = (C - lk_base) // lk_esz
         if (cidx < 0).any() or (cidx >= lockt.numel()).any():
             raise NotLockAcc("a count outside the lock's tensor")
-        flags_before = lockt.reshape(-1)[cidx].clone()
+        flags = lockt.reshape(-1)[cidx].clone()
+        targets = []
         for i in range(self.nv):
             on = K[i].bool()
-            lo, hi = (int(A[i][on].min()), int(A[i][on].max())) if on.any() else (0, -1)
+            if not on.any():
+                continue  # (every store masked off: nothing to add)
+            lo, hi = int(A[i][on].min()), int(A[i][on].max())
             tgt = next(
                 (
                     bound[b]
@@ -460,18 +473,23 @@ class LockAcc:
             )
             if tgt is None:
                 raise NotLockAcc("a locked address outside its argument's tensor")
-            flat = tgt.reshape(-1)
+            flat = tgt.view(-1)
             e = (A[i] - tgt.data_ptr()) // tgt.element_size()
             if (e[on] < 0).any() or (e[on] >= flat.numel()).any():
                 raise NotLockAcc("a locked address outside its argument's tensor")
-            pp = torch.arange(nprog).repeat_interleave(ns[i])
-            acc = torch.zeros(flat.numel(), dtype=torch.float32)
-            acc.index_add_(0, e[on], V[i][on])
-            hit = torch.zeros(flat.numel(), dtype=torch.bool)
-            hit[e[on]] = True
-            keep = torch.zeros(flat.numel(), dtype=torch.bool)
-            keep[e[on]] = flags_before[pp[on]] != 0
-            new = acc + torch.where(keep, flat.float(), torch.zeros_like(acc))
-            flat[hit] = new[hit].to(flat.dtype)
+            # (a program's contributions: ns[i] of them, at p * ns[i])
+            targets.append(
+                (flat, e.view(nprog, -1), on.view(nprog, -1), V[i].view(nprog, -1))
+            )
+        seen = torch.zeros(lockt.numel(), dtype=torch.bool)
+        for p in range(nprog):
+            add = bool(flags[p] != 0) or bool(seen[cidx[p]])
+            for flat, e, on, v in targets:
+                idx, val = e[p][on[p]], v[p][on[p]]
+                if not len(idx):
+                    continue
+                base = flat[idx].float() if add else torch.zeros(len(idx))
+                flat[idx] = (base + val).to(flat.dtype)
+            seen[cidx[p]] = True
         lockt.reshape(-1)[cidx] = 1
         return g

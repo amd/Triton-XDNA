@@ -243,6 +243,13 @@ def gemm_programs(Ta, Tb, g):
     from triton.backends.amd_triton_npu.npu_runner import sync_from, sync_to, view
 
     t0 = time.perf_counter()
+    if not (Ta.is_floating_point() and Tb.is_floating_point()):
+        # (the template packs its operands as bfp16 blocks: exact for no
+        # integer type)
+        raise ValueError(
+            f"GEMM template: {Ta.dtype} x {Tb.dtype} operands; the template is "
+            "floating point"
+        )
     P, n, BM, BK = Ta.shape
     BN = Tb.shape[3]
     K = n * BK

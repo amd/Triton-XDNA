@@ -19,6 +19,7 @@ these and sums them on the host. `launch` returns the route each kernel run
 took; with ``RECORD`` set they are also kept in ``ROUTES``.
 """
 
+import threading
 import traceback
 
 from .toolchain import schedule
@@ -34,6 +35,7 @@ RECORD = False
 ROUTES = []
 #: the routes of the launch in progress
 _records = None
+_lock = threading.RLock()
 _sliced = {}
 
 
@@ -44,13 +46,18 @@ def _slicer():
 
 
 def _sliced_for(fn):
+    # (sliced again when a callee or a global the kernel reads changed: the
+    # slices are generated with their values)
     slicer, _ = _slicer()
-    if fn not in _sliced:
+    key = (fn, slicer.kernel_deps(fn))
+    if key not in _sliced:
+        for k in [k for k in _sliced if k[0] is fn]:
+            del _sliced[k]
         try:
-            _sliced[fn] = slicer.Sliced(fn)
+            _sliced[key] = slicer.Sliced(fn)
         except slicer.NotSliceable as e:
-            _sliced[fn] = e
-    return _sliced[fn]
+            _sliced[key] = e
+    return _sliced[key]
 
 
 _lockaccs = {}
@@ -186,14 +193,14 @@ def _launch(fn, grid, args, kwargs, fp_fusion=True):
             elif route == "gemm":
                 # a program a launch iteration
                 s.run_templates(
-                    grid, *args, gemm_programs=_gemm_prog().gemm_programs, **kwargs
+                    grid, args, kwargs, gemm_programs=_gemm_prog().gemm_programs
                 )
             elif s.binary_elementwise():
                 # a program a launch iteration, split over a herd
                 #
                 route = "launch"
                 s.run_launch_dev(
-                    grid, *args, NC=NC, S=schedule("elementwise_f32.mlir"), **kwargs
+                    grid, args, kwargs, NC=NC, S=schedule("elementwise_f32.mlir")
                 )
             else:
                 # a program a launch iteration, its row loop dealt over a
@@ -202,10 +209,10 @@ def _launch(fn, grid, args, kwargs, fp_fusion=True):
                 # at a time
                 route = "launch"
                 wide = None
-                if s.widest(grid, *args, **kwargs) > WIDE:
+                if s.widest(grid, args, kwargs) > WIDE:
                     try:
                         s.run_wide_dev(
-                            grid, *args, NC=NC, S=schedule("rowwise.mlir"), **kwargs
+                            grid, args, kwargs, NC=NC, S=schedule("rowwise.mlir")
                         )
                         route = "wide"
                     except slicer.NotSliceable as e:
@@ -213,7 +220,7 @@ def _launch(fn, grid, args, kwargs, fp_fusion=True):
                 if route != "wide":
                     try:
                         s.run_rstream_dev(
-                            grid, *args, NC=NC, S=schedule("vector_sk.mlir"), **kwargs
+                            grid, args, kwargs, NC=NC, S=schedule("vector_sk.mlir")
                         )
                     except slicer.NotSliceable as e:
                         raise slicer.NotSliceable(
@@ -250,6 +257,13 @@ def launch(fn, grid, args, kwargs, fp_fusion=True):
     """The route's entry: launch JITFunction `fn` on `grid` with `args`,
     `kwargs`, contracting multiplies and adds only if `fp_fusion`. Returns
     the routes its kernel runs took."""
+    # (one launch at a time: the bookkeeping and the cached devices' buffers
+    # are shared)
+    with _lock:
+        return _launch_locked(fn, grid, args, kwargs, fp_fusion)
+
+
+def _launch_locked(fn, grid, args, kwargs, fp_fusion):
     global _records
     outer, _records = _records, []
     try:

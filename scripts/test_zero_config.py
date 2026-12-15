@@ -15,15 +15,24 @@
 - launches the slices would get wrong run on the CPU: with fp fusion off, a
   load after a store through the same argument, an integer locked
   accumulation, a non-finite value where the cores' selects are not exact;
-- the cores' stand-ins for selects and log2 give NaN where inexact;
+- the cores' stand-ins for selects and math give a non-finite value where
+  inexact (a vector one and a scalar one);
 - route devices hold their hw_contexts in the driver's pool;
 - the routes are kept only when asked for, the fuzz worker's in full;
 - the attention template's check is per kernel, and kept only when passed;
-- the fuzz oracle counts a lost NaN as a mismatch.
+- the fuzz oracle counts a lost NaN as a mismatch;
+- a locked accumulation rounds each add to the target's type, skips fully
+  masked stores and refuses non-contiguous targets;
+- what the slices cannot keep is refused: integer GEMM operands, a tl.dot
+  chain in another loop, control flow on loaded data;
+- a changed global the kernel reads slices it again;
+- the attention template takes only the kernel it computes;
+- launches from several threads run one at a time.
 
 Needs no NPU.
 """
 
+import ast
 import os
 import sys
 import tempfile
@@ -300,6 +309,26 @@ def _locked_sum(X, Acc, Lock, N: tl.constexpr):
     tl.atomic_xchg(Lock, 0)
 
 
+@triton.jit
+def _locked_two(X, A, B, Lock, N: tl.constexpr, M: tl.constexpr):
+    c = tl.arange(0, N)
+    x = tl.load(X + tl.program_id(0) * N + c)
+    y = x * 2.0
+    Count = Lock + 1
+    while tl.atomic_cas(Lock, 0, 1) == 1:
+        pass
+    count = tl.load(Count)
+    if count == 0:
+        tl.atomic_xchg(Count, 1)
+    else:
+        x += tl.load(A + c)
+        y += tl.load(B + c, mask=c < M)
+    tl.store(A + c, x)
+    tl.store(B + c, y, mask=c < M)
+    tl.debug_barrier()
+    tl.atomic_xchg(Lock, 0)
+
+
 def check_lockacc_dtype():
     from triton.backends.amd_triton_npu.driver_scope import driver_scope
     from triton.backends.amd_triton_npu.zero_config import lockacc
@@ -331,6 +360,42 @@ def check_lockacc_dtype():
     check(run(torch.float32) == "device", "a float32 sum reaches the device")
     check("float32" in run(torch.int32), "an int32 sum is refused before it runs")
 
+    def on_cpu(dev, grid, args, opts):
+        # (the device kernel's contributions, computed on the CPU)
+        with driver_scope("cpu"):
+            dev[grid](*args, **opts)
+
+    lock = torch.tensor([0, 1], dtype=torch.int32)  # Count already set
+    acc = torch.full((4,), 2048.0, dtype=torch.float16)
+    kw = dict(X=torch.ones(2048 * 4, dtype=torch.float16), Acc=acc, Lock=lock, N=4)
+    la.run((2048,), (), kw, on_cpu, lambda: driver_scope("cpu"))
+    check(
+        bool((acc == 2048).all()),
+        "fp16 2048 plus 2048 ones, each add rounded: 2048, as on the CPU",
+    )
+    kw = dict(
+        X=torch.ones(8),
+        Acc=torch.zeros(2, 2).t(),
+        Lock=torch.zeros(2, dtype=torch.int32),
+        N=4,
+    )
+    try:
+        la.run((2,), (), kw, on_cpu, lambda: driver_scope("cpu"))
+        refused = False
+    except lockacc.NotLockAcc as e:
+        refused = "contiguous" in str(e)
+    check(refused, "a non-contiguous target is refused")
+    la2 = lockacc.LockAcc(_locked_two)
+    a, b = torch.zeros(4), torch.zeros(4)
+    kw = dict(
+        X=torch.ones(8), A=a, B=b, Lock=torch.zeros(2, dtype=torch.int32), N=4, M=0
+    )
+    la2.run((2,), (), kw, on_cpu, lambda: driver_scope("cpu"))
+    check(
+        bool((a == 2).all() and (b == 0).all()),
+        "a fully masked second store: the first summed once, no error",
+    )
+
 
 def check_core_math():
     import importlib.util
@@ -347,7 +412,7 @@ def check_core_math():
                 "from triton.language.extra import air\n" + slicer.HELPERS + """
 
 @triton.jit
-def probe(A, B, M, L2, MX, W, N: tl.constexpr):
+def probe(A, B, M, L2, MX, W, RS, SQ, SC, N: tl.constexpr):
     c = tl.arange(0, N)
     a = tl.load(A + c)
     b = tl.load(B + c)
@@ -355,6 +420,13 @@ def probe(A, B, M, L2, MX, W, N: tl.constexpr):
     tl.store(L2 + c, _sl_log2(a))
     tl.store(MX + c, _sl_maximum(a, b))
     tl.store(W + c, _sl_where(m, a, b, 0.0))
+    tl.store(RS + c, _sl_rsqrt(a))
+    tl.store(SQ + c, _sl_sqrt(a))
+    tl.store(SC, _sl_log2(tl.load(A)))
+    tl.store(SC + 1, _sl_rsqrt(tl.load(A + 2)))
+    tl.store(SC + 2, _sl_sqrt(tl.load(A + 2)))
+    tl.store(SC + 3, _sl_sqrt(tl.load(A + 3)))
+    tl.store(SC + 4, _sl_rsqrt(tl.load(A + 4)))
 """
             )
         spec = importlib.util.spec_from_file_location("zc_helpers", path)
@@ -364,18 +436,42 @@ def probe(A, B, M, L2, MX, W, N: tl.constexpr):
         a = torch.tensor([8.0, 0.5, 0.0, -1.0, inf, nan, 1e-40, 3.0])
         b = torch.tensor([1.0, 2.0, 1.0, 1.0, 1.0, 1.0, 1.0, -inf])
         m = torch.tensor([1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0])
-        out = [torch.zeros(8) for _ in range(3)]
+        out = [torch.zeros(8) for _ in range(6)]
         with driver_scope("cpu"):
             mod.probe[(1,)](a, b, m, *out, N=8)
-    l2, mx, w = out
+    l2, mx, w, rs, sq, sc = out
     check(
         abs(l2[0] - 3) < 1e-4 and abs(l2[1] + 1) < 1e-4,
         "log2 of positive normal floats",
     )
-    check(bool(torch.isnan(l2[2:7]).all()), "log2 of 0, -1, inf, NaN, subnormal: NaN")
+    check(
+        not bool(torch.isfinite(l2[2:7]).any()),
+        "log2 of 0, -1, inf, NaN, subnormal: non-finite",
+    )
     check(mx[0] == 8 and mx[1] == 2, "maximum of finite values")
     check(bool(torch.isnan(mx[7])), "maximum(3, -inf): NaN, not a wrong finite")
     check(bool(torch.isnan(w[7])), "where selecting 3 over -inf: NaN")
+    check(
+        abs(rs[0] - 8**-0.5) < 1e-6 and abs(sq[0] - 8**0.5) < 1e-5,
+        "rsqrt, sqrt of 8",
+    )
+    check(
+        not bool(torch.isfinite(rs[2:7]).any()),
+        "rsqrt of 0, -1, inf, NaN, subnormal: non-finite",
+    )
+    check(sq[2] == 0, "sqrt(0) = 0")
+    check(
+        abs(sc[0] - 3) < 1e-4 and sc[2] == 0,
+        "scalar: log2(8) = 3, sqrt(0) = 0",
+    )
+    check(
+        not bool(torch.isfinite(sc[[1, 3, 4]]).any()),
+        "scalar: rsqrt(0), sqrt(-1), rsqrt(inf) non-finite",
+    )
+    check(
+        not bool(torch.isfinite(sq[3:7]).any()),
+        "sqrt of -1, inf, NaN, subnormal: non-finite",
+    )
 
 
 def check_guard():
@@ -503,6 +599,7 @@ def check_attention_check():
         def __init__(self):
             self.kernel = self
             self.runs = 0
+            self._afp = next(iter(attention.KNOWN))
 
         def bind(self, args, kwargs):
             return {"q": r["q"], "o": r["o"], "M": r["M"]}, {}
@@ -546,6 +643,200 @@ def check_attention_check():
         attention.recognize, attention_prog.attn_npu = real
 
 
+@triton.jit
+def _batched_dot(A, B, C, NB: tl.constexpr, KT: tl.constexpr):
+    r = tl.arange(0, 16)
+    for bt in range(NB):
+        acc = tl.zeros((16, 16), dtype=tl.float32)
+        for k in range(KT):
+            a = tl.load(A + bt * 256 + r[:, None] * 16 + r[None, :])
+            b = tl.load(B + r[:, None] * 16 + r[None, :])
+            acc = tl.dot(a, b, acc)
+        tl.store(C + bt * 256 + r[:, None] * 16 + r[None, :], acc)
+
+
+@triton.jit
+def _loaded_bound(X, Count, Y, N: tl.constexpr):
+    c = tl.arange(0, N)
+    n = tl.load(Count)
+    acc = tl.zeros((N,), dtype=tl.float32)
+    for i in range(n):
+        acc += tl.load(X + i * N + c)
+    tl.store(Y + c, acc)
+
+
+SCALE = tl.constexpr(2.0)
+
+
+@triton.jit
+def _scaled(X, Y, N: tl.constexpr):
+    c = tl.arange(0, N)
+    tl.store(Y + c, tl.load(X + c) * SCALE)
+
+
+def check_refused():
+    from triton.backends.amd_triton_npu.zero_config import gemm, slicer
+
+    print("refused:")
+
+    def refused(kernel):
+        try:
+            slicer.Sliced(kernel)
+        except slicer.NotSliceable as e:
+            return str(e)
+        return ""
+
+    check("inside another loop" in refused(_batched_dot), "a tl.dot chain in a loop")
+    check("loaded data" in refused(_loaded_bound), "a loop bound loaded from memory")
+    t = torch.zeros(1, 1, 64, 64, dtype=torch.int8)
+    try:
+        gemm.gemm_programs(t, t, (1, 1, 1))
+        why = ""
+    except ValueError as e:
+        why = str(e)
+    check("floating point" in why, "int8 GEMM operands")
+
+
+def check_deps():
+    from triton.backends.amd_triton_npu.zero_config import route, slicer
+
+    print("kernel dependencies:")
+    global SCALE
+    k1 = slicer.kernel_deps(_scaled)
+    s1 = route._sliced_for(_scaled)
+    SCALE = tl.constexpr(3.0)
+    try:
+        check(slicer.kernel_deps(_scaled) != k1, "a changed global changes the key")
+        check(route._sliced_for(_scaled) is not s1, "and the kernel is sliced again")
+    finally:
+        SCALE = tl.constexpr(2.0)
+
+
+def check_attention_fingerprint():
+    import copy
+
+    from triton.backends.amd_triton_npu.driver_scope import driver_scope
+    from triton.backends.amd_triton_npu.zero_config import attention, slicer
+
+    print("attention fingerprint:")
+    sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
+    with driver_scope("npu"):
+        from fuzz.corpus.tutorials import _upstream_06 as up
+    fdef = slicer.Sliced(up._attn_fwd.fn).fdef
+    check(attention.fingerprint(fdef) in attention.KNOWN, "the tutorial's kernel")
+    renamed = copy.deepcopy(fdef)
+    local = next(
+        n.id
+        for n in ast.walk(renamed)
+        if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store)
+    )
+    for n in ast.walk(renamed):
+        if isinstance(n, ast.Name) and n.id == local:
+            n.id = local + "_renamed"
+    check(attention.fingerprint(renamed) in attention.KNOWN, "with a local renamed")
+    changed = copy.deepcopy(fdef)
+    for n in ast.walk(changed):
+        if isinstance(n, ast.Constant) and n.value == 1.44269504:
+            n.value = 1.5
+    check(
+        attention.fingerprint(changed) not in attention.KNOWN, "with a constant changed"
+    )
+
+    class S:
+        def __init__(self):
+            self._afp = "0" * 16
+
+    check(attention.run(S(), (1, 1, 1), (), {}) is False, "an unknown kernel declined")
+
+
+def check_threads():
+    import threading
+    import time as _time
+
+    from triton.backends.amd_triton_npu.zero_config import route
+
+    print("threads:")
+    inside, overlap = [0], [False]
+    real = route._launch
+
+    def slow(fn, grid, args, kwargs, fp_fusion=True):
+        inside[0] += 1
+        overlap[0] |= inside[0] > 1
+        _time.sleep(0.05)
+        route._records.append({"route": "x", "kernel": "k"})
+        inside[0] -= 1
+
+    route._launch = slow
+    try:
+        out = []
+        ts = [
+            threading.Thread(
+                target=lambda: out.append(route.launch(None, None, (), {}))
+            )
+            for _ in range(4)
+        ]
+        for t in ts:
+            t.start()
+        for t in ts:
+            t.join()
+        check(not overlap[0], "one launch at a time")
+        check(all(len(r) == 1 for r in out), "each with its own records")
+    finally:
+        route._launch = real
+
+
+def check_stack_retry():
+    import subprocess
+
+    from triton.backends.amd_triton_npu import fused_device
+    from triton.backends.amd_triton_npu.zero_config import toolchain
+
+    print("core stack:")
+    built = []
+
+    class Fake:
+        def __init__(self, name, proj):
+            pass
+
+        def add_air(self, name, text):
+            self.text = text
+
+        def compile(self, stack_size, **kw):
+            built.append(stack_size)
+            if stack_size < self.need:
+                raise subprocess.CalledProcessError(
+                    1,
+                    "aircc",
+                    output=b"error: stack_size = %d is insufficient: this core "
+                    b"needs %d bytes; increase stack_size to %d"
+                    % (stack_size, self.need, self.need),
+                )
+
+    class Sk:
+        def module_text(self, stack):
+            return f"stack {stack}"
+
+    real = fused_device.FusedDevice
+    fused_device.FusedDevice = Fake
+    try:
+        Fake.need = 4224
+        dev = toolchain.compile_device("l", Sk(), "", ())
+        check(
+            built == [4096, 4224] and dev.text == "stack 4224",
+            "rebuilt once with the stack aircc measures",
+        )
+        built.clear()
+        Fake.need = toolchain.STACK_MAX + 64
+        try:
+            toolchain.compile_device("l", Sk(), "", ())
+            raised = False
+        except subprocess.CalledProcessError:
+            raised = True
+        check(raised and built == [4096], "past STACK_MAX: the build fails")
+    finally:
+        fused_device.FusedDevice = real
+
+
 def check_oracle():
     sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
     from fuzz.oracle import compare
@@ -576,6 +867,11 @@ def main():
     check_records()
     check_attention_check()
     check_oracle()
+    check_refused()
+    check_deps()
+    check_attention_fingerprint()
+    check_threads()
+    check_stack_retry()
     if failures:
         print(f"{len(failures)} check(s) failed")
         return 1

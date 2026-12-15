@@ -38,6 +38,7 @@ from .toolchain import (
     air_text as _air,
     build_key,
     cache_dir,
+    compile_device,
     dispatch,
     opened,
     toolchain_env,
@@ -48,9 +49,17 @@ GEN_DIR = cache_dir("gen")
 
 #: the core kernels (the rest run on triton-cpu)
 CORE_MODES = ("core", "lcore", "wcore", "score", "rcore")
-#: the cores' arithmetic stand-ins for selects: exact on finite values, NaN
-#: where an inf or a NaN would make them differ from the select
-INEXACT = ("_sl_where", "_sl_where0", "_sl_maximum", "_sl_minimum", "_sl_log2")
+#: the cores' arithmetic stand-ins for selects and math: exact on finite
+#: values in their domain, non-finite where they would differ
+INEXACT = (
+    "_sl_where",
+    "_sl_where0",
+    "_sl_maximum",
+    "_sl_minimum",
+    "_sl_log2",
+    "_sl_rsqrt",
+    "_sl_sqrt",
+)
 
 HELPERS = """
 @triton.jit
@@ -415,10 +424,11 @@ def _sl_where(m, a, b, z):
 
 
 @triton.jit
-def _sl_rsqrt(x):
+def _sl_rsqrt_newton(x):
     # 1 / sqrt(x) on the cores (no sqrt there), as the decode kernels'
     # rms_norm: the bit-level first guess, then Newton steps (three: f32
-    # precision); not >> 1, which mlir-aie makes a rounding SRS
+    # precision); not >> 1, which mlir-aie makes a rounding SRS. For x a
+    # positive normal float only.
     xf = x.to(tl.float32)
     i = 0x5F3759DF - xf.to(tl.int32, bitcast=True) // 2
     r = i.to(tl.float32, bitcast=True)
@@ -429,9 +439,57 @@ def _sl_rsqrt(x):
 
 
 @triton.jit
+def _sl_in(c):
+    # a condition as 1.0 / 0.0 in f32, by a bf16 select (the cores have no
+    # f32 select)
+    return tl.where(c, tl.full(c.shape, 1.0, tl.bfloat16), tl.zeros(c.shape, tl.bfloat16)).to(tl.float32)
+
+
+@triton.jit
+def _sl_domain(x, zero: tl.constexpr):
+    # 1.0 where x is at least the smallest normal float (or, with `zero`,
+    # +-0), 0.0 for negatives, subnormals and NaN. A scalar by its exponent
+    # bits (scalar code has integer compares), which also gives 0.0 for inf;
+    # a vector by a bf16 select, the compare the cores' vector schedules
+    # take. (_sl_off adds what makes an inf non-finite.)
+    xf = x.to(tl.float32)
+    if len(xf.shape) == 0:
+        b = xf.to(tl.int32, bitcast=True)
+        e = b // 8388608
+        ok = (e >= 1) & (e <= 254)
+        if zero:
+            ok = ok | ((b & 2147483647) == 0)
+        return ok.to(tl.float32)
+    else:
+        ok = _sl_in(xf >= 1.1754943508222875e-38)
+        if zero:
+            ok = ok + _sl_in(xf == 0.0)
+        return ok
+
+
+@triton.jit
+def _sl_off(ok, x):
+    # +0 where ok is 1 and x finite, non-finite elsewhere: added to a result,
+    # it leaves it, or makes it non-finite. 2^127 squared overflows in f32
+    # and in bf16 (the cores' vector multiplies), where FLT_MAX is already
+    # inf; x - x is NaN for an inf or a NaN x. (No divide, which the cores
+    # run a lane at a time; no inf constant, which Peano's opt does not
+    # parse.)
+    xf = x.to(tl.float32)
+    return (1.0 - ok) * 1.7014118346046923e38 * 1.7014118346046923e38 + (xf - xf)
+
+
+@triton.jit
+def _sl_rsqrt(x):
+    # non-finite unless x is a positive normal float
+    return _sl_rsqrt_newton(x) + _sl_off(_sl_domain(x, False), x)
+
+
+@triton.jit
 def _sl_sqrt(x):
-    # (x = 0: the guess is finite, so 0, not NaN)
-    return x.to(tl.float32) * _sl_rsqrt(x)
+    # x / sqrt(x), and 0 at 0 (the guess is finite there); non-finite unless
+    # x is 0 or a positive normal float
+    return x.to(tl.float32) * _sl_rsqrt_newton(x) + _sl_off(_sl_domain(x, True), x)
 
 
 @triton.jit
@@ -515,12 +573,9 @@ def _sl_log2(x):
     p = p * f + 0.456895418295587
     p = p * f - 0.7178986301307653
     p = p * f + 1.4425170503608593
-    # NaN unless x is a positive normal float (0, subnormals, negatives, inf
-    # and NaN are not what the bits encode as e + f): 0 / 0
-    lo = tl.where(xf >= 1.1754943508222875e-38, tl.full(xf.shape, 1.0, tl.bfloat16), tl.zeros(xf.shape, tl.bfloat16)).to(tl.float32)
-    hi = tl.where(xf <= 3.4028234663852886e38, tl.full(xf.shape, 1.0, tl.bfloat16), tl.zeros(xf.shape, tl.bfloat16)).to(tl.float32)
-    ok = lo * hi
-    return ((e + p * f) * (ok / ok)).to(x.dtype)
+    # non-finite unless x is a positive normal float (0, subnormals,
+    # negatives, inf and NaN are not what the bits encode as e + f)
+    return (e + p * f + _sl_off(_sl_domain(x, False), x)).to(x.dtype)
 
 
 @triton.jit
@@ -681,6 +736,7 @@ class _Sites(ast.NodeVisitor):
                             data.add(x.id)
                             changed = True
         self.masks = [w for w in self.wheres if not has_data(w.args[0])]
+        self.data = data
 
 
 def _has_sites(src):
@@ -823,14 +879,21 @@ def _find_chains(fdef, sites, tl_names):
             if isinstance(b, list):
                 yield b
 
-    def visit(node):
+    def visit(node, in_loop=False):
         for b in blocks(node):
             for k, st in enumerate(b):
                 if isinstance(st, ast.For):
                     c = chain_in(b, k, st)
                     if c:
+                        if in_loop:
+                            # (the template computes a program's chain once;
+                            # an outer loop would run it again)
+                            raise NotSliceable(
+                                f"a tl.dot accumulation inside another loop, "
+                                f"line {st.lineno}"
+                            )
                         chains.append(c)
-                visit(st)
+                visit(st, in_loop or isinstance(st, (ast.For, ast.While)))
 
     def chain_in(b, k, loop):
         for st in loop.body:
@@ -2142,6 +2205,39 @@ def _classes(T):
     return u.view(T.dtype).reshape(len(u), *T.shape[1:]), inv
 
 
+def kernel_deps(fn):
+    """What JITFunction `fn`'s code depends on beyond its own text, as Triton
+    keys it: its jit callees' sources (`cache_key`), and the values of the
+    globals it reads now."""
+    k = fn.cache_key
+    return k, tuple(
+        sorted(
+            (name, repr(d.get(name)))
+            for (name, _), (_, d) in fn.used_global_vals.items()
+        )
+    )
+
+
+def _check_data_control(fdef, sites):
+    """Raise NotSliceable when a loop's bounds or an if's condition depend on
+    loaded data: how many times each site runs is counted once for a launch's
+    shapes, and sizes the buffers of every later launch with them."""
+    loads = {id(c) for c in sites.loads}
+    for n in ast.walk(fdef):
+        if isinstance(n, ast.For):
+            head = n.iter
+        elif isinstance(n, (ast.While, ast.If)):
+            head = n.test
+        else:
+            continue
+        for x in ast.walk(head):
+            if id(x) in loads or (isinstance(x, ast.Name) and x.id in sites.data):
+                raise NotSliceable(
+                    f"control flow on loaded data, line {n.lineno} (the sites' "
+                    "counts are taken once for the launch's shapes)"
+                )
+
+
 def _loads_after_stores(fdef, sites):
     """The arguments a load may read what the program stored before through
     them, with why: {name: reason}. The slices run every load (the gather)
@@ -2246,6 +2342,7 @@ class Sliced:
         self.L, self.S = len(sites.loads), len(sites.stores)
         if self.S == 0:
             raise NotSliceable("no tl.store")
+        _check_data_control(fdef, sites)
         self.loads_after_stores = _loads_after_stores(fdef, sites)
         L, S = self.L, self.S
         caps = [f"_sl_C{k}" for k in range(L + S)]
@@ -2784,17 +2881,21 @@ class Sliced:
         return functools.partial(self.run, grid)
 
     # -- launch --------------------------------------------------------
+    def deps_key(self):
+        """`kernel_deps` of the kernel; part of every device's key."""
+        return kernel_deps(self.kernel)
+
     def _guard(self, tensors, where):
         """Raise NotSliceable, so the launch runs on the host, when the cores'
-        arithmetic selects (`INEXACT`) may have met an inf or a NaN: in the
-        tiles they are given, or, as the NaN those selects then return, in
-        their results. The scatter has not run yet."""
+        arithmetic stand-ins (`INEXACT`) may have been inexact: an inf or a
+        NaN in the tiles they are given, or, as what those stand-ins then
+        return, in their results. The scatter has not run yet."""
         if self.inexact and any(
             t.is_floating_point() and not bool(torch.isfinite(t).all()) for t in tensors
         ):
             raise NotSliceable(
-                f"a non-finite value in the cores' {where}: their selects are "
-                "exact only on finite values"
+                f"a non-finite value in the cores' {where}: their stand-ins for "
+                "selects and math are exact only on finite values in their domain"
             )
 
     def bind(self, args, kwargs):
@@ -2851,7 +2952,7 @@ class Sliced:
             scatter_s=t3 - t2,
         )
 
-    def run_templates(self, grid, *args, gemm=None, gemm_programs=None, **kwargs):
+    def run_templates(self, grid, args, kwargs, gemm=None, gemm_programs=None):
         """gather (host) -> each GEMM chain on the NPU -> post (host): the
         epilogue and the kernel's own stores. gemm_programs(Ta, Tb, grid):
         a program a launch iteration on its own gathered tiles; gemm(A, B): the programs merged into one GEMM (the old way).
@@ -2938,7 +3039,7 @@ class Sliced:
             post_s=t4 - t3,
         )
 
-    def run_rstream_dev(self, grid, *args, NC=4, S=None, **kwargs):
+    def run_rstream_dev(self, grid, args, kwargs, NC=4, S=None):
         """The launch route with streams: gather (host)
         -> the superkernel launched on the user's grid, a program a launch
         iteration, the program's row loop dealt over a herd of up to NC
@@ -3072,6 +3173,7 @@ class Sliced:
         ]
         spec = (
             self.source,
+            self.deps_key(),
             sorted((k, str(v)) for k, v in {**consts, **uconst}.items()),
             [(k, v == 1) for k, v in uints],
             _stream_aircc_args(),
@@ -3086,7 +3188,6 @@ class Sliced:
             if not os.path.exists(os.path.join(out, "dev.xclbin")):
                 from triton.backends.amd_triton_npu.config import config_context
                 from triton.backends.amd_triton_npu.driver_scope import driver_scope
-                from triton.backends.amd_triton_npu.fused_device import FusedDevice
                 from triton.backends.amd_triton_npu.superkernel_jit import read
 
                 os.makedirs(out, exist_ok=True)
@@ -3107,14 +3208,9 @@ class Sliced:
                 sk = read(
                     ttir, os.path.join(proj, "r"), c.metadata.enable_fp_fusion, g
                 )[0]
-                dev = FusedDevice("dev", proj)
-                dev.add_air("r", sk.module_text(4096))
-                with toolchain_env():
-                    dev.compile(
-                        runtime_loop_tiling_sizes=(),
-                        stack_size=4096,
-                        extra_args=(*AIRCC_ARGS, *_stream_aircc_args()),
-                    )
+                dev = compile_device(
+                    "r", sk, proj, (*AIRCC_ARGS, *_stream_aircc_args())
+                )
                 dev.save(out)
             with open(os.path.join(out, "dev.ops.json")) as f:
                 nargs = json.load(f)["nargs"]
@@ -3241,7 +3337,7 @@ class Sliced:
             )
         return dict(dev=dev, sets=sets)
 
-    def run_launch_dev(self, grid, *args, NC=4, S=None, **kwargs):
+    def run_launch_dev(self, grid, args, kwargs, NC=4, S=None):
         """run_launch on a device built once per specialization (FusedDevice
         / Device / Launch): the tiles gathered straight into the
         device's buffers, one kept launch."""
@@ -3292,6 +3388,7 @@ class Sliced:
         ]
         spec = (
             self.source,
+            self.deps_key(),
             sorted((k, str(v)) for k, v in {**consts, **uconst}.items()),
             [(k, v == 1) for k, v in uints],
             open(S).read(),
@@ -3304,7 +3401,6 @@ class Sliced:
             if not os.path.exists(os.path.join(out, "dev.xclbin")):
                 from triton.backends.amd_triton_npu.config import config_context
                 from triton.backends.amd_triton_npu.driver_scope import driver_scope
-                from triton.backends.amd_triton_npu.fused_device import FusedDevice
                 from triton.backends.amd_triton_npu.superkernel_jit import (
                     _aircc_options,
                     read,
@@ -3323,14 +3419,9 @@ class Sliced:
                 sk = read(
                     ttir, os.path.join(proj, "l"), c.metadata.enable_fp_fusion, g
                 )[0]
-                dev = FusedDevice("dev", proj)
-                dev.add_air("l", sk.module_text(4096))
-                with toolchain_env():
-                    dev.compile(
-                        runtime_loop_tiling_sizes=(),
-                        stack_size=4096,
-                        extra_args=tuple(_aircc_options(sk.backend)["extra_args"]),
-                    )
+                dev = compile_device(
+                    "l", sk, proj, tuple(_aircc_options(sk.backend)["extra_args"])
+                )
                 dev.save(out)
             with open(os.path.join(out, "dev.ops.json")) as f:
                 nargs = json.load(f)["nargs"]
@@ -3374,7 +3465,7 @@ class Sliced:
             total_s=t4 - t1,
         )
 
-    def widest(self, grid, *args, **kwargs):
+    def widest(self, grid, args, kwargs):
         """The most elements of any tile of the call (from the census)."""
         bound, opts = self.bind(args, dict(kwargs))
         g = grid(bound) if callable(grid) else grid
@@ -3402,7 +3493,7 @@ class Sliced:
         info = cache[ckey][0]
         return max([math.prod(sh) for c, sh, _ in info if c] or [0])
 
-    def run_wide_dev(self, grid, *args, NC=8, S=None, **kwargs):
+    def run_wide_dev(self, grid, args, kwargs, NC=8, S=None):
         """The wide route: gather (host) -> the
         superkernel launched on the user's grid, a program a launch
         iteration, its row loop dealt over a herd of up to NC cores, each
@@ -3641,6 +3732,7 @@ class Sliced:
                 uints.append((p.name, v))
         spec = (
             self.source,
+            self.deps_key(),
             sorted((k, str(v)) for k, v in {**consts, **uconst}.items()),
             [(k, v == 1) for k, v in uints],
             open(S).read(),
@@ -3653,7 +3745,6 @@ class Sliced:
             if not os.path.exists(os.path.join(out, "dev.xclbin")):
                 from triton.backends.amd_triton_npu.config import config_context
                 from triton.backends.amd_triton_npu.driver_scope import driver_scope
-                from triton.backends.amd_triton_npu.fused_device import FusedDevice
                 from triton.backends.amd_triton_npu.superkernel_jit import (
                     _aircc_options,
                     read,
@@ -3688,19 +3779,17 @@ class Sliced:
                 sk = read(
                     ttir, os.path.join(proj, "w"), c.metadata.enable_fp_fusion, g
                 )[0]
-                dev = FusedDevice("dev", proj)
-                dev.add_air("w", sk.module_text(4096))
-                with toolchain_env():
-                    # (sequential loops: a core's passes over its row in L2
-                    # share one channel; same data, so their order is free)
-                    dev.compile(
-                        runtime_loop_tiling_sizes=(),
-                        stack_size=4096,
-                        extra_args=(
-                            *_aircc_options(sk.backend)["extra_args"],
-                            "--fuse-sequential-loops",
-                        ),
-                    )
+                # (sequential loops: a core's passes over its row in L2
+                # share one channel; same data, so their order is free)
+                dev = compile_device(
+                    "w",
+                    sk,
+                    proj,
+                    (
+                        *_aircc_options(sk.backend)["extra_args"],
+                        "--fuse-sequential-loops",
+                    ),
+                )
                 dev.save(out)
             with open(os.path.join(out, "dev.ops.json")) as f:
                 nargs = json.load(f)["nargs"]

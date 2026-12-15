@@ -56,6 +56,40 @@ class _Session:
         self.dev.close()
 
 
+#: a core's stack: what the route builds with, and the most it raises it to
+#: when aircc measures that a core needs more
+STACK, STACK_MAX = 4096, 16384
+
+
+def compile_device(name, sk, proj, extra_args):
+    """The FusedDevice of superkernel `sk` (sequence `name`) in `proj`, built
+    with a core stack of STACK bytes, or with what aircc measures its cores
+    need, up to STACK_MAX."""
+    import re
+    import subprocess
+
+    from ..fused_device import FusedDevice
+
+    stack = STACK
+    while True:
+        dev = FusedDevice("dev", proj)
+        dev.add_air(name, sk.module_text(stack))
+        try:
+            with toolchain_env():
+                dev.compile(
+                    runtime_loop_tiling_sizes=(),
+                    stack_size=stack,
+                    extra_args=extra_args,
+                )
+            return dev
+        except subprocess.CalledProcessError as e:
+            m = re.search(rb"increase stack_size to (\d+)", e.output or b"")
+            need = int(m.group(1)) if m else 0
+            if not stack < need <= STACK_MAX:
+                raise
+            stack = need
+
+
 def opened(dev):
     """`dev`, its hw_context open again if the pool closed it."""
     if dev.ctx is None:
