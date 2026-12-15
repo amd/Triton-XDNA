@@ -11,7 +11,15 @@
 - the transform ops around a schedule run only inside the route's scope, and
   mark the kernel's memref arguments `llvm.noalias` only there;
 - NPUOptions accepts AMD GPU tuning options;
-- the device cache key follows the toolchain.
+- the device cache key follows the toolchain;
+- launches the slices would get wrong run on the CPU: with fp fusion off, a
+  load after a store through the same argument, an integer locked
+  accumulation, a non-finite value where the cores' selects are not exact;
+- the cores' stand-ins for selects and log2 give NaN where inexact;
+- route devices hold their hw_contexts in the driver's pool;
+- the routes are kept only when asked for, the fuzz worker's in full;
+- the attention template's check is per kernel, and kept only when passed;
+- the fuzz oracle counts a lost NaN as a mismatch.
 
 Needs no NPU.
 """
@@ -64,13 +72,19 @@ def check_launcher():
 
     calls = []
     real = route.launch
-    route.launch = lambda fn, grid, args, kwargs: calls.append((fn, grid, args, kwargs))
+
+    def fake(fn, grid, args, kwargs, fp_fusion=True):
+        calls.append((fn, grid, args, kwargs, fp_fusion))
+        return []
+
+    route.launch = fake
     cwd = os.getcwd()
     try:
         x, y = torch.zeros(4), torch.zeros(4)
         Launcher(Src())(3, 1, 1, (x, y, 4, 32))
-        fn, grid, args, kwargs = calls[0]
+        fn, grid, args, kwargs, fp_fusion = calls[0]
         check(fn is k and grid == (3, 1, 1), "launches the kernel on the grid")
+        check(fp_fusion, "fp fusion on by default")
         check(
             args == () and list(kwargs) == ["X", "Y", "n", "BLOCK"],
             "the arguments by name, constexprs included",
@@ -82,6 +96,20 @@ def check_launcher():
             Launcher(Src())(1, 1, 1, (x, y, 4, 32))
             ok = os.path.exists("data.txt") and float(open("data.txt").read()) >= 0
             check(ok, "reports the launch's time in data.txt for the autotuner")
+        driver.autotune_time = False
+
+        class Meta:
+            enable_fp_fusion = False
+
+        calls.clear()
+        Launcher(Src(), Meta())(1, 1, 1, (x, y, 4, 32))
+        check(calls[0][4] is False, "the launch's enable_fp_fusion=False passed on")
+        from triton.backends.amd_triton_npu.config import config_context
+
+        calls.clear()
+        with config_context(compile_only=True):
+            Launcher(Src())(1, 1, 1, (x, y, 4, 32))
+        check(not calls, "compile-only: nothing launched, not even on the CPU")
     finally:
         driver.autotune_time = False
         os.chdir(cwd)
@@ -192,6 +220,347 @@ def check_build_key():
         toolchain.build_key.cache_clear()
 
 
+import triton  # noqa: E402
+import triton.language as tl  # noqa: E402
+
+
+@triton.jit
+def _scale(X, Y, stride, N: tl.constexpr):
+    r = tl.program_id(0)
+    x = tl.load(X + r * stride + tl.arange(0, N))
+    tl.store(Y + r * stride + tl.arange(0, N), x * 3.0)
+
+
+@triton.jit
+def _store_then_load(X, Y, N: tl.constexpr):
+    c = tl.arange(0, N)
+    x = tl.load(X + c)
+    tl.store(X + c, x + 1.0)
+    tl.store(Y + c, tl.load(X + c))
+
+
+@triton.jit
+def _in_place_loop(X, T: tl.constexpr, N: tl.constexpr):
+    c = tl.arange(0, N)
+    for i in range(T):
+        x = tl.load(X + c)
+        tl.store(X + c, x * 2.0)
+
+
+def check_route_cpu():
+    from triton.backends.amd_triton_npu.zero_config import route, slicer
+
+    print("launches the slices would get wrong:")
+    x = torch.arange(8, dtype=torch.float32)
+    y = torch.zeros(8)
+    recs = route.launch(_scale, (1, 1, 1), (), dict(X=x, Y=y, stride=8, N=8), False)
+    check(
+        [r["route"] for r in recs] == ["host"] and "fp_fusion" in recs[0]["why"],
+        "enable_fp_fusion=False: on the CPU",
+    )
+    check(torch.equal(y, x * 3), "and computed there")
+    s = slicer.Sliced(_scale)
+    check(s.loads_after_stores == {}, "an integer stride shared by X and Y: no hazard")
+    s = slicer.Sliced(_store_then_load)
+    check(
+        "X" in s.loads_after_stores and "Y" not in s.loads_after_stores,
+        "X loaded after a store to it (Y only stored)",
+    )
+    x = torch.arange(8, dtype=torch.float32)
+    y = torch.zeros(8)
+    recs = route.launch(_store_then_load, (1, 1, 1), (), dict(X=x, Y=y, N=8))
+    check(
+        [r["route"] for r in recs] == ["host"] and "after a store" in recs[0]["why"],
+        "such a launch: on the CPU",
+    )
+    check(
+        torch.equal(y, torch.arange(8.0) + 1), "where the load reads the stored value"
+    )
+    s = slicer.Sliced(_in_place_loop)
+    check(
+        "X" in s.loads_after_stores,
+        "a load in the loop of a store to it (the next iteration's load)",
+    )
+
+
+@triton.jit
+def _locked_sum(X, Acc, Lock, N: tl.constexpr):
+    c = tl.arange(0, N)
+    x = tl.load(X + tl.program_id(0) * N + c)
+    Count = Lock + 1
+    while tl.atomic_cas(Lock, 0, 1) == 1:
+        pass
+    count = tl.load(Count)
+    if count == 0:
+        tl.atomic_xchg(Count, 1)
+    else:
+        x += tl.load(Acc + c)
+    tl.store(Acc + c, x)
+    tl.debug_barrier()
+    tl.atomic_xchg(Lock, 0)
+
+
+def check_lockacc_dtype():
+    from triton.backends.amd_triton_npu.driver_scope import driver_scope
+    from triton.backends.amd_triton_npu.zero_config import lockacc
+
+    print("locked accumulation:")
+    la = lockacc.LockAcc(_locked_sum)
+
+    class Reached(Exception):
+        pass
+
+    def device(*a):
+        raise Reached
+
+    def run(dtype):
+        kw = dict(
+            X=torch.ones(8, dtype=dtype),
+            Acc=torch.zeros(4, dtype=dtype),
+            Lock=torch.zeros(2, dtype=torch.int32),
+            N=4,
+        )
+        try:
+            la.run((2,), (), kw, device, lambda: driver_scope("cpu"))
+        except Reached:
+            return "device"
+        except lockacc.NotLockAcc as e:
+            return str(e)
+        return "ran"
+
+    check(run(torch.float32) == "device", "a float32 sum reaches the device")
+    check("float32" in run(torch.int32), "an int32 sum is refused before it runs")
+
+
+def check_core_math():
+    import importlib.util
+
+    from triton.backends.amd_triton_npu.driver_scope import driver_scope
+    from triton.backends.amd_triton_npu.zero_config import slicer
+
+    print("the cores' stand-ins:")
+    with tempfile.TemporaryDirectory() as d:
+        path = os.path.join(d, "zc_helpers.py")
+        with open(path, "w") as f:
+            f.write(
+                "import triton\nimport triton.language as tl\n"
+                "from triton.language.extra import air\n" + slicer.HELPERS + """
+
+@triton.jit
+def probe(A, B, M, L2, MX, W, N: tl.constexpr):
+    c = tl.arange(0, N)
+    a = tl.load(A + c)
+    b = tl.load(B + c)
+    m = tl.load(M + c)
+    tl.store(L2 + c, _sl_log2(a))
+    tl.store(MX + c, _sl_maximum(a, b))
+    tl.store(W + c, _sl_where(m, a, b, 0.0))
+"""
+            )
+        spec = importlib.util.spec_from_file_location("zc_helpers", path)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        inf, nan = float("inf"), float("nan")
+        a = torch.tensor([8.0, 0.5, 0.0, -1.0, inf, nan, 1e-40, 3.0])
+        b = torch.tensor([1.0, 2.0, 1.0, 1.0, 1.0, 1.0, 1.0, -inf])
+        m = torch.tensor([1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0])
+        out = [torch.zeros(8) for _ in range(3)]
+        with driver_scope("cpu"):
+            mod.probe[(1,)](a, b, m, *out, N=8)
+    l2, mx, w = out
+    check(
+        abs(l2[0] - 3) < 1e-4 and abs(l2[1] + 1) < 1e-4,
+        "log2 of positive normal floats",
+    )
+    check(bool(torch.isnan(l2[2:7]).all()), "log2 of 0, -1, inf, NaN, subnormal: NaN")
+    check(mx[0] == 8 and mx[1] == 2, "maximum of finite values")
+    check(bool(torch.isnan(mx[7])), "maximum(3, -inf): NaN, not a wrong finite")
+    check(bool(torch.isnan(w[7])), "where selecting 3 over -inf: NaN")
+
+
+def check_guard():
+    from types import SimpleNamespace
+
+    from triton.backends.amd_triton_npu.zero_config import slicer
+
+    print("non-finite guard:")
+    t = torch.tensor([1.0, float("-inf")])
+
+    def raises(inexact):
+        try:
+            slicer.Sliced._guard(SimpleNamespace(inexact=inexact), [t], "tiles")
+        except slicer.NotSliceable:
+            return True
+        return False
+
+    check(raises(True), "cores with inexact selects given -inf: to the host")
+    check(not raises(False), "cores with real selects given -inf: stay")
+    check(slicer.Sliced(_scale).inexact is False, "x * 3 has no inexact select")
+
+
+def check_session_pool():
+    from triton.backends.amd_triton_npu import driver
+    from triton.backends.amd_triton_npu.zero_config import toolchain
+
+    print("hw_context pool:")
+
+    class Dev:
+        def __init__(self):
+            self.ctx, self.opens = None, 0
+
+        def open(self):
+            self.ctx, self.opens = object(), self.opens + 1
+
+        def close(self):
+            self.ctx = None
+
+    class Run:
+        def __init__(self, dev):
+            self.dev = dev
+
+        def start(self):
+            assert self.dev.ctx is not None
+
+        def wait(self):
+            pass
+
+    saved = driver._MAX_LIVE_SESSIONS, dict(driver._live_sessions)
+    driver._MAX_LIVE_SESSIONS = 2
+    driver._live_sessions.clear()
+    try:
+        devs = [Dev() for _ in range(3)]
+        for d in devs:
+            toolchain.dispatch(d, Run(d))
+        check(
+            devs[0].ctx is None and devs[2].ctx is not None,
+            "a third device closes the least recently used one's context",
+        )
+        toolchain.dispatch(devs[0], Run(devs[0]))
+        check(devs[0].opens == 2, "which opens it again at its next launch")
+    finally:
+        driver._MAX_LIVE_SESSIONS = saved[0]
+        driver._live_sessions.clear()
+        driver._live_sessions.update(saved[1])
+
+
+def check_records():
+    from triton.backends.amd_triton_npu.zero_config import route
+
+    print("route records:")
+    x, y = torch.arange(8.0), torch.zeros(8)
+    route.ROUTES.clear()
+    kw = dict(X=x, Y=y, stride=8, N=8)
+    recs = route.launch(_scale, (1, 1, 1), (), kw, False)
+    check(len(recs) == 1 and route.ROUTES == [], "returned, not kept by default")
+    route.RECORD = True
+    try:
+        route.launch(_scale, (1, 1, 1), (), kw, False)
+        check(len(route.ROUTES) == 1, "kept with RECORD")
+    finally:
+        route.RECORD = False
+        route.ROUTES.clear()
+
+    sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
+    from fuzz import worker
+
+    real = worker._run
+
+    def fake(case, backend, seed, workdir):
+        route.ROUTES.append({"route": "attention"})
+        res = {"routes": list(route.ROUTES)}
+        route.ROUTES.append({"route": "host", "why": "rerun"})
+        return res
+
+    worker._run = fake
+    try:
+        res = worker.run(None, "npu", 0, "")
+        check(
+            [r["route"] for r in res["routes"]] == ["attention", "host"],
+            "the fuzz worker reports the reruns' routes too",
+        )
+    finally:
+        worker._run = real
+        route.RECORD = False
+        route.ROUTES.clear()
+
+
+def check_attention_check():
+    from triton.backends.amd_triton_npu.zero_config import attention, attention_prog
+
+    print("attention template check:")
+    r = dict(
+        q=torch.zeros(1, 1, 64, 64),
+        k=torch.zeros(1, 1, 64, 64),
+        v=torch.zeros(1, 1, 64, 64),
+        o=torch.zeros(1, 1, 64, 64),
+        M=torch.zeros(1, 1, 64),
+        sm_scale=1.0,
+        causal=False,
+        block_m=64,
+    )
+
+    class S:
+        def __init__(self):
+            self.kernel = self
+            self.runs = 0
+
+        def bind(self, args, kwargs):
+            return {"q": r["q"], "o": r["o"], "M": r["M"]}, {}
+
+        def census(self, *a):
+            return None
+
+        counts = torch.zeros(1)
+
+        def __getitem__(self, grid):
+            def run(*a, **k):
+                self.runs += 1
+
+            return run
+
+    real = attention.recognize, attention_prog.attn_npu
+    attention.recognize = lambda *a: r
+    attention_prog.attn_npu = lambda *a: (
+        torch.ones(1, 1, 64, 64),
+        torch.zeros(1, 1, 64),
+    )
+    try:
+        s = S()
+        for _ in range(2):
+            try:
+                attention.run(s, (1, 1, 1), (), {})
+            except RuntimeError:
+                pass
+        check(s.runs == 2, "a failed check is made again at the next launch")
+        attention_prog.attn_npu = lambda *a: (
+            torch.zeros(1, 1, 64, 64),
+            torch.zeros(1, 1, 64),
+        )
+        s1, s2 = S(), S()
+        attention.run(s1, (1, 1, 1), (), {})
+        attention.run(s1, (1, 1, 1), (), {})
+        attention.run(s2, (1, 1, 1), (), {})
+        check(s1.runs == 1, "a passed check is kept for the kernel")
+        check(s2.runs == 1, "and not taken for another kernel")
+    finally:
+        attention.recognize, attention_prog.attn_npu = real
+
+
+def check_oracle():
+    sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
+    from fuzz.oracle import compare
+    from fuzz.case import Tol
+
+    print("fuzz oracle:")
+    ref = torch.tensor([1.0, float("nan")])
+    check(not compare(torch.tensor([1.0, 2.0]), ref, Tol(0, 0))["ok"], "a lost NaN")
+    check(
+        not compare(torch.tensor([float("nan"), float("nan")]), ref, Tol(0, 0))["ok"],
+        "an extra NaN",
+    )
+    check(compare(ref.clone(), ref, Tol(0, 0))["ok"], "the same NaNs")
+
+
 def main():
     check_applies()
     check_launcher()
@@ -199,6 +568,14 @@ def main():
     check_fixups()
     check_options()
     check_build_key()
+    check_route_cpu()
+    check_lockacc_dtype()
+    check_core_math()
+    check_guard()
+    check_session_pool()
+    check_records()
+    check_attention_check()
+    check_oracle()
     if failures:
         print(f"{len(failures)} check(s) failed")
         return 1

@@ -23,6 +23,8 @@ from .toolchain import (  # noqa: E402
     AIRCC_ARGS,
     build_key,
     cache_dir,
+    dispatch,
+    opened,
     schedule,
     toolchain_env,
 )
@@ -272,12 +274,11 @@ def attn_npu(q, k, v, sm_scale, causal, block_m):
     for i in (0, 1):
         sync_to(bos[i])
     if Dv["run"] is None:
-        Dv["run"] = Dv["dev"].launch("a", dict(enumerate(bos)), ())
+        Dv["run"] = opened(Dv["dev"]).launch("a", dict(enumerate(bos)), ())
     import time
 
     t0 = time.perf_counter()
-    Dv["run"].start()
-    Dv["run"].wait()
+    dispatch(Dv["dev"], Dv["run"])
     STATS["npu"] = time.perf_counter() - t0
     sync_from(bos[2])
     P = NM * HZ

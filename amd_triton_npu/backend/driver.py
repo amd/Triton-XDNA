@@ -3404,6 +3404,7 @@ class NPULauncher(object):
         PDI+insts or full ELF via HSA/ROCR); it is bound by ``NPUDriver`` when
         it constructs the launcher.
         """
+        self.metadata = metadata
         if getattr(metadata, "npu_superkernel", False):
             from .superkernel_jit import Launcher
 
@@ -3468,7 +3469,7 @@ class NPULauncher(object):
         if link_profile == "xrt" and hasattr(src, "fn"):
             from .zero_config import Launcher as ZeroConfigLauncher
 
-            zero_config = ZeroConfigLauncher(src)
+            zero_config = ZeroConfigLauncher(src, self.metadata)
 
         self.launch = compile_module(
             launcher_src,

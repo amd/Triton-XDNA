@@ -110,6 +110,18 @@ def _guard_intact(bufs, t, guard=4096):
 
 
 def run(case, backend, seed, workdir):
+    if backend != "npu":
+        return _run(case, backend, seed, workdir)
+    from triton.backends.amd_triton_npu.zero_config import route
+
+    route.RECORD = True
+    res = _run(case, backend, seed, workdir)
+    # every launch's route, the metamorphic reruns' included
+    res["routes"] = list(route.ROUTES)
+    return res
+
+
+def _run(case, backend, seed, workdir):
     from .oracle import bit_equal, compare_all, compare_bf16, compare_npu
 
     workdir = Path(workdir)
@@ -138,7 +150,7 @@ def run(case, backend, seed, workdir):
         ok, per = compare_all(outs, refs, case)
         res["vs_reference"] = {"ok": ok, "outputs": per}
         if backend == "npu":
-            # (what the zero-config route did with each launch)
+            # (what the zero-config route did with the first launch)
             from triton.backends.amd_triton_npu.zero_config import route
 
             res["routes"] = list(route.ROUTES)

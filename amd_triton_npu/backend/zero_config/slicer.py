@@ -38,11 +38,19 @@ from .toolchain import (
     air_text as _air,
     build_key,
     cache_dir,
+    dispatch,
+    opened,
     toolchain_env,
 )  # noqa: E402
 
 DEVCACHE = cache_dir("dev")
 GEN_DIR = cache_dir("gen")
+
+#: the core kernels (the rest run on triton-cpu)
+CORE_MODES = ("core", "lcore", "wcore", "score", "rcore")
+#: the cores' arithmetic stand-ins for selects: exact on finite values, NaN
+#: where an inf or a NaN would make them differ from the select
+INEXACT = ("_sl_where", "_sl_where0", "_sl_maximum", "_sl_minimum", "_sl_log2")
 
 HELPERS = """
 @triton.jit
@@ -492,7 +500,7 @@ def _sl_exp2_core(x):
 
 @triton.jit
 def _sl_log2(x):
-    # log2(x) on the cores (no log there), x > 0 finite: the bits as a
+    # log2(x) on the cores (no log there), x a positive normal float: the bits as a
     # number, 2^-23 bits - 127 = e + f (Mitchell); log2(1 + f) by a degree-6
     # polynomial (|err| < 5e-6); float ops only
     xf = x.to(tl.float32)
@@ -507,7 +515,12 @@ def _sl_log2(x):
     p = p * f + 0.456895418295587
     p = p * f - 0.7178986301307653
     p = p * f + 1.4425170503608593
-    return (e + p * f).to(x.dtype)
+    # NaN unless x is a positive normal float (0, subnormals, negatives, inf
+    # and NaN are not what the bits encode as e + f): 0 / 0
+    lo = tl.where(xf >= 1.1754943508222875e-38, tl.full(xf.shape, 1.0, tl.bfloat16), tl.zeros(xf.shape, tl.bfloat16)).to(tl.float32)
+    hi = tl.where(xf <= 3.4028234663852886e38, tl.full(xf.shape, 1.0, tl.bfloat16), tl.zeros(xf.shape, tl.bfloat16)).to(tl.float32)
+    ok = lo * hi
+    return ((e + p * f) * (ok / ok)).to(x.dtype)
 
 
 @triton.jit
@@ -2129,6 +2142,84 @@ def _classes(T):
     return u.view(T.dtype).reshape(len(u), *T.shape[1:]), inv
 
 
+def _loads_after_stores(fdef, sites):
+    """The arguments a load may read what the program stored before through
+    them, with why: {name: reason}. The slices run every load (the gather)
+    before any store (the scatter). A load after a store to the argument in
+    the source, or with one in a loop around both (a later iteration's load),
+    may. Programs are not ordered against one another, so only a program's
+    own stores matter. (Which arguments are pointers the launch tells.)"""
+    loads = {id(c) for c in sites.loads}
+
+    def names(e):
+        # (the names an address is computed from; loaded values are data)
+        out, todo = set(), [e]
+        while todo:
+            n = todo.pop()
+            if id(n) in loads:
+                continue
+            if isinstance(n, ast.Name):
+                out.add(n.id)
+            todo.extend(ast.iter_child_nodes(n))
+        return out
+
+    def address(call):
+        if id(call) in sites.desc:  # desc.load(...) / desc.store(...)
+            return call.func.value
+        if call.args:
+            return call.args[0]
+        return next(k.value for k in call.keywords if k.arg == "pointer")
+
+    params = [a.arg for a in fdef.args.args]
+    derived = {p: {p} for p in params}
+    changed = True
+    while changed:
+        changed = False
+        for n in ast.walk(fdef):
+            if isinstance(n, ast.Assign):
+                targets, rhs = n.targets, n.value
+            elif isinstance(n, (ast.AugAssign, ast.AnnAssign)) and n.value:
+                targets, rhs = [n.target], n.value
+            else:
+                continue
+            used = names(rhs)
+            out = {
+                x.id for t in targets for x in ast.walk(t) if isinstance(x, ast.Name)
+            }
+            for p in params:
+                if used & derived[p] and not out <= derived[p]:
+                    derived[p] |= out
+                    changed = True
+    parent = {}
+    for n in ast.walk(fdef):
+        for c in ast.iter_child_nodes(n):
+            parent[id(c)] = n
+
+    def loops(n):
+        out = set()
+        while id(n) in parent:
+            n = parent[id(n)]
+            if isinstance(n, (ast.For, ast.While)):
+                out.add(id(n))
+        return out
+
+    def pos(n):
+        return (n.lineno, n.col_offset)
+
+    found = {}
+    for p in params:
+        st = [c for c in sites.stores if names(address(c)) & derived[p]]
+        ld = [c for c in sites.loads if names(address(c)) & derived[p]]
+        for s_ in st:
+            for l_ in ld:
+                if p not in found and (pos(s_) < pos(l_) or loops(s_) & loops(l_)):
+                    found[p] = (
+                        f"{p} is loaded (line {l_.lineno}) after a store to it "
+                        f"(line {s_.lineno}): the slices load before they store"
+                    )
+    return found
+
+
 class Sliced:
     def __init__(self, kernel):
         fn = (
@@ -2155,6 +2246,7 @@ class Sliced:
         self.L, self.S = len(sites.loads), len(sites.stores)
         if self.S == 0:
             raise NotSliceable("no tl.store")
+        self.loads_after_stores = _loads_after_stores(fdef, sites)
         L, S = self.L, self.S
         caps = [f"_sl_C{k}" for k in range(L + S)]
         self.chains = _find_chains(fdef, sites, set(tl_names))
@@ -2286,6 +2378,7 @@ class Sliced:
                 + caps
             )
         self.extra = modes
+        self.inexact = False
         out = [
             "import triton",
             "import triton.language as tl",
@@ -2307,7 +2400,10 @@ class Sliced:
                 self.wpid = rw.wpid
                 self.wtsite = rw.wtsite
                 self.wrows_unknown = getattr(rw, "wrows_unknown", False)
-            out.append(ast.unparse(ast.fix_missing_locations(f)))
+            text = ast.unparse(ast.fix_missing_locations(f))
+            if mode in CORE_MODES and any(h + "(" in text for h in INEXACT):
+                self.inexact = True
+            out.append(text)
         out.append(self._superkernel_src(fn, modes["core"]))
         out.append(self._launch_src(fn, modes["lcore"]))
         out.append(self._wide_src(fn, modes["wcore"]))
@@ -2688,6 +2784,19 @@ class Sliced:
         return functools.partial(self.run, grid)
 
     # -- launch --------------------------------------------------------
+    def _guard(self, tensors, where):
+        """Raise NotSliceable, so the launch runs on the host, when the cores'
+        arithmetic selects (`INEXACT`) may have met an inf or a NaN: in the
+        tiles they are given, or, as the NaN those selects then return, in
+        their results. The scatter has not run yet."""
+        if self.inexact and any(
+            t.is_floating_point() and not bool(torch.isfinite(t).all()) for t in tensors
+        ):
+            raise NotSliceable(
+                f"a non-finite value in the cores' {where}: their selects are "
+                "exact only on finite values"
+            )
+
     def bind(self, args, kwargs):
         sig = inspect.signature(self.kernel.fn)
         opts = {k: kwargs.pop(k) for k in list(kwargs) if k not in sig.parameters}
@@ -3050,12 +3159,15 @@ class Sliced:
         sync_to(D["tbo"])
         t2 = time.perf_counter()
         if D["run"] is None:
-            D["run"] = D["dev"].launch("r", {0: D["tbo"], 1: D["rbo"], 2: D["pbo"]}, rt)
+            D["run"] = opened(D["dev"]).launch(
+                "r", {0: D["tbo"], 1: D["rbo"], 2: D["pbo"]}, rt
+            )
         else:
             D["run"].set_rt(*rt)
-        D["run"].start()
-        D["run"].wait()
+        self._guard([D["ta"]], "tiles")
+        dispatch(D["dev"], D["run"])
         sync_from(D["rbo"])
+        self._guard([D["ra"]], "results")
         t3 = time.perf_counter()
         self.k["scatter1"][(nprog, 1, 1)](
             D["ra"], NCh * QSo, Uo, 0, g[0], g[1], g[2], *user, **opts
@@ -3241,13 +3353,14 @@ class Sliced:
             sync_to(b)
         t2 = time.perf_counter()
         if D["run"] is None:
-            D["run"] = D["dev"].launch("l", dict(enumerate(D["bos"])), rt)
+            D["run"] = opened(D["dev"]).launch("l", dict(enumerate(D["bos"])), rt)
         else:
             D["run"].set_rt(*rt)
-        D["run"].start()
-        D["run"].wait()
+        self._guard(tiles, "tiles")
+        dispatch(D["dev"], D["run"])
         for b in D["bos"][L:]:
             sync_from(b)
+        self._guard(results, "results")
         t3 = time.perf_counter()
         self.k["scatter"][g](*results, *caps, *user, **opts)
         t4 = time.perf_counter()
@@ -3632,13 +3745,14 @@ class Sliced:
             sync_to(b)
         t2 = time.perf_counter()
         if D["run"] is None:
-            D["run"] = D["dev"].launch("w", dict(enumerate(D["bos"])), rt)
+            D["run"] = opened(D["dev"]).launch("w", dict(enumerate(D["bos"])), rt)
         else:
             D["run"].set_rt(*rt)
-        D["run"].start()
-        D["run"].wait()
+        self._guard(list(gtiles) + list(masks), "tiles")
+        dispatch(D["dev"], D["run"])
         for b in D["outs"]:
             sync_from(b)
+        self._guard(results, "results")
         t3 = time.perf_counter()
         results = list(results)
         for pk in packs:

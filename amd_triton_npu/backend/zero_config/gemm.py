@@ -23,6 +23,8 @@ from .toolchain import (  # noqa: E402
     AIRCC_ARGS,
     build_key,
     cache_dir,
+    dispatch,
+    opened,
     schedule,
     toolchain_env,
 )
@@ -276,10 +278,9 @@ def gemm_programs(Ta, Tb, g):
     sync_to(bos[0])
     sync_to(bos[1])
     if D["run"] is None:
-        D["run"] = D["dev"].launch("g", dict(enumerate(bos)), ())
+        D["run"] = opened(D["dev"]).launch("g", dict(enumerate(bos)), ())
     t2 = time.perf_counter()
-    D["run"].start()
-    D["run"].wait()
+    dispatch(D["dev"], D["run"])
     sync_from(bos[2])
     t3 = time.perf_counter()
     C = torch.from_numpy(view(bos[2], np.float32, (P, NC, TM * MR * 32, 64)).copy())

@@ -51,6 +51,10 @@ from . import slicer
 TL = "tl"
 
 
+#: what a locked accumulation may target: types float32 holds exactly
+_SUMMED = (torch.float16, torch.bfloat16, torch.float32)
+
+
 class NotLockAcc(Exception):
     pass
 
@@ -402,6 +406,13 @@ class LockAcc:
         nprog = math.prod(g)
         user = [bound[p] for p in self.params]
         opts = {k: v for k, v in kwargs.items() if k not in self.params}
+        # The contributions are computed and summed in f32: the locked
+        # tensors must hold no more than that.
+        for names in self.bases:
+            for n in names:
+                t = bound[n]
+                if torch.is_tensor(t) and t.dtype not in _SUMMED:
+                    raise NotLockAcc(f"{n} is {t.dtype}; the sum is in float32")
         # the tiles' sizes (one program, the shape pass), then the addresses
         n_ = torch.zeros(max(self.nv, 1), dtype=torch.int64)
         dummy = torch.zeros(1, dtype=torch.int64)

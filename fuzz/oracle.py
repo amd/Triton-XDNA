@@ -34,8 +34,8 @@ def compare(out, ref, tol):
 
     Returns a dict with ``ok`` plus the numbers triage needs: the largest
     absolute and relative error, how many elements are out of tolerance, and
-    how many are NaN where the reference is not (unwritten, if the output was
-    sentinel-filled).
+    how many are NaN where the reference is not, or not NaN where it is (the
+    first unwritten, if the output was sentinel-filled).
     """
     if out.shape != ref.shape:
         return {"ok": False, "why": f"shape {tuple(out.shape)} != {tuple(ref.shape)}"}
@@ -43,7 +43,8 @@ def compare(out, ref, tol):
     r = ref.detach().to(torch.float64)
     ref_nan = torch.isnan(r)
     out_nan = torch.isnan(o)
-    nan_mismatch = int((out_nan & ~ref_nan).sum())
+    nan_differs = out_nan ^ ref_nan
+    nan_mismatch = int(nan_differs.sum())
     both = ~(ref_nan | out_nan)
     diff = (o - r).abs()
     diff = torch.where(both, diff, torch.zeros_like(diff))
@@ -60,7 +61,7 @@ def compare(out, ref, tol):
         "ok": n_bad == 0,
         "n": out.numel(),
         "n_bad": n_bad,
-        "n_unwritten_or_nan": nan_mismatch,
+        "n_nan_differs": nan_mismatch,
         "max_abs": float(diff.max()) if diff.numel() else 0.0,
         "max_rel": float(rel.max()) if rel.numel() else 0.0,
     }
@@ -71,7 +72,7 @@ def compare(out, ref, tol):
         if n_bad:
             idx = int(torch.argmax(torch.where(both, diff, torch.zeros_like(diff))))
             if nan_mismatch and not int(bad):
-                idx = int(torch.nonzero((out_nan & ~ref_nan).flatten())[0])
+                idx = int(torch.nonzero(nan_differs.flatten())[0])
             res["first_bad"] = {
                 "flat_index": idx,
                 "got": float(o.flatten()[idx]),

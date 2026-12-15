@@ -20,18 +20,25 @@ class Launcher:
     """Launches the kernel of `src` (an `ASTSource`) through the route, as the
     NPU launcher would launch it compiled."""
 
-    def __init__(self, src):
+    def __init__(self, src, metadata=None):
         self.fn = src.fn
+        self.fp_fusion = bool(getattr(metadata, "enable_fp_fusion", True))
 
     def __call__(self, gridX, gridY, gridZ, args):
+        from ..config import npu_config
         from . import route
 
+        # The route builds its devices for each launch's shapes, when it
+        # runs; a compile-only launch builds nothing and runs nothing.
+        if npu_config.compile_only:
+            return
         # the launch's arguments are all the kernel's, constexprs included, in
         # its order
         kwargs = dict(zip(self.fn.arg_names, args))
-        n0 = len(route.ROUTES)
         t0 = time.perf_counter()
-        route.launch(self.fn, (gridX, gridY, gridZ), (), kwargs)
+        records = route.launch(
+            self.fn, (gridX, gridY, gridZ), (), kwargs, fp_fusion=self.fp_fusion
+        )
         # (the autotuner times a launch, as a compiled launcher reports its
         # own: the whole launch, gathers and scatters included)
         from .. import driver
@@ -39,7 +46,7 @@ class Launcher:
         if driver.autotune_time:
             with open("data.txt", "w") as f:
                 f.write(f"{(time.perf_counter() - t0) * 1e6}\n")
-        for r in route.ROUTES[n0:]:
+        for r in records:
             if r.get("route") == "host" and r["kernel"] not in _warned:
                 _warned.add(r["kernel"])
                 warnings.warn(

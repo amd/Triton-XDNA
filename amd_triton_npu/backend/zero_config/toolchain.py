@@ -38,6 +38,40 @@ def cache_dir(*parts):
     return d
 
 
+class _Session:
+    """A route device as the driver's pool of hw_contexts sees it: launched
+    through the pool, which closes the context of the device used least
+    recently when too many are open; the device opens it again at its next
+    launch."""
+
+    def __init__(self, dev):
+        self.dev = dev
+
+    def launch(self, run):
+        opened(self.dev)
+        run.start()
+        run.wait()
+
+    def release_session(self):
+        self.dev.close()
+
+
+def opened(dev):
+    """`dev`, its hw_context open again if the pool closed it."""
+    if dev.ctx is None:
+        dev.open()
+    return dev
+
+
+def dispatch(dev, run):
+    """Start `run`, a launch of route device `dev`, and wait for it, holding
+    `dev`'s hw_context in the driver's pool."""
+    from .. import driver
+
+    session = dev.__dict__.setdefault("_session", _Session(dev))
+    driver._launch_with_session(("zero_config", id(dev)), session, run)
+
+
 @functools.lru_cache(maxsize=None)
 def build_key():
     """A string that changes whenever a built device could: the versions and

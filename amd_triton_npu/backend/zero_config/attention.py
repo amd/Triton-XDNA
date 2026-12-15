@@ -166,7 +166,9 @@ def run(s, grid, args, kwargs):
     if N % 64 or D not in (64, 128) or r["block_m"] % 32:
         return False
     o, M = A.attn_npu(r["q"], r["k"], r["v"], r["sm_scale"], r["causal"], r["block_m"])
-    if ckey not in _checked:
+    # (kept with this kernel's slicing, and only once the template matched it)
+    checked = s.__dict__.setdefault("_achecked", {})
+    if ckey not in checked:
         # the kernel itself on triton-cpu for program (0, 0), against the
         # template's rows of it: the recognizer's roles confirmed
         b2 = dict(bound)
@@ -181,11 +183,11 @@ def run(s, grid, args, kwargs):
         bm = r["block_m"]
         eo = (oc[0, 0, :bm].float() - o[0, 0, :bm].float()).abs().max().item()
         em = (Mc[0, 0, :bm] - M[0, 0, :bm]).abs().max().item()
-        _checked[ckey] = (eo, em)
         if not (eo < 0.05 and em < 0.1):
             raise RuntimeError(
                 f"attention template: program (0, 0) off the kernel's own (o {eo:.3g}, M {em:.3g})"
             )
+        checked[ckey] = (eo, em)
     r["o"].copy_(o.to(r["o"].dtype))
     r["M"].copy_(M.to(r["M"].dtype))
     s.last = dict(
@@ -193,7 +195,7 @@ def run(s, grid, args, kwargs):
         route="attention",
         causal=r["causal"],
         block_m=r["block_m"],
-        check=_checked[ckey],
+        check=checked[ckey],
         **{k + "_s": v for k, v in A.STATS.items()},
     )
     return True

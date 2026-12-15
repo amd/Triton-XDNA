@@ -15,7 +15,8 @@ triton-cpu:
              with the reason recorded
 
 A lock-protected accumulation (`lockacc`) runs its contributions on one of
-these and sums them on the host. Each launch's route goes to ``ROUTES``.
+these and sums them on the host. `launch` returns the route each kernel run
+took; with ``RECORD`` set they are also kept in ``ROUTES``.
 """
 
 import traceback
@@ -27,7 +28,12 @@ NC = 8
 #: a tile of more elements than this takes the wide route (a core holds a block)
 WIDE = 2048
 
+#: keep every launch's routes in ``ROUTES`` (for diagnostics; off, nothing
+#: is kept between launches)
+RECORD = False
 ROUTES = []
+#: the routes of the launch in progress
+_records = None
 _sliced = {}
 
 
@@ -61,12 +67,14 @@ def _lockacc_for(fn):
     return _lockaccs[fn]
 
 
-def _host(fn, grid, args, kwargs, why):
+def _host(fn, grid, args, kwargs, why, fp_fusion=True):
     from triton.backends.amd_triton_npu.driver_scope import driver_scope
 
-    ROUTES.append({"kernel": fn.fn.__name__, "route": "host", "why": why[:500]})
+    _records.append({"kernel": fn.fn.__name__, "route": "host", "why": why[:500]})
     with driver_scope("cpu"):
-        return fn.run(*args, grid=grid, warmup=False, **kwargs)
+        return fn.run(
+            *args, grid=grid, warmup=False, enable_fp_fusion=fp_fusion, **kwargs
+        )
 
 
 def _gemm_prog():
@@ -99,9 +107,19 @@ def _overlap(args, kwargs):
     return None
 
 
-def _launch(fn, grid, args, kwargs):
+def _launch(fn, grid, args, kwargs, fp_fusion=True):
     from triton.backends.amd_triton_npu.driver_scope import driver_scope
 
+    if not fp_fusion:
+        # the templates accumulate in the NPU's multiply-accumulate units
+        return _host(
+            fn,
+            grid,
+            args,
+            kwargs,
+            "enable_fp_fusion=False (the NPU templates fuse multiplies and adds)",
+            fp_fusion=False,
+        )
     both = _overlap(args, kwargs)
     if both is not None:
         return _host(
@@ -120,7 +138,7 @@ def _launch(fn, grid, args, kwargs):
         # sum on the host
         la = _lockacc_for(fn)
         if not isinstance(la, Exception):
-            n0 = len(ROUTES)
+            n0 = len(_records)
             try:
                 la.run(
                     grid,
@@ -132,7 +150,7 @@ def _launch(fn, grid, args, kwargs):
             except (
                 Exception
             ) as e:  # noqa: BLE001 -- the host runs the kernel as written
-                del ROUTES[n0:]
+                del _records[n0:]
                 tb = traceback.format_exc()
                 return _host(
                     fn,
@@ -141,7 +159,7 @@ def _launch(fn, grid, args, kwargs):
                     kwargs,
                     f"lockacc failed: {type(e).__name__}: {str(e)[:300]} | {tb[-600:]}",
                 )
-            ROUTES.append(
+            _records.append(
                 {
                     "kernel": fn.fn.__name__,
                     "route": "note",
@@ -152,6 +170,10 @@ def _launch(fn, grid, args, kwargs):
         s = Exception(f"{s}; not a locked accumulation: {la}")
     if isinstance(s, Exception):
         return _host(fn, grid, args, kwargs, f"not sliceable: {s}")
+    bound, _ = s.bind(args, dict(kwargs))
+    for name, why in s.loads_after_stores.items():
+        if hasattr(bound.get(name), "data_ptr"):
+            return _host(fn, grid, args, kwargs, f"not sliceable: {why}")
     route = "gemm" if s.chains else "stream"
     from . import fixups
 
@@ -210,7 +232,7 @@ def _launch(fn, grid, args, kwargs):
             f"{route} failed: {type(e).__name__}: {str(e)[:300]} | {tb[-600:]}",
         )
     last = getattr(s, "last", {})
-    ROUTES.append(
+    _records.append(
         {
             "kernel": fn.fn.__name__,
             "route": route,
@@ -224,5 +246,18 @@ def _launch(fn, grid, args, kwargs):
     )
 
 
-#: the route's entry: launch JITFunction `fn` on `grid` with `args`, `kwargs`
-launch = _launch
+def launch(fn, grid, args, kwargs, fp_fusion=True):
+    """The route's entry: launch JITFunction `fn` on `grid` with `args`,
+    `kwargs`, contracting multiplies and adds only if `fp_fusion`. Returns
+    the routes its kernel runs took."""
+    global _records
+    outer, _records = _records, []
+    try:
+        _launch(fn, grid, args, kwargs, fp_fusion)
+        return _records
+    finally:
+        records, _records = _records, outer
+        if outer is not None:  # a launch inside another's
+            outer.extend(records)
+        elif RECORD:
+            ROUTES.extend(records)
