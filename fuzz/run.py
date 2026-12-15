@@ -98,11 +98,7 @@ def _max_err(npu):
     return "; ".join(
         f"{k}: max_abs {v.get('max_abs', 0):.3g} max_rel {v.get('max_rel', 0):.3g} "
         f"bad {v.get('n_bad', '?')}/{v.get('n', '?')}"
-        + (
-            f" NaN differs {v['n_nan_differs']}"
-            if v.get("n_nan_differs")
-            else ""
-        )
+        + (f" NaN differs {v['n_nan_differs']}" if v.get("n_nan_differs") else "")
         for k, v in bad.items()
     )
 
