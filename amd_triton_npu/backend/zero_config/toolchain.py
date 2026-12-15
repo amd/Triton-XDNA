@@ -64,6 +64,16 @@ def build_key():
         os.environ.get("PEANO_INSTALL_DIR"),
     ):
         h.update(repr(item).encode())
+    # A toolchain rebuilt in place keeps its version and location.
+    for var, tools in (
+        ("MLIR_AIR_INSTALL_DIR", ("air-opt", "aircc")),
+        ("MLIR_AIE_INSTALL_DIR", ("aie-opt", "aiecc")),
+    ):
+        for t in tools:
+            path = os.path.join(os.environ.get(var, ""), "bin", t)
+            if os.path.exists(path):
+                st = os.stat(path)
+                h.update(repr((t, st.st_size, st.st_mtime_ns)).encode())
     here = os.path.dirname(os.path.abspath(__file__))
     for root, _, files in sorted(os.walk(here)):
         for f in sorted(files):

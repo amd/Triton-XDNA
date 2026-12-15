@@ -170,6 +170,20 @@ def check_build_key():
     try:
         toolchain.build_key.cache_clear()
         check(toolchain.build_key() != k1, "another mlir-air install gives another key")
+        with tempfile.TemporaryDirectory() as d:
+            os.makedirs(os.path.join(d, "bin"))
+            tool = os.path.join(d, "bin", "air-opt")
+            open(tool, "w").write("a")
+            os.utime(tool, ns=(1, 1))
+            os.environ["MLIR_AIR_INSTALL_DIR"] = d
+            toolchain.build_key.cache_clear()
+            k2 = toolchain.build_key()
+            open(tool, "w").write("ab")
+            toolchain.build_key.cache_clear()
+            check(
+                toolchain.build_key() != k2,
+                "an air-opt rebuilt in place gives another key",
+            )
     finally:
         if saved is None:
             os.environ.pop("MLIR_AIR_INSTALL_DIR")
