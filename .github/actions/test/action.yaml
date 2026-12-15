@@ -205,6 +205,29 @@ runs:
 
         echo ""
         echo "=========================================="
+        echo "STEP 8b: unmodified Triton tutorials (zero-config route)"
+        echo "=========================================="
+        # Upstream tutorial kernels, unedited and with no schedule, run through
+        # the zero-config route: one case for each of its templates. The gate
+        # fails on any wrong result and on any launch that falls back to the
+        # CPU. npu2 only, like the route.
+        if [ "$DEVICE" = "aie2p" ]; then
+          CUDA_VISIBLE_DEVICES="" HIP_VISIBLE_DEVICES="" ROCR_VISIBLE_DEVICES="" \
+            python -m fuzz.run --gate --out "${RUNNER_TEMP:-/tmp}/fuzz" \
+              -k 'tutorials/01-vector-add[n=98432,float32]' \
+              -k 'tutorials/02-fused-softmax[1823x781,programs=4]' \
+              -k 'tutorials/02-fused-softmax[4096x12672,programs=rows]' \
+              -k 'tutorials/03-matmul[512x512x512,float16,64x64x64]' \
+              -k 'tutorials/03-matmul[512x512x512,float16,64x64x64,leaky_relu]' \
+              -k 'tutorials/05-layer-norm[fwd,1151x8192,float16]' \
+              -k 'tutorials/05-layer-norm[bwd,128x1024,float16]' \
+              -k 'tutorials/06-fused-attention[fwd,1x2x128x64,causal,64x32]'
+        else
+          echo "Skipping the zero-config tutorials: npu2-only (device=$DEVICE)."
+        fi
+
+        echo ""
+        echo "=========================================="
         echo "STEP 9: LLM examples in NPU-only mode"
         echo "=========================================="
         # gpt2/qwen are the end-to-end iGPU-free gate. They default to --backend npu
@@ -271,6 +294,11 @@ runs:
         # Switching Triton's active driver between the NPU, the iGPU and the
         # CPU. No NPU needed; the iGPU checks run only where torch sees one.
         python3 scripts/test_driver_scope.py
+
+        # Which kernels the driver hands to the zero-config route, its
+        # launcher, the overlap check that keeps aliased launches off the NPU,
+        # and the scope of the transform ops it wraps around a schedule. No NPU.
+        python3 scripts/test_zero_config.py
 
         # How a Triton kernel's func is rewritten before it joins a fused
         # device, and how the device module is put together. No NPU, no

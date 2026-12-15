@@ -2951,6 +2951,19 @@ def _pack_and_cache_hsaco(
     return hsaco_path, hsaco_kernel_name
 
 
+def _zero_config_applies(user_script, matmul_params):
+    """Whether a kernel goes to the zero-config route: it has no schedule (no
+    transform script, and no matmul schedule derived from its IR), the route
+    is enabled, and the device is npu2. The route's templates target AIE2P,
+    so npu1 keeps the built-in default schedule."""
+    return (
+        not user_script
+        and matmul_params is None
+        and npu_config.zero_config
+        and detect_npu_version() == "npu2"
+    )
+
+
 def compile_module(
     launcher_src,
     kernel_placeholder_name,
@@ -2958,8 +2971,13 @@ def compile_module(
     actual_sizes=None,
     on_cache_resolved=None,
     link_profile="xrt",
+    zero_config=None,
 ):
     """Lower a kernel and JIT-compile its host launcher shared object.
+
+    ``zero_config``, when given, launches a kernel with no schedule of its own
+    instead (see ``zero_config.Launcher``): called with the grid and the
+    kernel's arguments.
 
     ``link_profile`` selects the runtime the generated launcher links against:
 
@@ -3035,6 +3053,8 @@ def compile_module(
             if _mm_info is not None:
                 matmul_dtype = _mm_info["in_elem"]
             matmul_params = _matmul_transform_params(_mm_info, detect_npu_version())
+        if zero_config is not None and _zero_config_applies(user_script, matmul_params):
+            return zero_config(gridX, gridY, gridZ, args)
         effective_bf16 = npu_config.bf16_emulation or matmul_dtype == "f32"
 
         # Fast path: check if we've already loaded the .pyd for this kernel.
@@ -3444,6 +3464,12 @@ class NPULauncher(object):
         def _on_cache_resolved(cache_dir):
             self.npu_cache_dir = cache_dir
 
+        zero_config = None
+        if link_profile == "xrt" and hasattr(src, "fn"):
+            from .zero_config import Launcher as ZeroConfigLauncher
+
+            zero_config = ZeroConfigLauncher(src)
+
         self.launch = compile_module(
             launcher_src,
             self.kernel_placeholder_name,
@@ -3451,6 +3477,7 @@ class NPULauncher(object):
             actual_sizes=actual_sizes,
             on_cache_resolved=_on_cache_resolved,
             link_profile=link_profile,
+            zero_config=zero_config,
         )
 
     def __call__(self, gridX, gridY, gridZ, stream, function, *args):

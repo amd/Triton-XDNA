@@ -18,6 +18,8 @@ import subprocess
 import tempfile
 
 from .superkernel import (
+    _LAUNCH,
+    _Launch,
     _TILE,
     Superkernel,
     _Segment,
@@ -495,10 +497,11 @@ def _walk(op):
     return out
 
 
-def read(ttir, air_project_path, fp_fusion=False):
+def read(ttir, air_project_path, fp_fusion=False, grid=(1, 1, 1)):
     """The `Superkernel` of the superkernel whose TTIR is `ttir`, and the
     kind of each argument of its function: "buffer" or "scalar". Its kernels
-    are compiled with contraction if `fp_fusion`."""
+    are compiled with contraction if `fp_fusion`. Launched on `grid`, it is
+    an `air.launch` of that grid, its `tl.program_id` the launch's index."""
     from air.ir import Context, Location, Module
 
     with Context() as ctx, Location.unknown():
@@ -533,8 +536,16 @@ def read(ttir, air_project_path, fp_fusion=False):
         # Arithmetic hoisted out of the wave loop that needs the run-time
         # scalars: the waves' segment code computes it.
         hoisted = []
+        # the superkernel's program ids: the launch's indices
+        program_ids = False
+        for o in _walk(top):
+            if o.operation.name == "tt.get_program_id":
+                env[o.result] = _LAUNCH[_attr(o.operation, "axis")]
+                program_ids = True
         for o in body.operations:
             n = o.operation.name
+            if n == "tt.get_program_id":
+                continue
             if loop is None or o == loop or n == "tt.return":
                 continue
             decl = funcs[_callee(o)] if n == "tt.call" else None
@@ -561,7 +572,8 @@ def read(ttir, air_project_path, fp_fusion=False):
                     f"{name}: the loop over the waves needs a constexpr trip count"
                 )
             waves = list(range(lb, ub, step))
-        sk = Superkernel(name, air_project_path, len(waves), fp_fusion)
+        sk = Superkernel(name, air_project_path, len(waves), fp_fusion, grid)
+        sk.program_ids = program_ids
         if "air.backend" in funcs:
             f = funcs["air.backend"]
             prefix = "air.backend."
@@ -615,7 +627,7 @@ def read(ttir, air_project_path, fp_fusion=False):
         parts, order, pending = [], [], list(hoisted)
         for o in lbody.operations:
             n = o.operation.name
-            if n in ("scf.yield", "tt.return"):
+            if n in ("scf.yield", "tt.return", "tt.get_program_id"):
                 continue
             if loop is None and len(o.results) and o.results[0] in env:
                 continue  # a buffer of the function's body, made above
@@ -714,7 +726,17 @@ def read(ttir, air_project_path, fp_fusion=False):
                         v = v.lowered()
                     if not isinstance(
                         v,
-                        (Tensor, _Channel, _Local, _Scalar, _TileId, _Wave, int, float),
+                        (
+                            Tensor,
+                            _Channel,
+                            _Local,
+                            _Scalar,
+                            _TileId,
+                            _Wave,
+                            _Launch,
+                            int,
+                            float,
+                        ),
                     ):
                         raise ValueError(f"{p['name']}: {kname} takes {v!r}")
                     vals.append(v)
@@ -795,7 +817,7 @@ class _SegmentWriter:
             elif isinstance(bind, Tensor) and self.where == "launch":
                 typ = f"memref<*x{bind.dtype}>"
                 self.types[name] = typ
-            elif isinstance(bind, (bool, int, _Wave, _Scalar)):
+            elif isinstance(bind, (bool, int, _Wave, _Scalar, _Launch)):
                 typ = str(v.type)
             else:
                 raise ValueError(f"segment code uses {bind!r}, from outside it")
@@ -1098,7 +1120,7 @@ class Launcher:
     def __init__(self, src, metadata):
         self.signature = list(src.signature.values())
         self.fp_fusion = bool(getattr(metadata, "enable_fp_fusion", False))
-        self.built = self.built_format = None
+        self.built = self.built_format = self.built_grid = None
         self.device = self._run = None
 
     @staticmethod
@@ -1110,7 +1132,7 @@ class Launcher:
 
         return "elf" if npu_config.output_format == "elf" else "xclbin"
 
-    def _build(self, ttir):
+    def _build(self, ttir, grid=(1, 1, 1)):
         import json
         import re
 
@@ -1125,7 +1147,7 @@ class Launcher:
                 key.update(f.read())
         fmt = self._format()
         key.update(
-            f"{detect_npu_version()} {npu_config.bf16_emulation} {self.fp_fusion}".encode()
+            f"{detect_npu_version()} {npu_config.bf16_emulation} {self.fp_fusion} {tuple(grid)}".encode()
         )
         if fmt == "elf":
             key.update(b" elf")
@@ -1135,7 +1157,7 @@ class Launcher:
             with open(os.path.join(here, f), "rb") as src:
                 key.update(src.read())
         proj = os.path.join(knobs.cache.dir, "npu_superkernel", key.hexdigest()[:32])
-        sk, kinds = read(ttir, proj, self.fp_fusion)
+        sk, kinds = read(ttir, proj, self.fp_fusion, grid)
         done = os.path.join(proj, "built.json")
         if os.path.exists(done):
             with open(done) as f:
@@ -1166,12 +1188,18 @@ class Launcher:
         from . import driver
         from .config import npu_config
 
-        # built once per format: a launch asking for another rebuilds, on a
-        # device of its own
-        if self.built is None or self.built_format != self._format():
+        # built once per format and grid: a launch asking for another
+        # rebuilds, on a device of its own
+        grid = (gridX, gridY, gridZ)
+        if (
+            self.built is None
+            or self.built_format != self._format()
+            or self.built_grid != grid
+        ):
             self.release_session()
             ttir = function.decode() if isinstance(function, bytes) else function
-            self.built, self.built_format = self._build(ttir), self._format()
+            self.built = self._build(ttir, grid)
+            self.built_format, self.built_grid = self._format(), grid
         if npu_config.compile_only:
             return
         # Triton passes the launch metadata and hooks, then every argument.

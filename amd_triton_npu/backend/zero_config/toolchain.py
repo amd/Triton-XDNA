@@ -1,0 +1,119 @@
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# SPDX-License-Identifier: MIT
+
+"""Where the zero-config route keeps what it builds, and the toolchain its
+devices are compiled with."""
+
+import contextlib
+import functools
+import hashlib
+import os
+
+#: the route's schedules
+SCHEDULES = os.path.join(os.path.dirname(os.path.abspath(__file__)), "schedules")
+
+#: aircc arguments of the route's devices
+AIRCC_ARGS = (
+    "--unroll-feed-loops",
+    "--merge-contiguous-feeds",
+    "-Xopt=--passes=function(separate-const-offset-from-gep),default<O1>",
+    "-Xopt=--passes-ep-optimizer-last=function(separate-const-offset-from-gep,"
+    "early-cse)",
+    "-Xllc=--aie-global-ptr-mod-opt=false",
+)
+
+
+def schedule(name):
+    """The path of the route's schedule `name`."""
+    return os.path.join(SCHEDULES, name)
+
+
+def cache_dir(*parts):
+    """A directory under Triton's cache for the route: generated kernel
+    sources ("gen") and built devices ("dev")."""
+    from triton import knobs
+
+    d = os.path.join(knobs.cache.dir, "zero_config", *parts)
+    os.makedirs(d, exist_ok=True)
+    return d
+
+
+@functools.lru_cache(maxsize=None)
+def build_key():
+    """A string that changes whenever a built device could: the versions and
+    locations of the compiler stack, and the route's own code and schedules.
+    It is part of the key of every device the route caches."""
+    from importlib import metadata
+
+    def version(*names):
+        for n in names:
+            try:
+                return metadata.version(n)
+            except metadata.PackageNotFoundError:
+                pass
+        return None
+
+    h = hashlib.sha256()
+    for item in (
+        version("triton-xdna", "triton"),
+        version("mlir_air", "mlir-air"),
+        version("mlir_aie_no_rtti", "mlir_aie", "mlir-aie"),
+        version("llvm-aie", "llvm_aie"),
+        os.environ.get("MLIR_AIR_INSTALL_DIR"),
+        os.environ.get("MLIR_AIE_INSTALL_DIR"),
+        os.environ.get("PEANO_INSTALL_DIR"),
+    ):
+        h.update(repr(item).encode())
+    here = os.path.dirname(os.path.abspath(__file__))
+    for root, _, files in sorted(os.walk(here)):
+        for f in sorted(files):
+            if f.endswith((".py", ".mlir", ".txt")):
+                with open(os.path.join(root, f), "rb") as fh:
+                    h.update(fh.read())
+    return h.hexdigest()[:16]
+
+
+def toolchain():
+    """Peano and mlir-aie, as the NPU backend resolves them."""
+    from triton.backends.amd_triton_npu.driver import find_peano_root
+    from triton.language.extra.npu.fused_prefill import _mlir_aie_root
+
+    peano = find_peano_root()
+    if not peano:
+        raise RuntimeError("no Peano (llvm-aie) install found for the AIE kernels")
+    return str(peano), _mlir_aie_root()
+
+
+@contextlib.contextmanager
+def toolchain_env():
+    """aircc reads the toolchain from the environment and leaves the working
+    directory where it compiled."""
+    peano, aie = toolchain()
+    saved = {
+        k: os.environ.get(k) for k in ("PEANO_INSTALL_DIR", "MLIR_AIE_INSTALL_DIR")
+    }
+    cwd = os.getcwd()
+    os.environ.update(PEANO_INSTALL_DIR=peano, MLIR_AIE_INSTALL_DIR=aie)
+    try:
+        yield
+    finally:
+        os.chdir(cwd)
+        for k, v in saved.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+
+
+def air_text(kernel, args, kw, proj):
+    """`kernel`'s superkernel at these arguments, as AIR text."""
+    from triton.backends.amd_triton_npu.config import config_context
+    from triton.backends.amd_triton_npu.driver_scope import driver_scope
+    from triton.backends.amd_triton_npu.superkernel_jit import read
+
+    with driver_scope("npu"), config_context(compile_only=True):
+        c = kernel.warmup(*args, grid=(1,), **kw)
+    ttir = c.asm["ttsharedir"]
+    ttir = ttir.decode() if isinstance(ttir, bytes) else ttir
+    sk = read(ttir, proj, c.metadata.enable_fp_fusion)[0]
+    return sk.module_text(int(sk.backend["stack_size"]))

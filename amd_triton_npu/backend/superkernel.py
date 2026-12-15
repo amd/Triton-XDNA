@@ -66,6 +66,22 @@ class _Table(_Wave):
         return f"table{self.table}"
 
 
+class _Launch:
+    """The launch's index along `axis`: the superkernel's `tl.program_id`. A
+    superkernel launched on a grid is an `air.launch` of that grid, as any
+    Triton kernel on the NPU is; each iteration runs the segment, whose herds
+    split that program's work over their cores."""
+
+    def __init__(self, axis):
+        self.axis = axis
+
+    def __repr__(self):
+        return f"program_id({self.axis})"
+
+
+_LAUNCH = {a: _Launch(a) for a in range(3)}
+
+
 class _Scalar:
     """An int argument of the func, set by the host at each dispatch."""
 
@@ -190,7 +206,11 @@ class Superkernel:
     """A dispatch named `name` that runs `waves` waves of its calls. Build
     artifacts go to `air_project_path`."""
 
-    def __init__(self, name, air_project_path, waves, fp_fusion=False):
+    def __init__(self, name, air_project_path, waves, fp_fusion=False, grid=(1, 1, 1)):
+        self.grid = tuple(grid) + (1,) * (3 - len(grid))
+        # Whether the superkernel reads tl.program_id. Only then are the
+        # launch's indices passed to the segment as extra arguments.
+        self.program_ids = False
         self.name, self.proj, self.waves = (
             name,
             os.path.abspath(air_project_path),
@@ -403,6 +423,9 @@ class Superkernel:
             wave = sargs[len(bufs)]
             for i, v in enumerate(self.scalars):
                 value[id(v)] = sargs[len(bufs) + 1 + i]
+            if self.program_ids:
+                for a, v in _LAUNCH.items():
+                    value[id(v)] = sargs[len(bufs) + 1 + len(self.scalars) + a]
             phased = {}  # on-chip tensor id -> (phase loop, "in" or "out", tensors)
             loops = {}  # phase loop key -> (loop, its yield)
             tiles = {}
@@ -428,6 +451,15 @@ class Superkernel:
             # herds are, and the host must arm them before it waits on any
             # transfer of its own.
             lend = list(launch.regions[0].blocks[0].operations)[-1]
+            # the launch's indices, as the i32s cast at the launch's start
+            if self.program_ids:
+                lids = [
+                    o
+                    for o in launch.regions[0].blocks[0].operations
+                    if o.operation.name == "arith.index_cast"
+                ][:3]
+                for a, v in _LAUNCH.items():
+                    lvalue[id(v)] = lids[a].result
             for kind, item in self.items:
                 if kind == "segment" and item.where == "launch":
                     _emit_segment(top, item, lend, lvalue, lwave, {}, self.channels)
@@ -616,10 +648,19 @@ class Superkernel:
         # Do not set air.preserve_shim_dma_order on the launch. It awaits
         # each feed in channel order, and a phase that needs another call's
         # output would then wait for a feed issued only after it.
+        # The launch's indices, as i32s, after them (an index would fold),
+        # when the superkernel reads tl.program_id.
+        pids = 3 if self.program_ids else 0
         sargs = ", ".join(
             [f"%s{i}=%b{i}" for i in range(len(bufs))]
             + ["%sw=%bw"]
             + [f"%sr{i}=%br{i}" for i in range(ns)]
+            + [f"%sp{a}=%li{a}" for a in range(pids)]
+        )
+        stypes = types + ", i32" * pids
+        casts = "".join(
+            f"        %li{a} = arith.index_cast %l{a} : index to i32\n"
+            for a in range(pids)
         )
         l2 = [f"memref<{t.n}x{t.dtype}, {getattr(t, 'space', 1)} : i32>" for t in edges]
         alloc = "".join(
@@ -638,10 +679,13 @@ module {{
     %c0 = arith.constant 0 : index
     %c1 = arith.constant 1 : index
     %cw = arith.constant {self.waves} : index
+    %g0 = arith.constant {self.grid[0]} : index
+    %g1 = arith.constant {self.grid[1]} : index
+    %g2 = arith.constant {self.grid[2]} : index
     scf.for %w = %c0 to %cw step %c1 {{
       %wi = arith.index_cast %w : index to i32
-      air.launch (%l0, %l1, %l2) in (%l3=%c1, %l4=%c1, %l5=%c1) args({largs}) : {types} {{
-        air.segment @{SEG} args({sargs}) : {types} attributes {{x_loc = 0 : i64, y_loc = 2 : i64}} {{
+      air.launch (%l0, %l1, %l2) in (%l3=%g0, %l4=%g1, %l5=%g2) args({largs}) : {types} {{
+{casts}        air.segment @{SEG} args({sargs}) : {stypes} attributes {{x_loc = 0 : i64, y_loc = 2 : i64}} {{
 {alloc}{free}        }}
       }}
     }}
