@@ -734,6 +734,24 @@ def check_attention_fingerprint():
         if isinstance(n, ast.Name) and n.id == local:
             n.id = local + "_renamed"
     check(attention.fingerprint(renamed) in attention.KNOWN, "with a local renamed")
+    check(
+        attention.fingerprint(ast.parse(ast.unparse(fdef)).body[0])
+        == attention.fingerprint(fdef),
+        "the same after unparsing and parsing again",
+    )
+    bare = copy.deepcopy(fdef)
+    for n in ast.walk(bare):
+        for f in ("type_params", "type_comment"):
+            if hasattr(n, f):
+                delattr(n, f)
+    padded = copy.deepcopy(fdef)
+    for n in ast.walk(padded):
+        if isinstance(n, ast.FunctionDef):
+            n.type_params = []
+    check(
+        attention.fingerprint(bare) == attention.fingerprint(padded),
+        "independent of the fields only some Python versions have",
+    )
     changed = copy.deepcopy(fdef)
     for n in ast.walk(changed):
         if isinstance(n, ast.Constant) and n.value == 1.44269504:

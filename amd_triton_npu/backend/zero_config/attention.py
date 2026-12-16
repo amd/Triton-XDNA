@@ -55,13 +55,34 @@ def fingerprint(fdef):
         ):
             del body[0]
     t = Rename().visit(t)
-    dump = ast.dump(t, annotate_fields=False, include_attributes=False)
-    return hashlib.sha256(dump.encode()).hexdigest()[:16]
+    return hashlib.sha256(_canon(t).encode()).hexdigest()[:16]
+
+
+#: fields of AST nodes that some Python versions have and others do not
+_OPTIONAL_FIELDS = {"type_comment", "type_params", "kind"}
+
+
+def _canon(n):
+    """`n` as text that does not depend on the Python version: each node's
+    type and its fields by name, leaving out empty and None ones (which
+    `ast.dump` prints in some versions and not in others) and the fields
+    only some versions have."""
+    if isinstance(n, ast.AST):
+        parts = [type(n).__name__]
+        for f in n._fields:
+            v = getattr(n, f, None)
+            if f in _OPTIONAL_FIELDS or v is None or v == []:
+                continue
+            parts.append(f"{f}={_canon(v)}")
+        return "(" + " ".join(parts) + ")"
+    if isinstance(n, list):
+        return "[" + ",".join(_canon(x) for x in n) + "]"
+    return repr(n)
 
 
 #: the kernels the template computes: the fingerprints of the forward kernel
 #: of Triton's fused-attention tutorial (`_attn_fwd`, its inner loop inlined)
-KNOWN = frozenset({"da40f24b3f82a0a3"})
+KNOWN = frozenset({"77a1ea88b9654673"})
 
 
 def _base(name, assigns, params, seen=()):
