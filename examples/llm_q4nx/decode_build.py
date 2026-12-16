@@ -48,14 +48,12 @@ import registry  # noqa: E402
 # consumes them, and builds only the variants for a split attention.
 KERNEL_OBJECTS = (
     "proj_qmm.o",
-    "rms_residual.o",
     "glu.o",
-    "rope.o",
     "attn_qk.ll",
     "attn_kv.ll",
 )
 
-#: What each engine links beyond those six. Mirrors
+#: What each engine links beyond those. Mirrors
 #: `decode_kernels.ENGINE_KERNELS` in object form: the PLE fork's own `ple.o`,
 #: which the shared engine has no herd for.
 ENGINE_OBJECTS = {

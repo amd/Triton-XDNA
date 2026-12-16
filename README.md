@@ -127,6 +127,29 @@ AIR_TRANSFORM_TILING_SCRIPT=transform_aie2.mlir python matmul_bf16_m64_n64_k64.p
 
 **Note:** The `transform_aie2.mlir` transform dialect IR is specifically designed for the AIE2 architecture. For AIE2P architecture, use `transform_aie2p.mlir` instead.
 
+### Running unmodified Triton kernels (npu2)
+
+A kernel with no schedule of its own -- no `AIR_TRANSFORM_TILING_SCRIPT`, no
+`tl.extra.air`, and not a plain matmul the driver derives a schedule for -- runs
+through the zero-config route on npu2 (`amd_triton_npu/backend/zero_config`).
+The kernel is sliced into its loads, its compute and its stores: the compute
+runs on an NPU template, one Triton program per `air.launch` iteration split
+over a herd of cores, and the loads and stores run on the CPU (triton-cpu).
+Templates cover elementwise kernels, row reductions (also rows wider than a
+core's memory), `tl.dot` accumulations and flash attention. CI runs the
+upstream Triton tutorials vendored under `fuzz/corpus/tutorials/` through it
+unchanged.
+
+A kernel no template takes runs on the CPU as a whole, with a one-time warning
+giving the reason. So does a launch whose tensor arguments share memory: the
+route compiles a kernel's pointers as not aliasing one another. Set
+`AMD_TRITON_NPU_ZERO_CONFIG=0` (or `npu_config.zero_config = False`) to use the
+built-in default schedule instead. On npu1 the built-in default is kept.
+
+`fuzz/` runs the tutorials unmodified and checks each result against the
+kernel on triton-cpu and against a model of the NPU's precision; see
+[fuzz/README.md](fuzz/README.md).
+
 ### Launch runtime: XRT (default) or HSA
 
 By default kernels are dispatched through XRT (xclbin on npu1, ELF on npu2). An alternative HSA via ROCR runtime dispatches Triton-generated kernels through the AIE agent path (`hsa_amd_aie_kernel_dispatch_packet_t`). Select the runtime by passing it to the driver — `NPUDriver("hsa")` or `NPUDriver("xrt")` — or via the `AMD_TRITON_NPU_RUNTIME` environment variable (honored by a bare `NPUDriver()`):
@@ -418,6 +441,7 @@ the artifacts rather than a pass/fail result.
 | `AMD_TRITON_NPU_COMPILE_ONLY` | `1` to compile without dispatching — build on a machine with no NPU |
 | `AMD_TRITON_NPU_OUTPUT_FORMAT` | Force `elf` or `xclbin`; defaults to `elf` on npu2, `xclbin` on npu1 |
 | `AMD_TRITON_NPU_BF16_EMULATION` | `1` to truncate f32 to bf16 before multiply, accumulating in f32 |
+| `AMD_TRITON_NPU_ZERO_CONFIG` | `0` to run kernels with no schedule on the built-in default schedule instead of the zero-config route (npu2) |
 | `AMD_TRITON_NPU_AIR_PROJECT_PATH` | Where intermediate IR and artifacts are written (default `.\air_project`) |
 | `AMD_TRITON_NPU_DEBUG` | `1` for verbose compiler and launcher output |
 

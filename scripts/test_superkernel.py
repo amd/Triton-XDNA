@@ -457,6 +457,23 @@ def spmd(X, Y, NW: tl.constexpr, D: tl.constexpr, T: tl.constexpr, S: tl.constex
 
 
 @triton.jit
+def twice_pid(X, Y, pid, D: tl.constexpr):
+    p = air.herd_id(0)
+    o = (pid * 2 + p) * D
+    x = tl.load(X + o + tl.arange(0, D))
+    tl.store(Y + o + tl.arange(0, D), x * 2)
+
+
+@triton.jit
+def per_program(
+    X, Y, NW: tl.constexpr, D: tl.constexpr, T: tl.constexpr, S: tl.constexpr
+):
+    pid = tl.program_id(0)
+    for wave in range(NW):
+        air.herd(twice_pid, (X, Y, pid, D), 2, S)
+
+
+@triton.jit
 def bc_sink(Y, D: tl.constexpr, T: tl.constexpr):
     p = air.herd_id(0)
     for t in range(D // T):
@@ -1479,6 +1496,47 @@ def run_explicit(name, script, has_npu, proj):
     check(ok, f"{name}: NPU result matches numpy to one ulp")
 
 
+def run_per_program(script, has_npu, proj):
+    """A superkernel that reads tl.program_id, launched on a grid of 2: an
+    air.launch of that grid, the segment given the launch's index, and each
+    program's herd working on its own half."""
+    from triton.backends.amd_triton_npu.config import config_context
+    from triton.backends.amd_triton_npu.driver_scope import driver_scope
+    from triton.backends.amd_triton_npu.superkernel_jit import read
+
+    rng = np.random.default_rng(2)
+    x0 = bf(rng.standard_normal(4 * XD))
+    x = _bfx(x0)
+    y = torch.zeros(4 * XD, dtype=torch.bfloat16)
+    kw = dict(NW=1, D=XD, T=XT, S=script)
+    with driver_scope("npu"), config_context(compile_only=True):
+        c = per_program.warmup(x, y, grid=(2,), **kw)
+    ttir = c.asm["ttsharedir"]
+    ttir = ttir.decode() if isinstance(ttir, bytes) else ttir
+    text = read(ttir, proj, c.metadata.enable_fp_fusion, (2, 1, 1))[0].module_text()
+    launch = re.search(r"air\.launch \((%\w+), %\w+, %\w+\) in \(%\w+=(%\w+),", text)
+    size = launch and re.search(launch[2] + r" = arith\.constant 2 : index", text)
+    check(bool(size), "per_program: a launch of 2")
+    cast = launch and re.search(
+        r"(%\w+) = arith\.index_cast " + launch[1] + " : index to i32", text
+    )
+    check(
+        bool(
+            cast
+            and re.search(r"air\.segment @\w+ +args\([^)]*=" + cast[1] + r"[,)]", text)
+        ),
+        "per_program: the segment takes the launch's index",
+    )
+    if not has_npu:
+        return
+    with driver_scope("npu"):
+        per_program[(2,)](x, y, **kw)
+    got = y.to(torch.float32).numpy()
+    want = bf(2 * x0)
+    ok = bool(np.all(np.abs(got - want) <= np.abs(want) * 2.0**-7 + 1e-6))
+    check(ok, "per_program: each program's herd writes its own half")
+
+
 def module_text(kernel, args, kwargs, proj, stack_size=None):
     """The AIR module the superkernel `kernel` lowers to, as text."""
     from triton.backends.amd_triton_npu.config import config_context
@@ -1707,6 +1765,8 @@ def main():
             for name in EXPLICIT:
                 print(f"{name}:", flush=True)
                 run_explicit(name, direct, has_npu, os.path.join(tmp, name))
+            print("per_program:", flush=True)
+            run_per_program(direct, has_npu, os.path.join(tmp, "per_program"))
             print("late_offset:", flush=True)
             run_late_offset(direct, has_npu, os.path.join(tmp, "late_offset"))
             print("core_put:", flush=True)

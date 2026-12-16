@@ -872,8 +872,8 @@ def _copy_backend_to_triton(backend_src, backend_name):
     if name_conf.exists():
         shutil.copy2(name_conf, dst / "name.conf")
 
-    # Copy include/ and transform_library/ directories
-    for subdir in ["include", "transform_library"]:
+    # Copy include/, transform_library/ and zero_config/ directories
+    for subdir in ["include", "transform_library", "zero_config"]:
         src_subdir = backend_src / subdir
         if src_subdir.exists():
             dst_subdir = dst / subdir

@@ -153,9 +153,8 @@ module attributes {transform.with_named_sequence} {
     //
     // f32 here is not the unsupported case from CLAUDE.md's type table: the
     // multiplies below are still cast to bf16, so this is bf16 products with
-    // f32 accumulation, which is what mlir-air's own rms_residual.cc does
-    // (aie::mac_square into an accfloat accumulator, then one 16-lane f32
-    // aie::reduce_add).
+    // f32 accumulation (an aie::mac_square into an accfloat accumulator, then
+    // one 16-lane f32 aie::reduce_add, in AIE API terms).
 
     %vector_muls = transform.structured.match ops{["arith.mulf"]} in %vh2 : (!transform.any_op) -> !transform.any_op
     %r2 = transform.air.vector_type_cast %vector_muls <{target_element_type = bf16}> : (!transform.any_op) -> !transform.any_op

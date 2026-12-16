@@ -57,6 +57,7 @@ class _NPUConfig:
         self._compile_only = MISSING
         self._transform_tiling_script = MISSING
         self._bf16_emulation = MISSING
+        self._zero_config = MISSING
         self._output_format = MISSING
         self._air_project_path = MISSING
         self._debug = MISSING
@@ -121,6 +122,25 @@ class _NPUConfig:
     @bf16_emulation.setter
     def bf16_emulation(self, value: bool):
         self._bf16_emulation = bool(value)
+
+    # ---- zero_config ----
+
+    @property
+    def zero_config(self) -> bool:
+        """If True (the default), a kernel with no schedule -- no transform
+        script, not a matmul the driver derives one for -- runs through the
+        zero-config route (see ``zero_config``) instead of the built-in
+        default schedule, on npu2 (AIE2P), the route's templates' target.
+
+        Env var fallback: ``AMD_TRITON_NPU_ZERO_CONFIG`` (``"0"`` to disable).
+        """
+        if self._zero_config is not MISSING:
+            return self._zero_config
+        return os.getenv("AMD_TRITON_NPU_ZERO_CONFIG", "1") != "0"
+
+    @zero_config.setter
+    def zero_config(self, value: bool):
+        self._zero_config = bool(value)
 
     # ---- output_format ----
 
@@ -385,6 +405,7 @@ class _NPUConfig:
         self._compile_only = MISSING
         self._transform_tiling_script = MISSING
         self._bf16_emulation = MISSING
+        self._zero_config = MISSING
         self._output_format = MISSING
         self._air_project_path = MISSING
         self._debug = MISSING
@@ -421,6 +442,7 @@ def set_config(**kwargs):
         "debug",
         "transform_tiling_script",
         "bf16_emulation",
+        "zero_config",
         "output_format",
         "air_project_path",
         "target",
