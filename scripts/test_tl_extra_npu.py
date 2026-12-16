@@ -301,7 +301,7 @@ def test_refuses_another_models_kernels():
     from triton.language.extra.npu.fused_decode import _verify_kernels
 
     with tempfile.TemporaryDirectory() as d:
-        objs = [os.path.join(d, n) for n in ("rope.o", "rms_residual.o")]
+        objs = [os.path.join(d, n) for n in ("attn_qk.ll", "attn_kv.ll")]
         for o in objs:
             open(o, "w").close()
 
@@ -323,7 +323,7 @@ def test_refuses_another_models_kernels():
         _verify_kernels(objs, "QWEN3_4B")  # matching: accepted
 
     try:
-        _verify_kernels(["/nonexistent/rope.o"], "QWEN3_4B")
+        _verify_kernels(["/nonexistent/attn_qk.ll"], "QWEN3_4B")
     except ValueError:
         return
     raise AssertionError("a missing object was accepted")

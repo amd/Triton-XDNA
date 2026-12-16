@@ -29,8 +29,8 @@ This is stage one of three, and the staging is deliberate:
 2. the graph moves into Triton: the layer loop, the KV append and the per-token
    instruction patch expressed as Triton IR and lowered triton-shared -> linalg
    -> AIR, rather than assembled with `air.dialects`.
-3. the six hand-written AIE kernels (`proj_qmm`, `attn_qk`, `attn_kv`, `rope`,
-   `glu`, `rms_residual`) stop being Peano-compiled C++ linked into the module.
+3. the hand-written AIE kernels (`proj_qmm`, `attn_qk`, `attn_kv`, `glu`) stop
+   being Peano-compiled C++ linked into the module.
 
 Stage 2's real obstacle is not Triton but the transform scripts: the matmul
 schedule this backend reuses cannot currently absorb even a K loop (it pins
@@ -316,9 +316,9 @@ class DecodeConfig:
             raise DecodeConfigError(
                 "model_type is required: it is the -DMODEL_TYPE the AIE kernels "
                 "were compiled with, and it is what lets `fused_decode` refuse "
-                "another model's objects. rms_residual.o and rope.o differ "
-                "between models while keeping the same filenames, so linking "
-                "the wrong ones is not an error -- it is wrong output."
+                "another model's objects. The attention kernels (attn_qk, attn_kv) "
+                "differ between models while keeping the same filenames, so "
+                "linking the wrong ones is not an error -- it is wrong output."
             )
         if int(context_length) < 1:
             raise DecodeConfigError(
@@ -456,8 +456,8 @@ _OUTPUT_FORMATS = frozenset({"xclbin", "elf", "pdi"})
 def _verify_kernels(kernel_objects, model_type):
     """Refuse another model's AIE objects.
 
-    `rms_residual.o` and `rope.o` are compiled per model and keep the same
-    filenames, so handing this op one model's objects with another's config
+    The attention kernels (`attn_qk`, `attn_kv`) are compiled per model and
+    keep the same filenames, so handing this op one model's objects with another's config
     links, builds, and decodes to garbage -- the silent failure the rest of this
     file exists to remove, and one it would otherwise have kept.
 
@@ -486,7 +486,7 @@ def _verify_kernels(kernel_objects, model_type):
             found = ", ".join(os.path.basename(s).split(".")[2] for s in sorted(stamps))
             raise DecodeConfigError(
                 f"the AIE objects in {directory} were compiled for {found}, not "
-                f"{model_type}. rms_residual.o and rope.o differ between models "
+                f"{model_type}. The attention kernels differ between models "
                 f"and keep the same names, so linking these would build cleanly "
                 f"and decode to garbage. Build this model's kernels first."
             )
@@ -540,9 +540,9 @@ def fused_decode(
             says where to look and the engine says what to look for, and a
             mismatch is refused rather than searched around.
         kernel_objects: the AIE objects to link, built against this model's
-            `-DMODEL_TYPE`. They are model-specific: `rms_residual.o` and
-            `rope.o` differ between models, and linking another model's is not
-            an error, it is wrong output.
+            `-DMODEL_TYPE`. They are model-specific: the attention kernels
+            (`attn_qk`, `attn_kv`) differ between models, and linking another
+            model's is not an error, it is wrong output.
         output_format: ``"xclbin"``, ``"elf"`` or ``"pdi"``.
         name: artifact name. Defaults to the model, the context length and a
             digest of every other field that changes the artifact -- two builds
