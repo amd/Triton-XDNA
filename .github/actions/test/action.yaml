@@ -298,6 +298,15 @@ runs:
         # copy of bfp16 blocks and a decode. No NPU.
         python3 scripts/test_bfp16_storage.py
 
+        # The launch-time specialization of a kernel's integer arguments, the
+        # boundary tiles and K tails of a matmul, the matmul schedule built
+        # for them, and the f16 conversions the cores do as integer
+        # operations. No NPU.
+        python3 scripts/test_specialize_scalars.py
+        python3 scripts/test_boundary.py
+        python3 scripts/test_matmul_schedule.py
+        python3 scripts/test_f16_emulation.py
+
         # The host side of the NPU prefills, as Triton kernels on triton-cpu,
         # against numpy at Gemma4-E2B's shapes. No NPU, no weights.
         ( cd examples/llm_q4nx && python3 test_host_kernels.py )

@@ -170,6 +170,11 @@ class NPUOptions:
     # Block shapes need not be powers of two: that rule is a GPU layout
     # assumption (third_party/triton.patch).
     allow_non_pow2: bool = True
+    # AMD GPU tuning options, as passed by autotune configs written for GPUs.
+    # They are accepted so that such kernels run unchanged, and ignored.
+    matrix_instr_nonkdim: int = 0
+    waves_per_eu: int = 0
+    kpack: int = 1
 
     def __post_init__(self):
         pass

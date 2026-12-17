@@ -129,6 +129,42 @@ func.func @mmi(%a: tensor<64x64xi8>, %b: tensor<64x64xi8>,
 }
 """
 
+# Two contractions, each with its add: a K loop's step and its peeled last
+# step, the second accumulating onto the first.
+TWO_UNFOLDED = """\
+#map = affine_map<(d0, d1) -> (d0, d1)>
+func.func @tail(%a: tensor<64x64xbf16>, %b: tensor<64x64xbf16>,
+                %ta: tensor<64x8xbf16>, %tb: tensor<8x64xbf16>,
+                %acc: tensor<64x64xf32>) -> tensor<64x64xf32> {
+  %c0 = arith.constant 0.0 : f32
+  %e = tensor.empty() : tensor<64x64xf32>
+  %z = linalg.fill ins(%c0 : f32) outs(%e : tensor<64x64xf32>) -> tensor<64x64xf32>
+  %mm = linalg.matmul ins(%a, %b : tensor<64x64xbf16>, tensor<64x64xbf16>) outs(%z : tensor<64x64xf32>) -> tensor<64x64xf32>
+  %r = linalg.generic {indexing_maps = [#map, #map, #map], iterator_types = ["parallel", "parallel"]} ins(%acc, %mm : tensor<64x64xf32>, tensor<64x64xf32>) outs(%acc : tensor<64x64xf32>) {
+  ^bb0(%x: f32, %y: f32, %o: f32):
+    %s = arith.addf %x, %y : f32
+    linalg.yield %s : f32
+  } -> tensor<64x64xf32>
+  %mt = linalg.matmul ins(%ta, %tb : tensor<64x8xbf16>, tensor<8x64xbf16>) outs(%z : tensor<64x64xf32>) -> tensor<64x64xf32>
+  %r2 = linalg.generic {indexing_maps = [#map, #map, #map], iterator_types = ["parallel", "parallel"]} ins(%r, %mt : tensor<64x64xf32>, tensor<64x64xf32>) outs(%r : tensor<64x64xf32>) {
+  ^bb0(%x: f32, %y: f32, %o: f32):
+    %s = arith.addf %x, %y : f32
+    linalg.yield %s : f32
+  } -> tensor<64x64xf32>
+  return %r2 : tensor<64x64xf32>
+}
+"""
+
+TWO_FOLDED = """\
+func.func @tail(%a: tensor<64x64xbf16>, %b: tensor<64x64xbf16>,
+                %ta: tensor<64x8xbf16>, %tb: tensor<8x64xbf16>,
+                %acc: tensor<64x64xf32>) -> tensor<64x64xf32> {
+  %mm = linalg.matmul ins(%a, %b : tensor<64x64xbf16>, tensor<64x64xbf16>) outs(%acc : tensor<64x64xf32>) -> tensor<64x64xf32>
+  %mt = linalg.matmul ins(%ta, %tb : tensor<64x8xbf16>, tensor<8x64xbf16>) outs(%mm : tensor<64x64xf32>) -> tensor<64x64xf32>
+  return %mt : tensor<64x64xf32>
+}
+"""
+
 # A contraction into a destination that is not the additive identity. Folding
 # the add in here would drop %init from the sum.
 NONZERO_DEST = """\
@@ -207,6 +243,12 @@ CASES = [
         INT_UNFOLDED,
         INT_FOLDED,
         "the i8 path keeps a second accumulator",
+    ),
+    (
+        "two contractions fold each",
+        TWO_UNFOLDED,
+        TWO_FOLDED,
+        "a K loop with a peeled last step keeps a second accumulator",
     ),
     (
         "non-zero contraction dest is left alone",

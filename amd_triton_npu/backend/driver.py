@@ -30,6 +30,8 @@ from air.compiler.util import run_transform
 from air.ir import *
 import air.passmanager
 
+from . import boundary, f16, specialize
+
 from .config import npu_config, _VALID_RUNTIMES
 from .codegen import (
     written_pointer_args,
@@ -1448,6 +1450,11 @@ module attributes {transform.with_named_sequence} {
 """
 
 
+#: the K of the MAC (pack size) on AIE2 and AIE2P alike; a K tail's tiles are
+#: zero-padded to a multiple of it
+_PACK_K = 8
+
+
 @functools.lru_cache(maxsize=64)
 def _fold_accumulator_adds(asm_src_text):
     """`asm_src_text` with each contraction's accumulator add folded into its
@@ -1471,13 +1478,18 @@ def _fold_accumulator_adds(asm_src_text):
     return str(module)
 
 
-def _detect_matmul(asm_src_text):
+def _detect_matmul(asm_src_text, k_tail=None):
     """Detect a single plain matmul in the TritonShared IR.
 
-    Returns a dict {m, k, n, in_elem, out_elem} when the module contains
-    exactly one ``linalg.matmul`` and no linalg compute ops other than
-    ``fill`` (fused epilogues are out of scope). Returns None otherwise, in
-    which case the caller keeps the built-in default tiling.
+    Returns a dict {m, k, n, in_elem, out_elem, k_loop, epilogue} when the
+    module contains exactly one ``linalg.matmul`` and, besides ``fill``, only
+    elementwise generics: its epilogue (a scale, an activation, a cast), which
+    the generated schedule runs on the epilogue herd. Returns None otherwise,
+    in which case the caller keeps the built-in default tiling.
+
+    With ``k_tail``, ``boundary.normalize`` has peeled the K loop's last step
+    off into a second contraction, whose K is ``k_tail`` padded to a multiple
+    of the pack size. The schedule maps it like the loop's contraction.
 
     A ``tt.dot`` carrying a live accumulator, as in a K loop, lowers to a
     contraction plus a ``linalg.generic`` add. Detection looks at the module
@@ -1488,10 +1500,26 @@ def _detect_matmul(asm_src_text):
 
     asm_src_text = _fold_accumulator_adds(asm_src_text)
 
-    # Bail if any linalg op other than matmul / fill is present (fusion).
+    # Apart from matmul and fill, only elementwise generics on the result: the
+    # epilogue. A generic that reads a tensor loaded from memory (a bias, a
+    # residual) is not one the schedule maps.
     linalg_ops = set(re.findall(r"linalg\.(\w+)", asm_src_text))
-    if not linalg_ops.issubset({"matmul", "fill"}):
+    extra = linalg_ops - {"matmul", "fill"}
+    if not extra.issubset({"generic", "yield"}):
         return None
+    epilogue = "generic" in extra
+    if epilogue:
+        iterators = re.findall(r"iterator_types\s*=\s*\[([^\]]*)\]", asm_src_text)
+        if not iterators or any("reduction" in it for it in iterators):
+            return None
+        loaded = set(re.findall(r"(%[\w]+) = bufferization\.to_tensor", asm_src_text))
+        loaded |= set(re.findall(r"(%[\w]+): tensor<", asm_src_text))
+        inputs = re.findall(
+            r"linalg\.generic\b.*?\bins\(([^:)]*):", asm_src_text, flags=re.DOTALL
+        )
+        for ins in inputs:
+            if any(v.split("#")[0] in loaded for v in re.findall(r"%[\w#]+", ins)):
+                return None
 
     matmuls = re.findall(
         r"linalg\.matmul\b.*?"
@@ -1500,8 +1528,19 @@ def _detect_matmul(asm_src_text):
         asm_src_text,
         flags=re.DOTALL,
     )
-    if len(matmuls) != 1:
+    if len(matmuls) != (2 if k_tail else 1):
         return None
+    if k_tail:
+        # The tail has the loop's M, N and types; its K is k_tail padded to
+        # the pack size.
+        k_padded = -(-k_tail // _PACK_K) * _PACK_K
+        tail, loop_mm = matmuls[1], matmuls[0]
+        same = (0, 2, 4, 5, 6, 7, 8)  # m, in_elem, n, in_elem2, m2, n2, out_elem
+        if any(tail[i] != loop_mm[i] for i in same) or {
+            int(tail[1]),
+            int(tail[3]),
+        } != {k_padded}:
+            return None
 
     m, k, in_elem, k2, n, in_elem2, m2, n2, out_elem = matmuls[0]
     m, k, n, k2, m2, n2 = int(m), int(k), int(n), int(k2), int(m2), int(n2)
@@ -1511,6 +1550,9 @@ def _detect_matmul(asm_src_text):
     # A kernel K loop carries the accumulator tensor through an scf.for; the
     # shapes above are then one K step.
     k_loop = bool(re.search(r"scf\.for\b[^\n]*iter_args\([^\n]*tensor<", asm_src_text))
+    # A K tail implies a K loop, even when a loop of one step has been folded
+    # away.
+    k_loop = k_loop or bool(k_tail)
     return {
         "m": m,
         "k": k,
@@ -1518,15 +1560,17 @@ def _detect_matmul(asm_src_text):
         "in_elem": in_elem,
         "out_elem": out_elem,
         "k_loop": k_loop,
+        "epilogue": epilogue,
+        "k_tail": k_tail,
     }
 
 
 def _matmul_transform_params(info, npu_version):
     """Derive generate_matmul_transform kwargs from a detected matmul.
 
-    Returns a kwargs dict (l1_m, l1_n, l2_k, pack_sizes, accum_type,
-    contract_input_type, bf16_emulation) or None if the shape/dtype cannot
-    be mapped to a valid schedule.
+    Returns a kwargs dict (l1_m, l1_n, l2_k, l1_k, pack_sizes, accum_type,
+    contract_input_type, bf16_emulation, k_loop, epilogue, k_tail) or None if
+    the shape/dtype cannot be mapped to a valid schedule.
     """
     if info is None:
         return None
@@ -1535,7 +1579,9 @@ def _matmul_transform_params(info, npu_version):
     in_elem, out_elem = info["in_elem"], info["out_elem"]
     if in_elem == "f32":
         accum_type, contract_input_type, bf16_emulation = "f32", "bf16", True
-    elif in_elem == "bf16":
+    elif in_elem in ("bf16", "f16"):
+        # f16 operands reach the contraction as f16 and are converted to bf16
+        # there (f16.emulate_f16).
         accum_type, contract_input_type, bf16_emulation = "f32", None, False
     elif in_elem == "i8":
         # No contract-input cast: the AIEVec lowering recovers signedness from
@@ -1552,12 +1598,12 @@ def _matmul_transform_params(info, npu_version):
     # need to distinguish them.
     if npu_version == "npu2":
         # AIE2P has an 8x8x8 MAC for both bf16 and i8.
-        pack_m, pack_n, pack_k = 8, 8, 8
+        pack_m, pack_n, pack_k = 8, 8, _PACK_K
         cap_m, cap_n = 4, 4
     else:  # npu1 (Phoenix / AIE2, 4x2 array)
         # IsValidAIE2MatMulShapeAndType lists exactly one shape per input type
         # on AIE2: bf16 is 4x8 x 8x4 -> 4x4, i8 is 4x8 x 8x8 -> 4x8.
-        pack_m, pack_k = 4, 8
+        pack_m, pack_k = 4, _PACK_K
         pack_n = 8 if in_elem == "i8" else 4
         cap_m, cap_n = 4, 2
 
@@ -1594,6 +1640,10 @@ def _matmul_transform_params(info, npu_version):
     l1_k = None
     if info.get("k_loop", False):
         l1_k, l2_k = l2_k, k
+    # With a K tail each core step is one K block, so the tail's last, padded
+    # block has the L1 shape of a loop step and can share its channel.
+    if info.get("k_tail"):
+        l1_k = pack_k
 
     return {
         "l1_m": l1_m,
@@ -1605,6 +1655,8 @@ def _matmul_transform_params(info, npu_version):
         "contract_input_type": contract_input_type,
         "bf16_emulation": bf16_emulation,
         "k_loop": info.get("k_loop", False),
+        "epilogue": info.get("epilogue", False),
+        "k_tail": info.get("k_tail"),
     }
 
 
@@ -1691,7 +1743,15 @@ def _get_transform_ir_string(matmul_info=None):
         """
 
 
-def _ttshared_to_air(mod, gridX, gridY, gridZ, actual_sizes=None, matmul_info=None):
+#: specialized module text by (module text, specialized values, grid)
+_specialized_cache = {}
+#: boundary.normalize's result by (specialized module text, grid)
+_boundary_cache = {}
+
+
+def _ttshared_to_air(
+    mod, gridX, gridY, gridZ, actual_sizes=None, matmul_info=None, tile_sizes=None
+):
     # Get Triton-Shared-MLIR as string
     with tempfile.TemporaryDirectory() as tmpdir:
         dst_path = os.path.join(tmpdir, "airinput.mlir")
@@ -1719,6 +1779,8 @@ def _ttshared_to_air(mod, gridX, gridY, gridZ, actual_sizes=None, matmul_info=No
         wrap_params = f"loop-bounds={gridX},{gridY},{gridZ}"
         if actual_sizes:
             wrap_params += f" actual-sizes={actual_sizes}"
+        if tile_sizes:
+            wrap_params += f" tile-sizes={tile_sizes}"
         pipeline = (
             "builtin.module("
             + ",".join(
@@ -1734,6 +1796,10 @@ def _ttshared_to_air(mod, gridX, gridY, gridZ, actual_sizes=None, matmul_info=No
         )
         pm = air.passmanager.PassManager.parse(pipeline, context=air_context)
         pm.run(air_module.operation)
+        # The cores have no f16 arithmetic: f16 conversions become integer
+        # operations.
+        with air_context, Location.unknown():
+            f16.emulate_f16(air_module)
         with open(dst_path, "w") as f:
             f.write(str(air_module))
         _dump_ir_if_needed([dst_path])
@@ -2958,6 +3024,7 @@ def compile_module(
     actual_sizes=None,
     on_cache_resolved=None,
     link_profile="xrt",
+    signature=None,
 ):
     """Lower a kernel and JIT-compile its host launcher shared object.
 
@@ -3021,6 +3088,47 @@ def compile_module(
         asm_src = cu_function
         kernel_name = kernel_metadata[6]  # see pack_metadata in compiler.py
 
+        # Integer arguments that set host-memory offsets, sizes, strides or
+        # loop bounds are compiled in as constants, so that the AIE's
+        # transfers, runtime sequence and loops are static. The kernel
+        # function's parameters are the signature's non-constexpr arguments,
+        # in order.
+        launch_sizes = actual_sizes
+        launch_tiles = None
+        k_tail = None
+        specialized = {}
+        static, computed = specialize.kernel_static_params(asm_src)
+        if signature is not None:
+            params = [i for i, ty in signature.items() if ty != "constexpr"]
+            for k in static:
+                arg = args[params[k]] if k < len(params) else None
+                if type(arg) is int:
+                    specialized[k] = arg
+        if specialized or computed:
+            grid = (gridX, gridY, gridZ)
+            spec_key = (asm_src, tuple(sorted(specialized.items())), grid)
+            if spec_key not in _specialized_cache:
+                spec = specialize.specialize(asm_src, specialized, grid)
+                specialize.check_word_rows(spec)
+                _specialized_cache[spec_key] = spec
+            asm_src = _specialized_cache[spec_key]
+            # Boundary tiles (a shape that is not a multiple of the block) go
+            # to the padding path. The grid may become the grid of tile
+            # coordinates.
+            if launch_sizes is None:
+                bkey = (asm_src, grid)
+                if bkey not in _boundary_cache:
+                    _boundary_cache[bkey] = boundary.normalize(
+                        asm_src, grid, pack_k=_PACK_K
+                    )
+                if _boundary_cache[bkey] is not None:
+                    asm_src, (gridX, gridY, gridZ), sizes, tiles, k_tail = (
+                        _boundary_cache[bkey]
+                    )
+                    if sizes is not None:
+                        launch_sizes = ",".join(str(x) for x in sizes + [1])
+                        launch_tiles = ",".join(str(x) for x in tiles)
+
         # Auto-generate a matmul tiling schedule when the IR is a plain matmul
         # and no user script is supplied. f32 matmul additionally turns on
         # bf16 emulation (no native f32 MAC on AIE). The emulation decision is
@@ -3031,7 +3139,9 @@ def compile_module(
         matmul_params = None
         matmul_dtype = None
         if not user_script:
-            _mm_info = _detect_matmul(asm_src.decode("utf-8", errors="ignore"))
+            _mm_info = _detect_matmul(
+                asm_src.decode("utf-8", errors="ignore"), k_tail=k_tail
+            )
             if _mm_info is not None:
                 matmul_dtype = _mm_info["in_elem"]
             matmul_params = _matmul_transform_params(_mm_info, detect_npu_version())
@@ -3079,7 +3189,8 @@ def compile_module(
             gridX,
             gridY,
             gridZ,
-            actual_sizes=actual_sizes,
+            actual_sizes=launch_sizes,
+            tile_sizes=launch_tiles,
             matmul_info=matmul_params,
         )
         with open(Path(os.path.join(air_proj_path, "asm_air_output.mlir")), "w") as f:
@@ -3250,6 +3361,9 @@ def compile_module(
                     air_proj_path,
                     bf16_emulation=effective_bf16,
                     stack_size=npu_config.core_stack_size,
+                    # A peeled K tail's transfers share the loop's channels
+                    # and buffers, after the loop's.
+                    extra_args=["--fuse-sequential-loops"] if k_tail else None,
                 )
 
                 # Cache format-specific artifacts first, then the .so last.
@@ -3451,6 +3565,7 @@ class NPULauncher(object):
             actual_sizes=actual_sizes,
             on_cache_resolved=_on_cache_resolved,
             link_profile=link_profile,
+            signature=extract_signature_and_constants(src)[1],
         )
 
     def __call__(self, gridX, gridY, gridZ, stream, function, *args):

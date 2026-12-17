@@ -47,7 +47,8 @@ class Lookups(dict):
         return super().__contains__(key)
 
 
-ASM = b"module { tt.func @k() { tt.return } }"
+# launch parses the IR it is given, which is triton-shared output (func, not tt).
+ASM = b"module { func.func @k() { return } }"
 PLACEHOLDER = "KERNEL_NAME_PLACEHOLDER"
 METADATA = (None,) * 6 + ("k",)  # kernel_metadata[6] is the kernel name
 

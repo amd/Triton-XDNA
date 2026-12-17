@@ -54,7 +54,8 @@ transform.named_sequence @epilogue_unpack_to_l2(
 }
 
 // Flatten the tail's vectors to rank 1, then apply the same bf16 casts as the
-// standalone elementwise schedules. Both are limited to the epilogue herd.
+// standalone elementwise schedules, compares and selects included. Both are
+// limited to the epilogue herd.
 transform.named_sequence @epilogue_vectorize(
     %module: !transform.any_op {transform.readonly}) {
   %ep_herd = transform.structured.match ops{["air.herd"]}
@@ -62,7 +63,10 @@ transform.named_sequence @epilogue_vectorize(
       : (!transform.any_op) -> !transform.any_op
   %ep_herd_lin = transform.air.linearize_vectors %ep_herd
       : (!transform.any_op) -> !transform.any_op
-  transform.include @cast_bf16_only_ops failures(propagate) (%ep_herd_lin)
-      : (!transform.any_op) -> ()
+  %ep_cast = transform.foreach_match in %ep_herd_lin
+      @match_bf16_only_op -> @action_cast_to_bf16,
+      @match_cmpf -> @action_cast_cmpf_to_bf16,
+      @match_select -> @action_cast_select_to_bf16
+      : (!transform.any_op) -> !transform.any_op
   transform.yield
 }
