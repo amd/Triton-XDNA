@@ -17,6 +17,8 @@ again from the values. Groups whose largest biased exponent is below 8 are
 all zeros.
 """
 
+import threading
+
 import numpy as np
 import triton
 import triton.language as tl
@@ -30,6 +32,8 @@ LAUNCH = dict(enable_fp_fusion=False, num_cpu_threads=4)
 
 
 _compiled = {}
+# (the driver scope of a compile is the process's: one compile at a time)
+_compile_lock = threading.Lock()
 
 
 def _cpu_avx512():
@@ -69,7 +73,7 @@ def launch(kern, grid, *args, threads=None, **cx):
     key = (kern, tuple(map(_spec, args)), opts["num_cpu_threads"], *cx.items())
     hit = _compiled.get(key)
     if hit is None:
-        with driver_scope("cpu"):
+        with _compile_lock, driver_scope("cpu"):
             ck = kern.warmup(*args, grid=grid, **cx, **opts)
             ck._init_handles()
         # every parameter in order, constexprs too (as jit.run passes
