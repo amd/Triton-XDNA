@@ -2,7 +2,7 @@
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # SPDX-License-Identifier: MIT
 """Checks for the f16 conversions the NPU backend builds from integer
-operations (amd_triton_npu/backend/f16.py) for AIE cores, which have no f16
+operations (amd_triton_npu/backend/bfp16_rewrite.py) for AIE cores, which have no f16
 arithmetic.
 
 The scalar IR each conversion builds is interpreted here over every f16 value
@@ -81,7 +81,7 @@ def build(kind):
     from air.dialects import func as fn
     from air.ir import BF16Type, F16Type, F32Type, FunctionType, InsertionPoint
     from air.ir import Module
-    from triton.backends.amd_triton_npu import f16
+    from triton.backends.amd_triton_npu import bfp16_rewrite
 
     src, dst = {
         "f32>f16": (F32Type, F16Type),
@@ -93,7 +93,9 @@ def build(kind):
         f = fn.FuncOp("conv", FunctionType.get([src.get()], [dst.get()]))
         block = f.add_entry_block()
         with InsertionPoint(block):
-            out = f16._convert_scalar(f16._Ops(), block.arguments[0], kind)
+            out = bfp16_rewrite._convert_scalar(
+                bfp16_rewrite._Ops(), block.arguments[0], kind
+            )
             fn.ReturnOp([out])
     return m, f
 
@@ -258,12 +260,12 @@ module {
 
 def check_partial_tile():
     from air.ir import Context, Location, Module
-    from triton.backends.amd_triton_npu import f16
+    from triton.backends.amd_triton_npu import bfp16_rewrite
 
     print("a tile filled in parts, and a scalar truncf:")
     with Context(), Location.unknown():
         m = Module.parse(HALVES)
-        n = f16.emulate_f16(m)
+        n = bfp16_rewrite.emulate_f16(m)
         text = str(m)
     check("memref<64xf16, 2>" in text, "the tile stays f16")
     check("scf.for" not in text, "no in-place conversion")
@@ -278,12 +280,12 @@ def check_partial_tile():
 
 def check_tile_rewrite():
     from air.ir import Context, Location, Module
-    from triton.backends.amd_triton_npu import f16
+    from triton.backends.amd_triton_npu import bfp16_rewrite
 
     print("an f16 tile read only into a contraction:")
     with Context(), Location.unknown():
         m = Module.parse(TILE)
-        n = f16.emulate_f16(m)
+        n = bfp16_rewrite.emulate_f16(m)
         text = str(m)
     check(n == 1, f"one tile converted ({n})")
     check(
@@ -310,7 +312,7 @@ def check_tile_rewrite():
 def main():
     try:
         import air.ir  # noqa: F401
-        from triton.backends.amd_triton_npu import f16  # noqa: F401
+        from triton.backends.amd_triton_npu import bfp16_rewrite  # noqa: F401
     except ImportError as e:
         print(f"skipped: {e}")
         return 77

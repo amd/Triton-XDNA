@@ -279,7 +279,7 @@ def generate_matmul_transform(
 """
         tail_share_after_hoist = """
         // Likewise the L2 staging buffers, marked k_stage_a / k_stage_b by
-        // boundary._peel_k_tail. The tail's are no larger than the loop's.
+        // driver._peel_k_tail. The tail's are no larger than the loop's.
         %l2_a_allocs = transform.structured.match ops{["memref.alloc"]} attributes{k_stage_a} in %arg1 : (!transform.any_op) -> !transform.any_op
         %l2_a_shared = transform.air.share_alloc %l2_a_allocs : (!transform.any_op) -> !transform.any_op
         %l2_b_allocs = transform.structured.match ops{["memref.alloc"]} attributes{k_stage_b} in %arg1 : (!transform.any_op) -> !transform.any_op

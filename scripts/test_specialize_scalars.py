@@ -2,7 +2,7 @@
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # SPDX-License-Identifier: MIT
 """Checks for the launch-time specialization of a kernel's linalg module
-(amd_triton_npu/backend/specialize.py).
+(`specialize` in amd_triton_npu/backend/codegen.py).
 
 The NPU module is compiled for one launch, and its host-memory transfers,
 runtime sequence and loops are static. The driver compiles in, as constants,
@@ -221,7 +221,7 @@ PREDICATES = ["eq", "ne", "slt", "sle", "sgt", "sge", "ult", "ule", "ugt", "uge"
 SAMPLES = [0, 1, 3, 7, 31, -1, -8, 2147483647, -2147483648]
 
 
-def check_eval_matches_folding(specialize):
+def check_eval_matches_folding(codegen):
     """`_Eval` gives what MLIR's folding gives, for every op above on every
     pair of i32 samples MLIR folds."""
     import air.passmanager
@@ -241,7 +241,7 @@ def check_eval_matches_folding(specialize):
     text = "func.func @k() {\n" + "\n".join(body) + "\n  return\n}"
 
     def uses(m):
-        block = specialize._kernel_func(m).regions[0].blocks[0]
+        block = codegen._kernel_func(m).regions[0].blocks[0]
         return [o.operation for o in block.operations if o.operation.name == "test.use"]
 
     with Context() as ctx:
@@ -250,10 +250,8 @@ def check_eval_matches_folding(specialize):
         got = []
         for use in uses(m):
             try:
-                got.append(
-                    specialize._Eval({}, [specialize.EVAL_BUDGET])(use.operands[0])
-                )
-            except specialize._Unknown:
+                got.append(codegen._Eval({}, [codegen.EVAL_BUDGET])(use.operands[0]))
+            except codegen._Unknown:
                 got.append(None)
         air.passmanager.PassManager.parse(
             "builtin.module(canonicalize)", context=ctx
@@ -295,14 +293,14 @@ def lines_with(text, word):
 
 def main():
     try:
-        from triton.backends.amd_triton_npu import specialize
+        from triton.backends.amd_triton_npu import codegen
     except ImportError as e:
         print(f"skipped: {e}")
         return 77
 
     src = ARGS.encode()
     print("arguments the module needs static:")
-    params, _ = specialize.kernel_static_params(src)
+    params, _ = codegen.kernel_static_params(src)
     check(1 in params, "a loop bound (K)")
     check(2 in params, "a host-memory stride")
     check(3 in params, "a host-memory offset")
@@ -312,7 +310,7 @@ def main():
     check(0 not in params, "the buffer: not")
 
     print("specialized:")
-    out = specialize.specialize(src, {1: 8, 2: 512, 3: 3, 5: 48}, (1, 1, 1)).decode()
+    out = codegen.specialize(src, {1: 8, 2: 512, 3: 3, 5: 48}, (1, 1, 1)).decode()
     loop = lines_with(out, "scf.for")[0]
     cast = lines_with(out, "reinterpret_cast")[0]
     view = lines_with(out, "memref.subview")[0]
@@ -333,9 +331,9 @@ def main():
 
     print("sizes over the grid:")
     src = UNIFORM.encode()
-    params, computed = specialize.kernel_static_params(src)
+    params, computed = codegen.kernel_static_params(src)
     check(computed, "computed sizes are found")
-    out = specialize.specialize(src, {1: 512}, (2, 1, 1)).decode()
+    out = codegen.specialize(src, {1: 512}, (2, 1, 1)).decode()
     cast = lines_with(out, "reinterpret_cast")[0]
     check("sizes: [256, 64]" in cast, f"M=512, 2 programs: 256 rows each: {cast}")
     check(
@@ -343,7 +341,7 @@ def main():
         "the K mask (loop variable) and the wrap (loop-carried offset) fold: "
         "no dynamic size is left",
     )
-    out = specialize.specialize(src, {1: 640}, (3, 1, 1)).decode()
+    out = codegen.specialize(src, {1: 640}, (3, 1, 1)).decode()
     cast = lines_with(out, "reinterpret_cast")[0]
     check(
         "sizes: [256, 64]" not in cast and "sizes: [128, 64]" not in cast,
@@ -354,17 +352,17 @@ def main():
     import time
 
     start = time.time()
-    params, _ = specialize.kernel_static_params(SQUARES.encode())
+    params, _ = codegen.kernel_static_params(SQUARES.encode())
     took = time.time() - start
     check(1 not in params, "not static")
     check(took < 5, f"found in {took:.2f} s, each value visited once")
 
     print("an offset a loop carries from an argument:")
-    params, _ = specialize.kernel_static_params(CARRIED.encode())
+    params, _ = codegen.kernel_static_params(CARRIED.encode())
     check(1 in params, "static")
 
     print("a size uniform at one use and not at another:")
-    out = specialize.specialize(PER_USE.encode(), {}, (1, 1, 1)).decode()
+    out = codegen.specialize(PER_USE.encode(), {}, (1, 1, 1)).decode()
     views = lines_with(out, "memref.subview")
     check(
         len(views) == 2 and "[1]" in views[0] and "[%" in views[1],
@@ -372,14 +370,14 @@ def main():
     )
 
     print("integer arithmetic as MLIR folds it:")
-    check_eval_matches_folding(specialize)
+    check_eval_matches_folding(codegen)
 
     print("values the evaluation does not take:")
     from air.ir import Context, Module
 
     with Context():
         m = Module.parse(SHIFT_AND_RANK_REDUCED)
-        func = specialize._kernel_func(m)
+        func = codegen._kernel_func(m)
         ops = [o for o in func.regions[0].blocks[0].operations]
         shift = next(o for o in ops if o.operation.name == "arith.shli")
         dim = next(o for o in ops if o.operation.name == "memref.dim")
@@ -388,16 +386,16 @@ def main():
             ("a rank-reducing view's size", dim),
         ):
             try:
-                specialize._Eval({}, [specialize.EVAL_BUDGET])(op.result)
+                codegen._Eval({}, [codegen.EVAL_BUDGET])(op.result)
                 check(False, f"{what}: evaluated")
-            except specialize._Unknown:
+            except codegen._Unknown:
                 check(True, f"{what}: unknown, not a crash")
 
     print("program ids of a 2-D grid:")
     with Context():
         m = Module.parse(ARGS)
-        func = specialize._kernel_func(m)
-        env, programs = specialize.grid_programs(func, (2, 3, 1))
+        func = codegen._kernel_func(m)
+        env, programs = codegen.grid_programs(func, (2, 3, 1))
         args = list(func.regions[0].blocks[0].arguments)
         check(
             [env[a] for a in args[-6:-3]] == [2, 3, 1],

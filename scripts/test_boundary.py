@@ -2,7 +2,7 @@
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # SPDX-License-Identifier: MIT
 """Checks for the boundary tiles of a matmul (amd_triton_npu/backend/
-boundary.py), on triton-shared's IR of Triton tutorial 03's matmul_kernel
+driver.py, normalize_boundary), on triton-shared's IR of Triton tutorial 03's matmul_kernel
 (f16, BLOCK 64 x 64 x 64, GROUP_SIZE_M 6; its 1-D grid, % M / % N wrapped
 loads, K mask and masked store as the tutorial writes them).
 
@@ -188,39 +188,39 @@ def run(M, N, K, kernel=None):
     """Specialize `kernel` (TUT03 by default) for an M x K by K x N product
     (contiguous operands) and normalize it: (normalize's result, the
     specialized IR, the grid)."""
-    from triton.backends.amd_triton_npu import boundary, specialize
+    from triton.backends.amd_triton_npu import codegen, driver
 
     grid = (cdiv(M, BLOCK) * cdiv(N, BLOCK), 1, 1)
     args = {3: M, 4: N, 5: K, 6: K, 7: N, 8: N}
-    src = specialize.specialize((kernel or TUT03).encode(), args, grid)
-    return boundary.normalize(src, grid), src, grid
+    src = codegen.specialize((kernel or TUT03).encode(), args, grid)
+    return driver.normalize_boundary(src, grid), src, grid
 
 
 def store_offsets(src, grid):
     """The host offsets the kernel's programs store their tiles at."""
     from air.ir import Context, Module
-    from triton.backends.amd_triton_npu import boundary, specialize
+    from triton.backends.amd_triton_npu import codegen, driver
 
     offsets = []
     with Context():
         m = Module.parse(src.decode())
-        func = specialize._kernel_func(m)
+        func = codegen._kernel_func(m)
         st = next(
             o
-            for o in boundary._walk(func.operation)
+            for o in driver._walk(func.operation)
             if o.name == "bufferization.materialize_in_destination"
         )
-        view = boundary._owner(st.operands[1])
+        view = driver._owner(st.operands[1])
         while view.name != "memref.reinterpret_cast":
-            view = boundary._owner(view.operands[0])
-        grid_env, programs = specialize.grid_programs(func, grid)
-        specialize.each_point(
+            view = driver._owner(view.operands[0])
+        grid_env, programs = codegen.grid_programs(func, grid)
+        codegen.each_point(
             st,
             func.operation,
             grid_env,
             programs,
-            [specialize.EVAL_BUDGET],
-            lambda ev: offsets.append(boundary._ints(ev, view, boundary.OFFSETS)[0]),
+            [codegen.EVAL_BUDGET],
+            lambda ev: offsets.append(driver._ints(ev, view, driver.OFFSETS)[0]),
         )
     return sorted(offsets)
 
@@ -235,7 +235,7 @@ def views(text):
 
 def main():
     try:
-        from triton.backends.amd_triton_npu import boundary  # noqa: F401
+        from triton.backends.amd_triton_npu import driver  # noqa: F401
     except ImportError as e:
         print(f"skipped: {e}")
         return 77
@@ -428,11 +428,11 @@ def main():
             check(False, f"{shape}: raised {type(e).__name__}: {e}")
 
     print("rows the NPU's DMAs cannot address:")
-    from triton.backends.amd_triton_npu import specialize
+    from triton.backends.amd_triton_npu import driver
 
     def word_rows(src):
         try:
-            specialize.check_word_rows(src)
+            driver.check_word_rows(src)
             return None
         except RuntimeError as e:
             return str(e)
@@ -447,9 +447,9 @@ def main():
     )
 
     print("a 1-D kernel:")
-    from triton.backends.amd_triton_npu import boundary
+    from triton.backends.amd_triton_npu import driver
 
-    check(boundary.normalize(VEC.encode(), (2, 1, 1)) is None, "left as it is")
+    check(driver.normalize_boundary(VEC.encode(), (2, 1, 1)) is None, "left as it is")
 
     if failures:
         print(f"{len(failures)} check(s) failed")
