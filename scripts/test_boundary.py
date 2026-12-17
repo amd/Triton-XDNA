@@ -363,6 +363,33 @@ def main():
         f"steps of 64, a tail of 36: {r and r[4]}",
     )
 
+    print("a K tail whose masked loads fill with 1.0 is left as it is:")
+    # The padding is zeros: the 28 masked products of each output would
+    # otherwise drop out of the sum.
+    ones = TUT03.replace(
+        "%cst_0 = arith.constant 0.000000e+00 : f16",
+        "%cst_0 = arith.constant 1.000000e+00 : f16",
+    )
+    check(ones != TUT03, "the variant differs")
+    r, _, _ = run(256, 256, 100, ones)
+    check(r is None, "not normalized")
+
+    print("an i8 matmul with a K tail pads with an integer zero:")
+    i8 = (
+        TUT03.replace("f16", "i8")
+        .replace("f32", "i32")
+        .replace("0.000000e+00", "0")
+        .replace("arith.addf %in, %in_17 fastmath<contract>", "arith.addi %in, %in_17")
+        .replace("arith.truncf %in : i32 to i8", "arith.trunci %in : i32 to i8")
+    )
+    r, _, _ = run(256, 256, 100, i8)
+    text = r[0].decode() if r else ""
+    check(r is not None and r[4] == 36, f"a tail of 36: {r and r[4]}")
+    check(
+        "tensor.pad" in text and "arith.constant 0 : i8" in text,
+        "the tail tiles padded with an i8 zero",
+    )
+
     print("A K loop of one, partial step (K = 40 < 64) is left as it is:")
     r, _, _ = run(256, 256, 40)
     check(r is None, "not normalized")

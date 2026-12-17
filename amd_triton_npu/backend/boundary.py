@@ -862,6 +862,17 @@ def _split_last_block(copy, k, box, pack_k):
     copy.erase()
 
 
+def _fills_zero(fill):
+    """Whether linalg.fill `fill` fills with a constant zero."""
+    c = _owner(fill.operands[0])
+    if c is None or c.name != "arith.constant":
+        return False
+    v = c.attributes["value"]
+    if isinstance(v, (FloatAttr, IntegerAttr)):
+        return v.value == 0
+    return False
+
+
 def _pad_tail(func, pack_k):
     """Make the last contraction of `func`, the peeled K step's, read A and B
     as `tensor.pad` of the in-bounds part of their buffers, and drop the
@@ -881,6 +892,9 @@ def _pad_tail(func, pack_k):
         load = _Load(alloc)
         if len(load.pieces) != 1 or not _Load._at_origin(load.pieces[0][3]):
             raise _Decline("a K tail tile not one box at its origin")
+        # The padding is zeros, so the fills it replaces must be.
+        if not all(_fills_zero(f) for f in load.fills):
+            raise _Decline("a K tail tile filled with other than zero")
         box = MemRefType(load.pieces[0][0].operands[0].type).shape
         if any(n == DYNAMIC for n in box):
             raise _Decline("a K tail of computed extent")
@@ -915,7 +929,14 @@ def _pad_tail(func, pack_k):
             )
             body = pad.regions[0].blocks.append(*[IndexType.get()] * len(box))
             with InsertionPoint(body):
-                zero = arith.ConstantOp(elem, FloatAttr.get(elem, 0.0))
+                zero = arith.ConstantOp(
+                    elem,
+                    (
+                        IntegerAttr.get(elem, 0)
+                        if isinstance(elem, IntegerType)
+                        else FloatAttr.get(elem, 0.0)
+                    ),
+                )
                 tensor.YieldOp(zero.result)
         mm.operands[i] = pad.result
         for f in load.fills:

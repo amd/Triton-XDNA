@@ -104,6 +104,77 @@ func.func @u(%arg0: memref<*xf32>, %arg1: i32,
 """
 
 
+# %arg1 squared 25 times, used only in the cores' arithmetic: each square
+# uses its operand twice.
+SQUARES = (
+    """
+func.func @q(%arg0: memref<*xi32>, %arg1: i32,
+             %nx: i32, %ny: i32, %nz: i32, %px: i32, %py: i32, %pz: i32) {
+  %c0 = arith.constant 0 : index
+  %x0 = arith.addi %arg1, %arg1 : i32
+"""
+    + "".join(f"  %x{i + 1} = arith.muli %x{i}, %x{i} : i32\n" for i in range(25))
+    + """  %v = memref.reinterpret_cast %arg0 to offset: [0], sizes: [1], strides: [1]
+      : memref<*xi32> to memref<1xi32, strided<[1]>>
+  memref.store %x25, %v[%c0] : memref<1xi32, strided<[1]>>
+  return
+}
+"""
+)
+
+# %arg1 starts an offset a loop carries and steps, which sets a host-memory
+# access in the loop.
+CARRIED = """
+func.func @c(%arg0: memref<*xf32>, %arg1: i32,
+             %nx: i32, %ny: i32, %nz: i32, %px: i32, %py: i32, %pz: i32) {
+  %c0 = arith.constant 0 : index
+  %c1 = arith.constant 1 : index
+  %c4 = arith.constant 4 : index
+  %c64 = arith.constant 64 : index
+  %start = arith.index_cast %arg1 : i32 to index
+  %r = scf.for %i = %c0 to %c4 step %c1 iter_args(%o = %start) -> (index) {
+    %v = memref.reinterpret_cast %arg0 to offset: [%o], sizes: [64], strides: [1]
+        : memref<*xf32> to memref<64xf32, strided<[1], offset: ?>>
+    %x = memref.load %v[%c0] : memref<64xf32, strided<[1], offset: ?>>
+    memref.store %x, %v[%c0] : memref<64xf32, strided<[1], offset: ?>>
+    %o2 = arith.addi %o, %c64 : index
+    scf.yield %o2 : index
+  }
+  return
+}
+"""
+
+# %n = i + 1 in an outer loop over i in [0, 2). An inner loop from 4 i to 4
+# runs only at i = 0, where %n sizes a view as 1; after it, %n sizes another
+# view as 1 and then 2.
+PER_USE = """
+func.func @p(%arg0: memref<*xf32>,
+             %nx: i32, %ny: i32, %nz: i32, %px: i32, %py: i32, %pz: i32) {
+  %c0 = arith.constant 0 : index
+  %c1 = arith.constant 1 : index
+  %c2 = arith.constant 2 : index
+  %c4 = arith.constant 4 : index
+  %v = memref.reinterpret_cast %arg0 to offset: [0], sizes: [8], strides: [1]
+      : memref<*xf32> to memref<8xf32, strided<[1]>>
+  scf.for %i = %c0 to %c2 step %c1 {
+    %n = arith.addi %i, %c1 : index
+    %lo = arith.muli %i, %c4 : index
+    scf.for %j = %lo to %c4 step %c1 {
+      %s = memref.subview %v[0] [%n] [1]
+          : memref<8xf32, strided<[1]>> to memref<?xf32, strided<[1]>>
+      %x = memref.load %s[%c0] : memref<?xf32, strided<[1]>>
+      memref.store %x, %s[%c0] : memref<?xf32, strided<[1]>>
+    }
+    %t = memref.subview %v[0] [%n] [1]
+        : memref<8xf32, strided<[1]>> to memref<?xf32, strided<[1]>>
+    %y = memref.load %t[%c0] : memref<?xf32, strided<[1]>>
+    memref.store %y, %t[%c0] : memref<?xf32, strided<[1]>>
+  }
+  return
+}
+"""
+
+
 # A shift by 32 of an i32, which MLIR leaves unfolded (poison), and the size
 # of a rank-reducing subview, whose sizes do not line up with its dims.
 SHIFT_AND_RANK_REDUCED = """
@@ -277,6 +348,27 @@ def main():
     check(
         "sizes: [256, 64]" not in cast and "sizes: [128, 64]" not in cast,
         f"M=640, 3 programs: 256, 256, 128 rows stay computed: {cast}",
+    )
+
+    print("an argument squared 25 times, used only in the cores:")
+    import time
+
+    start = time.time()
+    params, _ = specialize.kernel_static_params(SQUARES.encode())
+    took = time.time() - start
+    check(1 not in params, "not static")
+    check(took < 5, f"found in {took:.2f} s, each value visited once")
+
+    print("an offset a loop carries from an argument:")
+    params, _ = specialize.kernel_static_params(CARRIED.encode())
+    check(1 in params, "static")
+
+    print("a size uniform at one use and not at another:")
+    out = specialize.specialize(PER_USE.encode(), {}, (1, 1, 1)).decode()
+    views = lines_with(out, "memref.subview")
+    check(
+        len(views) == 2 and "[1]" in views[0] and "[%" in views[1],
+        f"1 in the inner loop, still computed after it: {views}",
     )
 
     print("integer arithmetic as MLIR folds it:")

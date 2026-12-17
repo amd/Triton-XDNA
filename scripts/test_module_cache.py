@@ -94,6 +94,21 @@ def test_cache_key():
             "the same IR with another launcher does not reuse its module",
         )
 
+        # Shapes that differ only in their boundary tiles share IR and grid.
+        c300 = drv.compile_module(
+            f"launcher a {PLACEHOLDER}(x)", PLACEHOLDER, actual_sizes="300,64,1"
+        )
+        c310 = drv.compile_module(
+            f"launcher a {PLACEHOLDER}(x)", PLACEHOLDER, actual_sizes="310,64,1"
+        )
+        _, key_300 = launch(c300)
+        drv._global_module_cache[key_300] = "module 300"
+        state, key_310 = launch(c310)
+        check(
+            state == "miss" and key_310 != key_300,
+            "the same IR with other actual sizes does not reuse its module",
+        )
+
         npu_config.core_stack_size = npu_config.core_stack_size * 2
         state, key_s = launch(a)
         check(

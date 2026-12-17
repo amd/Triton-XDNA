@@ -107,15 +107,28 @@ def _is_static_use(use):
 
 def _reaches_static(value):
     """Whether `value` reaches an operand that must be static, directly or
-    through arith ops."""
-    todo = [value]
+    through arith ops and the iteration arguments of scf.for loops."""
+    todo, seen = [value], set()
     while todo:
-        for use in todo.pop().uses:
+        v = todo.pop()
+        if v in seen:
+            continue
+        seen.add(v)
+        for use in v.uses:
             if _is_static_use(use):
                 return True
             owner = use.owner.operation
+            n = use.operand_number
             if owner.name.startswith("arith."):
                 todo.extend(owner.results)
+            elif owner.name == "scf.for" and n >= 3:
+                # An iteration argument's start: the argument and the result.
+                todo.append(owner.regions[0].blocks[0].arguments[n - 2])
+                todo.append(owner.results[n - 3])
+            elif owner.name == "scf.yield" and owner.parent.name == "scf.for":
+                loop = owner.parent
+                todo.append(loop.regions[0].blocks[0].arguments[n + 1])
+                todo.append(loop.results[n])
     return False
 
 
@@ -137,7 +150,7 @@ def static_params(func):
 
 def _computed_uniform_operands(func):
     """The operands in UNIFORM_SEGMENTS / UNIFORM_OPERANDS of `func` that are
-    not constants, with their ops."""
+    not constants, with their ops and operand numbers."""
     out = []
 
     def visit(op):
@@ -147,7 +160,7 @@ def _computed_uniform_operands(func):
                 continue
             if isinstance(v, OpResult) and v.owner.operation.name == "arith.constant":
                 continue
-            out.append((v, op))
+            out.append((v, op, n))
         for region in op.regions:
             for b in region.blocks:
                 for inner in b.operations:
@@ -443,24 +456,22 @@ def fold_uniform(func, grid):
         return 0
     grid_env, programs = grid_programs(func, grid)
     func_op = func.operation
-    folded, tried = {}, set()
-    for v, op in _computed_uniform_operands(func):
-        if v in tried:
-            continue
-        tried.add(v)
+    # A value is uniform at a use, where its values are taken: the same value
+    # can take others at another use (one in a loop some iterations skip).
+    folded = []
+    for v, op, n in _computed_uniform_operands(func):
         try:
             vals = _values(v, op, func_op, grid_env, programs, [EVAL_BUDGET])
         except _Unknown:
             continue
         if len(vals) == 1:
-            folded[v] = vals.pop()
+            folded.append((op, n, v.type, vals.pop()))
 
     with InsertionPoint.at_block_begin(block), Location.unknown():
         from air.dialects import arith
 
-        for v, x in folded.items():
-            c = arith.ConstantOp(v.type, IntegerAttr.get(v.type, x))
-            v.replace_all_uses_with(c.result)
+        for op, n, t, x in folded:
+            op.operands[n] = arith.ConstantOp(t, IntegerAttr.get(t, x)).result
     return len(folded)
 
 
