@@ -1688,15 +1688,16 @@ def _matmul_transform_params(info, npu_version):
     }
 
 
-def _get_transform_ir_string(matmul_info=None):
+def _get_transform_ir_string(matmul_info=None, elementwise_info=None):
     """
     Get the transform IR string for tiling operations.
 
     Priority: (1) a user-supplied script via
     ``npu_config.transform_tiling_script`` / ``AIR_TRANSFORM_TILING_SCRIPT``;
     (2) an auto-generated matmul schedule when ``matmul_info`` (kwargs for
-    ``generate_matmul_transform``) is provided; (3) the built-in default
-    tiling IR string.
+    ``generate_matmul_transform``) is provided; (3) the elementwise schedule
+    when ``elementwise_info`` (from ``_detect_elementwise``) is provided; (4)
+    the built-in default tiling IR string.
 
     If the script uses `transform.include`, the shared transform library
     (transform_library.mlir) is automatically injected.
@@ -1737,26 +1738,17 @@ def _get_transform_ir_string(matmul_info=None):
             pass
         return script
 
+    if elementwise_info is not None:
+        return _inject_transform_library(_elementwise_transform(**elementwise_info))
+
     # Default hardcoded transform IR string
     matmul_tiling_size_l1_m = 32
     matmul_tiling_size_l1_n = 32
     matmul_tiling_size_l1_k = 32
-    elemwise_tiling_size_l1_m = 32
-    elemwise_tiling_size_l1_n = 32
 
     return f"""
         module attributes {{transform.with_named_sequence}} {{
           transform.named_sequence @__transform_main(%arg1: !transform.any_op {{transform.readonly}}) {{
-                %mul = transform.structured.match ops{{["linalg.mul"]}} in %arg1  : (!transform.any_op) -> !transform.any_op
-                %mul_1, %loop = transform.air.linalg_tile %mul [{elemwise_tiling_size_l1_m}, {elemwise_tiling_size_l1_n}]
-                transform.air.linalg_promote %mul_1 <{{"operands_to_promote"=[2], "memory_space"="L1"}}> : (!transform.any_op) -> !transform.any_op
-                transform.air.linalg_promote %mul_1 <{{"operands_to_promote"=[0,1], "memory_space"="L1"}}> : (!transform.any_op) -> !transform.any_op
-
-                %add = transform.structured.match ops{{["linalg.add"]}} in %arg1  : (!transform.any_op) -> !transform.any_op
-                %add_1, %add_loop = transform.air.linalg_tile %add [{elemwise_tiling_size_l1_m}, {elemwise_tiling_size_l1_n}]
-                transform.air.linalg_promote %add_1 <{{"operands_to_promote"=[2], "memory_space"="L1"}}> : (!transform.any_op) -> !transform.any_op
-                transform.air.linalg_promote %add_1 <{{"operands_to_promote"=[0,1], "memory_space"="L1"}}> : (!transform.any_op) -> !transform.any_op
-
                 %matmul = transform.structured.match ops{{["linalg.matmul"]}} in %arg1  : (!transform.any_op) -> !transform.any_op
                 %fill = transform.structured.match ops{{["linalg.fill"]}} in %arg1  : (!transform.any_op) -> !transform.any_op
                 %matmul_1, %matmul_loop = transform.air.linalg_tile %matmul [{matmul_tiling_size_l1_m}, {matmul_tiling_size_l1_n}]
@@ -1769,6 +1761,79 @@ def _get_transform_ir_string(matmul_info=None):
           }}
         }}
         """
+
+
+def _detect_elementwise(module):
+    """The schedule parameters of a kernel whose only linalg op is one
+    elementwise op (upstream's linalg-specialize-generic-ops recognizes it), or
+    None: {"types": the element types of its operands, "npu_version"}."""
+    probe = Module.parse(str(module), context=module.context)
+    air.passmanager.PassManager.parse(
+        "builtin.module(func.func(linalg-specialize-generic-ops))",
+        context=module.context,
+    ).run(probe.operation)
+    ops = [
+        o
+        for o in _walk(probe.operation)
+        if o.name.startswith("linalg.") and o.name != "linalg.yield"
+    ]
+    if len(ops) != 1 or ops[0].name != "linalg.elementwise":
+        return None
+    types = [str(ShapedType(x.type).element_type) for x in ops[0].operands]
+    if not set(types) <= {"f32", "bf16", "f16"}:
+        return None
+    return {"types": types, "npu_version": detect_npu_version()}
+
+
+def _elementwise_transform(types, npu_version):
+    """The schedule of one elementwise generic with operands of element types
+    `types` (inputs, then the output): the op flattened and split over the
+    array's columns, each core's part padded into its memory, then
+    vectorized. f16 arithmetic has been rewritten to f32 by then."""
+    n = len(types)
+    pads = ", ".join(f"0.0 : {t}" for t in types)
+    dims = ", ".join(str(i) for i in range(n))
+    promote = "".join(
+        f"""
+    %p{i} = transform.get_producer_of_operand %padded[{i}]
+        : (!transform.any_op) -> (!transform.any_op)
+    %b{i}, %n{i} = transform.structured.bufferize_to_allocation %p{i}
+        <{{memory_space = 2, bufferize_destination_only, emit_dealloc}}> : !transform.any_op"""
+        for i in range(n)
+    )
+    aie2p = npu_version != "npu1"
+    # bf16 runs 32 lanes on AIE2P; f32 (and f16, computed in f32) 16.
+    lanes = 32 if aie2p and set(types) == {"bf16"} else 16
+    return f"""
+module attributes {{transform.with_named_sequence}} {{
+  transform.named_sequence @__transform_main(
+      %arg1: !transform.any_op {{transform.readonly}}) {{
+    transform.include @flatten_tile_forall{"_aie2p" if aie2p else ""} failures(propagate)
+        (%arg1) : (!transform.any_op) -> ()
+    transform.include @canonicalize_with_cse failures(propagate)
+        (%arg1) : (!transform.any_op) -> ()
+    %op = transform.structured.match ops{{["linalg.generic"]}} in %arg1
+        : (!transform.any_op) -> !transform.any_op
+    %padded, %pad, %copy = transform.structured.pad %op <{{padding_values=[{pads}],
+        padding_dimensions=[{dims}], nofold_flags=[{", ".join("1" * n)}],
+        copy_back_op="linalg.copy"}}>
+        : (!transform.any_op) -> (!transform.any_op, !transform.any_op, !transform.any_op)
+    %pad_dps = transform.structured.rewrite_in_destination_passing_style %pad
+        : (!transform.any_op) -> !transform.any_op{promote}
+    transform.include @canonicalize_with_cse failures(propagate)
+        (%arg1) : (!transform.any_op) -> ()
+    transform.include @one_shot_bufferize failures(propagate)
+        (%arg1) : (!transform.any_op) -> ()
+    transform.include @post_bufferize_cleanup failures(propagate)
+        (%arg1) : (!transform.any_op) -> ()
+    transform.include @vectorize_generics_at_{lanes} failures(propagate)
+        (%arg1) : (!transform.any_op) -> ()
+    %vh = transform.include @air_herd_mapping_and_vectorize
+        failures(propagate) (%arg1) : (!transform.any_op) -> !transform.any_op
+    transform.yield
+  }}
+}}
+"""
 
 
 #: A kernel argument's view: its element type, constant offset if any, and
@@ -1808,8 +1873,8 @@ def check_word_rows(asm_src):
 
 # -- boundary tiles: the form the NPU's padding path takes ----------------------
 #
-# Rewrite the boundary tiles of a specialized matmul kernel into the form
-# the NPU's padding path takes.
+# Rewrite the boundary tiles of a specialized matmul or elementwise kernel
+# into the form the NPU's padding path takes.
 #
 # A Triton kernel whose shape is not a multiple of its block loads a boundary
 # tile through a mask or a wrapped index (`offs % M`), and stores only the part
@@ -1819,8 +1884,9 @@ def check_word_rows(asm_src):
 # `normalize_boundary` rewrites the output of `codegen.specialize` so that
 #
 # 1. the program ids are the tile coordinates: a 1-D grid that the kernel maps
-#    to output tiles (for example in grouped order) becomes the 2-D grid of
-#    their coordinates. Programs are independent, so renumbering them is safe;
+#    to 2-D output tiles (for example in grouped order) becomes the 2-D grid
+#    of their coordinates. Programs are independent, so renumbering them is
+#    safe. A 1-D output keeps its grid;
 # 2. masked or wrapped loads load the whole tile, when the elements that
 #    change only reach output elements the kernel does not store;
 # 3. the output tile is stored whole, and the matrix's extents are returned as
@@ -2077,13 +2143,12 @@ def _stored_tile(func):
 
 
 def _is_identity_elementwise(op):
-    if any(
-        str(t) != "#linalg.iterator_type<parallel>"
-        for t in op.attributes["iterator_types"]
-    ):
+    kinds = [str(t) for t in op.attributes["iterator_types"]]
+    if any(t != "#linalg.iterator_type<parallel>" for t in kinds):
         return False
+    ds = ",".join(f"d{i}" for i in range(len(kinds)))
     return all(
-        str(m).replace(" ", "") in ("affine_map<(d0,d1)->(d0,d1)>",)
+        str(m).replace(" ", "") == f"affine_map<({ds})->({ds})>"
         for m in op.attributes["indexing_maps"]
     )
 
@@ -2094,7 +2159,7 @@ def _tiles(tile):
     output tile it is indexed with (None for a reduction)."""
     found = {}
     seen = set()
-    todo = [(tile, (0, 1))]
+    todo = [(tile, tuple(range(len(RankedTensorType(tile.type).shape))))]
     while todo:
         v, dims = todo.pop()
         if (v, dims) in seen:
@@ -2226,7 +2291,7 @@ class _Load:
             if p is self.first:
                 continue
             sizes = self._sizes(ev, p)
-            offs = _ints(ev, p[3], OFFSETS) if p[3] is not None else [0, 0]
+            offs = _ints(ev, p[3], OFFSETS) if p[3] is not None else [0] * len(sizes)
             if not any(z == 0 or o >= l for z, o, l in zip(sizes, offs, live)):
                 raise _Decline("a tile whose other pieces reach stored elements")
 
@@ -2298,7 +2363,7 @@ def _stores(func, grid, st, part, view):
         e = [0, 0, 0]
         e[l] = 1
         step = stored[tuple(e)][1] - base
-        ds = [d for d in range(2) if step == tile[d] * strides[d]]
+        ds = [d for d in range(len(tile)) if step == tile[d] * strides[d]]
         if len(ds) != 1 or ds[0] in dim_of.values():
             raise _Decline("a store offset that is not the tile coordinates")
         dim_of[l] = ds[0]
@@ -2338,7 +2403,10 @@ def normalize_boundary(asm_src, grid, pack_k=8):
             if not whole:
                 whole = _mixed(part, *SIZES) == list(RankedTensorType(tile.type).shape)
             if not whole:
-                new_grid = _tile_grid(func, grid, pm, m)
+                if len(RankedTensorType(tile.type).shape) == 1 and grid[1:] == (1, 1):
+                    new_grid = tuple(grid)
+                else:
+                    new_grid = _tile_grid(func, grid, pm, m)
                 func = _kernel_func(m)
                 st, part, dest, view = _store(func)
                 actual, tile = _normalize_tiles(func, new_grid, st, part, dest, view)
@@ -2408,6 +2476,8 @@ def _peel_k_tail(m, func, grid, pm, pack_k):
     from air.dialects import arith
 
     loads = _tiles(_stored_tile(func))
+    if all(None not in dims for dims in loads.values()):
+        return None  # no reduction
     if any(tuple(dims) not in L2_MARKS for dims in loads.values()):
         raise _Decline("a tile that is not a matmul's A or B")
     loops = [
@@ -2735,7 +2805,7 @@ def _normalize_tiles(func, grid, st, part, dest, view):
     # The matrix's extent along each tile dim; every program stores the part
     # of its tile inside it.
     extent = []
-    for d in range(2):
+    for d in range(len(tile)):
         extent.append(
             max(key[d] * tile[d] + ext[d] for key, (ext, _) in stored.items())
         )
@@ -2748,17 +2818,20 @@ def _normalize_tiles(func, grid, st, part, dest, view):
     grid_env, programs = grid_programs(func, grid)
     pids = list(func.regions[0].blocks[0].arguments)[-3:]
     loads = [(_Load(alloc), dims) for alloc, dims in _tiles(part.operands[0]).items()]
-    # The padding path takes A as the first argument, padded along its rows,
-    # and B as the second, padded along its columns.
-    for load, dims in loads:
-        want = {(0, None): 0, (None, 1): 1}.get(tuple(dims))
-        if want is None:
-            raise _Decline(f"a tile buffer indexed along {dims}, not A's or B's")
-        for p in load.pieces:
-            if p[2].operands[0] != args_of(func)[want]:
-                raise _Decline("A or B not read from the first two arguments")
-    if len(loads) != 2 or {tuple(d) for _, d in loads} != {(0, None), (None, 1)}:
-        raise _Decline("not one A and one B tile")
+    whole = tuple(range(len(tile)))
+    if not all(tuple(dims) == whole for _, dims in loads):
+        # A contraction: A, padded along its rows, must be the first argument
+        # and B, padded along its columns, the second, as the padding path
+        # assumes where their offsets do not say.
+        for load, dims in loads:
+            want = {(0, None): 0, (None, 1): 1}.get(tuple(dims))
+            if want is None:
+                raise _Decline(f"a tile buffer indexed along {dims}, not A's or B's")
+            for p in load.pieces:
+                if p[2].operands[0] != args_of(func)[want]:
+                    raise _Decline("A or B not read from the first two arguments")
+        if len(loads) != 2 or {tuple(d) for _, d in loads} != {(0, None), (None, 1)}:
+            raise _Decline("not one A and one B tile")
     for load, dims in loads:
 
         def visit(ev, load=load, dims=dims):
@@ -2780,8 +2853,9 @@ def _normalize_tiles(func, grid, st, part, dest, view):
         load.rewrite(dims)
     _set_sizes(part, SIZES, tile)
     _set_sizes(dest, SIZES, tile)
-    # 0: a dim without a boundary
-    return [e if e != g * t else 0 for e, g, t in zip(extent, grid, tile)], tile
+    # 0: a dim without a boundary. A 1-D tile is padded as an M x 1 one.
+    actual = [e if e != g * t else 0 for e, g, t in zip(extent, grid, tile)]
+    return actual + [0] * (2 - len(actual)), list(tile) + [1] * (2 - len(tile))
 
 
 #: specialized module text by (module text, specialized values, grid)
@@ -2813,7 +2887,22 @@ def _ttshared_to_air(
         pm = air.passmanager.PassManager.parse(pipeline, context=air_context)
         pm.run(air_module.operation)
         # MLIR-AIR compilation step 2: tiling the launch body
-        transform_ir_string = _get_transform_ir_string(matmul_info=matmul_info)
+        elementwise_info = None
+        if matmul_info is None and not npu_config.transform_tiling_script:
+            elementwise_info = _detect_elementwise(air_module)
+            if elementwise_info and "f16" in elementwise_info["types"]:
+                # The cores have no f16 arithmetic: compute in f32, between
+                # conversions emulate_f16 rewrites. f32's 24-bit significand
+                # is at least twice f16's 11 bits plus two, so +, -, *, /
+                # rounded to f32 and then to f16 round as f16 arithmetic does.
+                air.passmanager.PassManager.parse(
+                    "builtin.module(func.func(arith-emulate-unsupported-floats"
+                    "{source-types=f16 target-type=f32}))",
+                    context=air_context,
+                ).run(air_module.operation)
+        transform_ir_string = _get_transform_ir_string(
+            matmul_info=matmul_info, elementwise_info=elementwise_info
+        )
         transform_ir = Module.parse(transform_ir_string, context=air_context)
         run_transform(transform_ir, air_module)
         # MLIR-AIR compilation step 3: converting to AIR
@@ -4843,7 +4932,9 @@ class NPUDriver(DriverBase):
     def get_active_torch_device(self):
         import torch
 
-        return torch.device("npu")
+        # Kernels take host tensors: the launcher hands their memory to XRT.
+        # torch has no "npu" device.
+        return torch.device("cpu")
 
     def assemble_tensormap_to_arg(self, tensormaps_info, args):
         return args

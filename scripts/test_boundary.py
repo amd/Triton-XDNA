@@ -446,10 +446,21 @@ def main():
         f"f16 rows of 77 elements: {err}",
     )
 
-    print("a 1-D kernel:")
+    print("a 1-D kernel (n = 100, blocks of 64):")
     from triton.backends.amd_triton_npu import driver
 
-    check(driver.normalize_boundary(VEC.encode(), (2, 1, 1)) is None, "left as it is")
+    out = driver.normalize_boundary(VEC.encode(), (2, 1, 1))
+    check(out is not None, "normalized")
+    if out is not None:
+        src, grid, actual, tile, k_tail = out
+        src = src.decode()
+        check(grid == (2, 1, 1), f"the grid stays: {grid}")
+        check(
+            (actual, tile) == ([100, 0], [64, 1]),
+            f"as 100 x 1 in 64 x 1 tiles: {actual} {tile}",
+        )
+        check(k_tail is None, "no K tail")
+        check("memref.subview" not in src, "the load and the store take whole blocks")
 
     if failures:
         print(f"{len(failures)} check(s) failed")
