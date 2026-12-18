@@ -44,6 +44,7 @@ DEFAULT_SKIPPED_EXAMPLES = {
     # Same, except that its decode is built on first use, not by
     # `make compile-decode`.
     "hy_memory_30b_a3b_q4nx",
+    "lfm2_1_2b_q4nx",
     # Needs ROCm PyTorch, a 26 GB checkpoint and its own setup
     # (qwen3_omni/README.md); CI runs it in its own nightly step.
     "qwen3_omni",
