@@ -12,8 +12,8 @@ import numpy as np
 
 from q4_blocks import _blocks, _cat, _rows, bf, pack_blocks
 
-from .geom import D, DK, DQ, GLU_HALF, I2P, INTER, J2P, LM_ROWS, LMR
-from .spec import S
+from .geom import CD, CI2, CONV, D, DK, DQ, GLU_HALF, I2P, INTER, J2P, LM_ROWS, LMR
+from .spec import S, W
 
 GROUP = 32  # the Q4 groups' columns
 
@@ -27,7 +27,13 @@ DIMS = dict(
     up=(INTER, D),
     gate=(INTER, D),
     down=(D, INTER),
+    cin=(3 * CD, D),
 )
+
+
+def m_is_attn(L):
+    """Whether layer L of a model with ShortConv layers is an attention one."""
+    return W.is_attn_layer(L)
 
 
 def phase_mats(m, L):
@@ -49,7 +55,10 @@ def phase_mats(m, L):
             return _from_q4_0(*m.proj_raw(L, nm))
         return m.q4nx(f"model.layers.{L}.{t}.weight", rows, cols)
 
-    qkv = _cat(q4("q"), q4("k"), q4("v"))
+    if CONV and not m_is_attn(L):
+        qkv = q4("cin")
+    else:
+        qkv = _cat(q4("q"), q4("k"), q4("v"))
     up, gate = q4("up"), q4("gate")
     n = INTER // GLU_HALF
     il = tuple(
@@ -68,6 +77,8 @@ def phase_mats(m, L):
 def pack_wave(mats, arm):
     """A wave's weight slab: [stream][phase][fill]."""
     rounds = [LMR] if arm == 0 else list(I2P)
+    if CONV and arm == 2:
+        rounds[0] = CI2
     blocks = [_blocks(mats[p], rounds[p] * 16, J2P[p] * 2) for p in range(len(mats))]
     chunks = []
     for x in range(4):

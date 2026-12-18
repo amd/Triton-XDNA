@@ -67,6 +67,8 @@ def gemm_shapes(desc):
         (e.d, e.inter, 0, 1),
         (e.inter, e.d, 0, 1),
     ]
+    if e.family == "lfm2":  # a ShortConv layer's in-projection
+        shapes.append((e.d, 3 * e.d, 0, 1))
     shapes += [(e.d, n1 - n0, 0, int(not e.tied)) for n0, n1 in D.n_split(e.vocab)]
     return list(dict.fromkeys(shapes))
 

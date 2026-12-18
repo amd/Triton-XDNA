@@ -496,3 +496,24 @@ def kv_block_1x8(vb, pc, yb, l, ct, zb, NCH: tl.constexpr):
     for ch in range(NCH):
         a = mul_bf_f32(ct + (ch // NCH) * 32, tl.load(yb + ch * 32 + r32))
         kv_chunk_mm(vb, yb, tl.reshape(a, [4, 8]), p0, p1, ch, NCH)
+
+
+@triton.jit
+def shortconv(y, hn, r, s2, s1, t0, t1, t2, N: tl.constexpr):
+    """LFM2's ShortConv between its projections. r: the in-projection's
+    [b | c | x], N each. h = b x is the signal the convolution reads at this
+    position (to hn, the state the host keeps); s2 and s1 are h of the two
+    positions before, t0..t2 the taps, oldest position first:
+    y = c (s2 t0 + s1 t1 + h t2). Products of bf16, summed in f32."""
+    k = tl.arange(0, 32)
+    for i in range(N // 32):
+        o = i * 32 + k
+        h = (tl.load(r + o).to(tl.float32) * tl.load(r + 2 * N + o).to(tl.float32)).to(
+            tl.bfloat16
+        )
+        tl.store(hn + o, h)
+        a = tl.load(s2 + o).to(tl.float32) * tl.load(t0 + o).to(tl.float32)
+        a += tl.load(s1 + o).to(tl.float32) * tl.load(t1 + o).to(tl.float32)
+        a += h.to(tl.float32) * tl.load(t2 + o).to(tl.float32)
+        c = tl.load(r + N + o).to(tl.float32)
+        tl.store(y + o, (a.to(tl.bfloat16).to(tl.float32) * c).to(tl.bfloat16))

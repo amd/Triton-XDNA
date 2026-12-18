@@ -54,16 +54,25 @@ NORMS = S["norms"]  # a layer's norms: 2, or Gemma's sandwich of 4
 GLU_HALF = S["glu_half"]  # up/gate rows a glu slice takes of each
 GLU_SLICES = I2P[2] // (2 * GLU_HALF // 512)
 
-# Per [phase][arm] (arm 0 an LM-head wave, 1 a layer, 2 a sliding layer):
-# rounds with weights, blocks of a round.
-NARM = 3 if SWA else 2
-I2A = tl.constexpr(
-    tuple(
-        (LMR if p == 0 else 0) if a == 0 else I2P[p]
-        for p in range(4)
-        for a in range(NARM)
-    )
-)
+# ShortConv layers (LFM2), arm 2: their first phase is the in-projection's
+# [b | c | x], CD each, in place of QKV
+CONV = bool(S.get("conv"))
+CD = W.CONV_DIM if CONV else 0
+CI2 = 3 * CD // 512  # the in-projection's rounds
+assert not (CONV and SWA)
+
+
+def _rounds(p, a):
+    """Rounds of phase p in a wave of arm a."""
+    if a == 0:
+        return LMR if p == 0 else 0
+    return CI2 if CONV and a == 2 and p == 0 else I2P[p]
+
+
+# Per [phase][arm] (arm 0 an LM-head wave, 1 a layer, 2 a sliding layer or a
+# ShortConv one): rounds with weights, blocks of a round.
+NARM = 3 if SWA or CONV else 2
+I2A = tl.constexpr(tuple(_rounds(p, a) for p in range(4) for a in range(NARM)))
 NBA = tl.constexpr(
     tuple(
         (2 * KB if p == 0 else 0) if a == 0 else 2 * J2P[p]
@@ -82,8 +91,11 @@ NBMAX = max(NBA.value)  # column blocks of the widest phase
 # all of them where they fit in L1; past NBC (Qwen2.5-7B's down), a block's
 # x is prepared every round, into 2 slots of its own.
 NBC = min(NBMAX, 64)
-NR = sum(I2P)  # rounds of a decode wave
+# the relays' bounds, of the longest wave: a ShortConv layer's where there are
+I0 = max(I2P[0], CI2)
+NR = I0 + sum(I2P[1:])  # rounds of a decode wave
 # x landings of a decode wave, 512 at a time
-NX = I2P[0] * KB + I2P[1] * DQ // 512 + I2P[2] * KB + I2P[3] * INTER // 512
-NFILL = sum(I2P[p] * 2 * J2P[p] for p in range(4))  # fills of a weight stream
+NX = I0 * KB + I2P[1] * DQ // 512 + I2P[2] * KB + I2P[3] * INTER // 512
+# fills of a weight stream
+NFILL = I0 * 2 * J2P[0] + sum(I2P[p] * 2 * J2P[p] for p in range(1, 4))
 assert KVPC in (1, 2) and NQG in (1, 2)
