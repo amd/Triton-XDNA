@@ -34,6 +34,8 @@ Usage:
     )
 """
 
+from typing import Optional
+
 
 def generate_matmul_transform(
     l1_m: int = 64,
@@ -46,6 +48,7 @@ def generate_matmul_transform(
     bf16_emulation: bool = False,
     k_loop: bool = False,
     epilogue: bool = False,
+    k_tail: Optional[int] = None,
 ) -> str:
     """Generate a matmul transform dialect MLIR script.
 
@@ -97,6 +100,13 @@ def generate_matmul_transform(
             tensor (a bias, a residual) is not supported, since that tensor
             would need its own path from DDR into the core tiles.
 
+        k_tail: K extent of the kernel K loop's last step, peeled off into a
+            second contraction when K is not a multiple of the step. Its
+            operands are the in-bounds part, zero-padded to a multiple of the
+            pack size (by its packs). It accumulates onto the loop's result
+            and is packed, tiled and mapped like the loop's contraction, with
+            its own K tiling. Requires k_loop.
+
     Returns:
         Complete MLIR module string with transform.with_named_sequence.
     """
@@ -135,6 +145,149 @@ def generate_matmul_transform(
 
         {lhs_pack}, %4 = transform.structured.fuse_into_containing_op %fused_lhs_l1_pack into %inner_k_loop : (!transform.any_op, !transform.any_op) -> (!transform.any_op, !transform.any_op)
         {rhs_pack}, %5 = transform.structured.fuse_into_containing_op %fused_rhs_l1_pack into %inner_k_loop : (!transform.any_op, !transform.any_op) -> (!transform.any_op, !transform.any_op)
+"""
+
+    # The peeled last K step (k_tail): packed and tiled like the loop's
+    # contraction. A partial last block is peeled so that every pack reads a
+    # static part of the tile.
+    tail_split, tail_pack, tail_k_tiling, tail_forall, tail_l1 = "", "", "", "", ""
+    tail_share, tail_share_after_hoist = "", ""
+    if k_tail:
+        if not k_loop:
+            raise ValueError("k_tail needs k_loop")
+        tail_kb = -(-k_tail // pack_k)
+        # whether the last block is partly past the matrix, and padded
+        tail_partial = k_tail % pack_k != 0
+        tail_l1_kb = min(packed_k_tile_l1, tail_kb)
+        tail_split = """        %matmul_to_pack, %matmul_tail = transform.split_handle %matmul_all : (!transform.any_op) -> (!transform.any_op, !transform.any_op)
+"""
+        tail_pack = f"""
+        // Pack the tail like the loop. Its accumulator pack folds with the
+        // loop's unpack, and the zero padding of A and B folds into their
+        // packs.
+        %packed_t = transform.structured.pack %matmul_tail packed_sizes = [{pack_m}, {pack_n}, {pack_k}]
+          : (!transform.any_op) -> (!transform.any_op)
+        %pack_producer_a_t = transform.get_producer_of_operand %packed_t[0]
+          : (!transform.any_op) -> (!transform.any_op)
+        %packed_a_t, %pack_a_t, %empty_unpack_a_t =
+          transform.structured.pack_transpose %pack_producer_a_t with_compute_op(%packed_t)
+          outer_perm = [1, 0] : (!transform.any_op, !transform.any_op)
+          -> (!transform.any_op, !transform.any_op, !transform.any_op)
+        %pack_producer_b_t = transform.get_producer_of_operand %packed_a_t[1]
+          : (!transform.any_op) -> (!transform.any_op)
+        %packed_b_t, %pack_b_t, %empty_unpack_b_t =
+          transform.structured.pack_transpose %pack_producer_b_t with_compute_op(%packed_a_t)
+          outer_perm = [1, 0] inner_perm = [1, 0] : (!transform.any_op, !transform.any_op)
+          -> (!transform.any_op, !transform.any_op, !transform.any_op)
+        %unpack_t = transform.get_consumers_of_result %packed_b_t[0]
+          : (!transform.any_op) -> (!transform.any_op)
+        %packed_c_t, %pack_c_t, %unpack_c_t =
+          transform.structured.pack_transpose %unpack_t with_compute_op(%packed_b_t)
+          outer_perm = [1, 0] : (!transform.any_op, !transform.any_op)
+          -> (!transform.any_op, !transform.any_op, !transform.any_op)
+        transform.annotate %packed_c_t "packed_matmul_tail" : !transform.any_op
+        %func_tail_pack = transform.structured.match ops{{["func.func"]}} in %arg1 : (!transform.any_op) -> !transform.any_op
+        transform.apply_patterns to %func_tail_pack {{
+            transform.apply_patterns.tensor.fold_into_pack_and_unpack
+            transform.apply_patterns.canonicalization
+        }} : !transform.any_op
+"""
+        tail_k_tiling = f"""
+        // Tile the tail's K into its whole blocks and its last block (peeled,
+        // so that the packs read a static part of the tile), then into L1
+        // steps of {tail_l1_kb} block(s), as the loop's.
+        %tail_mm = transform.structured.match ops{{["linalg.generic"]}} attributes{{packed_matmul_tail}} in %arg1 : (!transform.any_op) -> !transform.any_op
+        // The padding made new pack ops: take them from the operands.
+        %tail_pack_a = transform.get_producer_of_operand %tail_mm[0] : (!transform.any_op) -> (!transform.any_op)
+        %tail_pack_b = transform.get_producer_of_operand %tail_mm[1] : (!transform.any_op) -> (!transform.any_op)
+        %tiled_reduction_t, %outer_for_loop_t =
+          transform.structured.tile_using_for %tail_mm tile_sizes [0, 0, {max(tail_kb - 1, 1) if tail_partial else tail_kb}]
+          : (!transform.any_op) -> (!transform.any_op, !transform.any_op)
+        %fused_a_t, %fa_t = transform.structured.fuse_into_containing_op %tail_pack_a into %outer_for_loop_t : (!transform.any_op, !transform.any_op) -> (!transform.any_op, !transform.any_op)
+        %fused_b_t, %fb_t = transform.structured.fuse_into_containing_op %tail_pack_b into %outer_for_loop_t : (!transform.any_op, !transform.any_op) -> (!transform.any_op, !transform.any_op)
+"""
+        if tail_partial and tail_kb > 1:
+            # Two blocks tile evenly into two steps, and loop.peel only peels
+            # a partial last step, so the first step is peeled instead
+            # (peel_front, set in the op's generic form).
+            peel = (
+                '"transform.loop.peel"(%outer_for_loop_t_for) <{peel_front = true}>'
+                if tail_kb == 2
+                else "transform.loop.peel %outer_for_loop_t_for"
+            )
+            tail_k_tiling += f"""        %outer_for_loop_t_for = transform.cast %outer_for_loop_t : !transform.any_op to !transform.op<"scf.for">
+        %tail_blocks, %tail_last_block = {peel} : (!transform.op<"scf.for">) -> (!transform.any_op, !transform.any_op)
+"""
+        tail_k_tiling += f"""        %tail_parts = transform.structured.match ops{{["linalg.generic"]}} attributes{{packed_matmul_tail}} in %arg1 : (!transform.any_op) -> !transform.any_op
+        transform.foreach %tail_parts : !transform.any_op {{
+        ^bb0(%tail_part: !transform.any_op):
+          %tail_part_a = transform.get_producer_of_operand %tail_part[0] : (!transform.any_op) -> (!transform.any_op)
+          %tail_part_b = transform.get_producer_of_operand %tail_part[1] : (!transform.any_op) -> (!transform.any_op)
+          %tail_l1_mm, %tail_l1_loop =
+            transform.structured.tile_using_for %tail_part tile_sizes [0, 0, {tail_l1_kb}]
+            : (!transform.any_op) -> (!transform.any_op, !transform.any_op)
+          %tail_l1_a, %tail_l1_fa = transform.structured.fuse_into_containing_op %tail_part_a into %tail_l1_loop : (!transform.any_op, !transform.any_op) -> (!transform.any_op, !transform.any_op)
+          %tail_l1_b, %tail_l1_fb = transform.structured.fuse_into_containing_op %tail_part_b into %tail_l1_loop : (!transform.any_op, !transform.any_op) -> (!transform.any_op, !transform.any_op)
+        }}
+"""
+        tail_forall = f"""
+        // The tail's contraction(s) (a peeled L1 step makes two) on the herd,
+        // their packs fused in.
+        %tail_mms = transform.structured.match ops{{["linalg.generic"]}} attributes{{packed_matmul_tail}} in %arg1 : (!transform.any_op) -> !transform.any_op
+        transform.foreach %tail_mms : !transform.any_op {{
+        ^bb0(%tail_one: !transform.any_op):
+          %tail_in_a = transform.get_producer_of_operand %tail_one[0] : (!transform.any_op) -> (!transform.any_op)
+          %tail_in_b = transform.get_producer_of_operand %tail_one[1] : (!transform.any_op) -> (!transform.any_op)
+          %tail_tiled, %tail_forall_one =
+            transform.structured.tile_using_forall %tail_one tile_sizes [{forall_l1_m}, {forall_l1_n}, 0] : (!transform.any_op) -> (!transform.any_op, !transform.any_op)
+          transform.annotate %tail_forall_one "compute_forall" : !transform.any_op
+          transform.annotate %tail_tiled "matmul_compute" : !transform.any_op
+          %tail_fa, %tail_fa_c = transform.structured.fuse_into_containing_op %tail_in_a into %tail_forall_one : (!transform.any_op, !transform.any_op) -> (!transform.any_op, !transform.any_op)
+          %tail_fb, %tail_fb_c = transform.structured.fuse_into_containing_op %tail_in_b into %tail_forall_one : (!transform.any_op, !transform.any_op) -> (!transform.any_op, !transform.any_op)
+          transform.annotate %tail_fa "tail_l1_pack_a" : !transform.any_op
+          transform.annotate %tail_fb "tail_l1_pack_b" : !transform.any_op
+        }}
+"""
+        tail_l1 = """
+        // Promote the tail's packs to L1, in buffers marked l1_a / l1_b to be
+        // shared with the loop's below.
+        %tail_l1_packs_a = transform.structured.match ops{["linalg.pack"]} attributes{tail_l1_pack_a} in %arg1 : (!transform.any_op) -> !transform.any_op
+        transform.foreach %tail_l1_packs_a : !transform.any_op {
+        ^bb0(%tail_l1_one: !transform.any_op):
+          %tail_buf, %tail_new = transform.structured.bufferize_to_allocation %tail_l1_one
+            <{memory_space = 2, bufferize_destination_only, emit_dealloc}> : !transform.any_op
+          %tail_alloc = transform.get_defining_op %tail_buf : (!transform.any_value) -> !transform.any_op
+          transform.annotate %tail_alloc "l1_a" : !transform.any_op
+        }
+        %tail_l1_packs_b = transform.structured.match ops{["linalg.pack"]} attributes{tail_l1_pack_b} in %arg1 : (!transform.any_op) -> !transform.any_op
+        transform.foreach %tail_l1_packs_b : !transform.any_op {
+        ^bb0(%tail_l1_one: !transform.any_op):
+          %tail_buf, %tail_new = transform.structured.bufferize_to_allocation %tail_l1_one
+            <{memory_space = 2, bufferize_destination_only, emit_dealloc}> : !transform.any_op
+          %tail_alloc = transform.get_defining_op %tail_buf : (!transform.any_value) -> !transform.any_op
+          transform.annotate %tail_alloc "l1_b" : !transform.any_op
+        }
+"""
+        # The loop's steps and the tail's run one after another, each in a
+        # herd, sharing one L1 buffer for A's tiles and one for B's, so that
+        # their transfers can share a channel each.
+        tail_share = """
+        %alloc_l1_a = transform.get_defining_op %buffer_a : (!transform.any_value) -> !transform.any_op
+        transform.annotate %alloc_l1_a "l1_a" : !transform.any_op
+        %alloc_l1_b = transform.get_defining_op %buffer_b : (!transform.any_value) -> !transform.any_op
+        transform.annotate %alloc_l1_b "l1_b" : !transform.any_op
+"""
+        tail_share_after_hoist = """
+        // Likewise the L2 staging buffers, marked k_stage_a / k_stage_b by
+        // driver._peel_k_tail. The tail's are no larger than the loop's.
+        %l2_a_allocs = transform.structured.match ops{["memref.alloc"]} attributes{k_stage_a} in %arg1 : (!transform.any_op) -> !transform.any_op
+        %l2_a_shared = transform.air.share_alloc %l2_a_allocs : (!transform.any_op) -> !transform.any_op
+        %l2_b_allocs = transform.structured.match ops{["memref.alloc"]} attributes{k_stage_b} in %arg1 : (!transform.any_op) -> !transform.any_op
+        %l2_b_shared = transform.air.share_alloc %l2_b_allocs : (!transform.any_op) -> !transform.any_op
+        %l1_a_allocs = transform.structured.match ops{["memref.alloc"]} attributes{l1_a} in %arg1 : (!transform.any_op) -> !transform.any_op
+        %l1_a_shared = transform.air.share_alloc %l1_a_allocs : (!transform.any_op) -> !transform.any_op
+        %l1_b_allocs = transform.structured.match ops{["memref.alloc"]} attributes{l1_b} in %arg1 : (!transform.any_op) -> !transform.any_op
+        %l1_b_shared = transform.air.share_alloc %l1_b_allocs : (!transform.any_op) -> !transform.any_op
 """
 
     unpack_match = (
@@ -283,20 +436,16 @@ def generate_matmul_transform(
 
     # Phase 10 takes every herd; there is no herd to leave alone.
     herd_vectorize_filter = ""
-    phase_11_12 = f"""\
-    //==========================================================================
-    // PHASE 11: HOIST LOOP-INVARIANT VECTOR TRANSFERS
-    //==========================================================================
-
-        %herd2_1 = transform.structured.match ops{{["air.herd"]}} attributes{{compute_herd}} in %arg1 : (!transform.any_op) -> !transform.any_op
-        %scf_fors_1 = transform.structured.match ops{{["scf.for"]}} in %herd2_1 : (!transform.any_op) -> !transform.any_op
+    # The accumulator hoisting and pointer optimizations of the innermost
+    # loop expect it to be the K loop inside per-core M / N loops: they are
+    # emitted only with at least 4 packs per core along M and N, and not
+    # with a K tail, whose core steps are one K block each (no K loop in the
+    # herd).
+    loop_opts = ""
+    if l1_m // pack_m >= 4 and l1_n // pack_n >= 4 and not k_tail:
+        loop_opts = """
+        %scf_fors_1 = transform.structured.match ops{["scf.for"]} in %herd2_1 : (!transform.any_op) -> !transform.any_op
         %innermost_for, %outer_fors = transform.split_handle %scf_fors_1 overflow_result = 1 : (!transform.any_op) -> (!transform.any_op, !transform.any_op)
-
-        // Cast accumulator (input[2]) and output[0] to {accum_type}
-        %vector_contracts = transform.structured.match ops{{["vector.contract"]}} in %arg1 : (!transform.any_op) -> !transform.any_op
-        %result11 = transform.air.vector_type_cast %vector_contracts <{{target_element_type = {accum_type}, input_indices = [2], output_indices = [0]}}> : (!transform.any_op) -> !transform.any_op
-{input_cast}\
-
         %innermost_for_updated_3 = transform.air.hoist_loop_invariant_transfers %herd2_1, %innermost_for : (!transform.any_op, !transform.any_op) -> !transform.any_op
 
     //==========================================================================
@@ -305,7 +454,21 @@ def generate_matmul_transform(
 
         %innermost_for_updated_4 = transform.air.flatten_for_iter_args %innermost_for_updated_3 : (!transform.any_op) -> !transform.any_op
         %innermost_for_updated_5 = transform.air.hoist_vector_transfer_pointers %innermost_for_updated_4 : (!transform.any_op) -> !transform.any_op
+"""
 
+    phase_11_12 = f"""\
+    //==========================================================================
+    // PHASE 11: HOIST LOOP-INVARIANT VECTOR TRANSFERS
+    //==========================================================================
+
+        %herd2_1 = transform.structured.match ops{{["air.herd"]}} attributes{{compute_herd}} in %arg1 : (!transform.any_op) -> !transform.any_op
+
+        // Cast accumulator (input[2]) and output[0] to {accum_type}
+        %vector_contracts = transform.structured.match ops{{["vector.contract"]}} in %arg1 : (!transform.any_op) -> !transform.any_op
+        %result11 = transform.air.vector_type_cast %vector_contracts <{{target_element_type = {accum_type}, input_indices = [2], output_indices = [0]}}> : (!transform.any_op) -> !transform.any_op
+{input_cast}\
+
+{loop_opts}
 """
 
     return f"""\
@@ -351,8 +514,8 @@ module attributes {{transform.with_named_sequence}} {{
     // Pack [{pack_m}, {pack_n}, {pack_k}], transpose A/B/C, promote C pack to L1.
     //==========================================================================
 
-        %matmul_to_pack = transform.structured.match ops{{["linalg.matmul"]}} in %arg1 : (!transform.any_op) -> !transform.any_op
-        %packed = transform.structured.pack %matmul_to_pack packed_sizes = [{pack_m}, {pack_n}, {pack_k}]
+        %{"matmul_all" if k_tail else "matmul_to_pack"} = transform.structured.match ops{{["linalg.matmul"]}} in %arg1 : (!transform.any_op) -> !transform.any_op
+{tail_split}        %packed = transform.structured.pack %matmul_to_pack packed_sizes = [{pack_m}, {pack_n}, {pack_k}]
           : (!transform.any_op) -> (!transform.any_op)
 
         // Transpose A: outer_perm [1,0]
@@ -396,7 +559,7 @@ module attributes {{transform.with_named_sequence}} {{
 
         // Annotate for robust matching after K-tiling
         transform.annotate %packed_c "packed_matmul" : !transform.any_op
-{ep_dlp}
+{tail_pack}{ep_dlp}
     //==========================================================================
     // PHASE 4: TILE K REDUCTION AND FUSE PACK OPERATIONS
     // Tile packed K dim by {packed_k_tile} (= {l2_k} raw K elements).
@@ -409,7 +572,7 @@ module attributes {{transform.with_named_sequence}} {{
 
         %fused_lhs_l1_pack, %2 = transform.structured.fuse_into_containing_op %pack_a into %outer_for_loop : (!transform.any_op, !transform.any_op) -> (!transform.any_op, !transform.any_op)
         %fused_rhs_l1_pack, %3 = transform.structured.fuse_into_containing_op %pack_b into %outer_for_loop : (!transform.any_op, !transform.any_op) -> (!transform.any_op, !transform.any_op)
-{k_l1_tiling}
+{k_l1_tiling}{tail_k_tiling}
     //==========================================================================
     // PHASE 5: TILE FOR MULTI-CORE PARALLELISM
     // Tile [{forall_l1_m}, {forall_l1_n}, 0] for herd distribution.
@@ -423,7 +586,7 @@ module attributes {{transform.with_named_sequence}} {{
 
         %fused_lhs_l1_pack2, %6 = transform.structured.fuse_into_containing_op {lhs_pack} into %inner_forall : (!transform.any_op, !transform.any_op) -> (!transform.any_op, !transform.any_op)
         %fused_rhs_l1_pack2, %7 = transform.structured.fuse_into_containing_op {rhs_pack} into %inner_forall : (!transform.any_op, !transform.any_op) -> (!transform.any_op, !transform.any_op)
-
+{tail_forall}
         %func_2 = transform.structured.match ops{{["func.func"]}} in %arg1 : (!transform.any_op) -> !transform.any_op
         transform.apply_patterns to %func_2 {{
             transform.apply_patterns.linalg.tiling_canonicalization
@@ -441,7 +604,8 @@ module attributes {{transform.with_named_sequence}} {{
           <{{memory_space = 2, bufferize_destination_only, emit_dealloc}}> : !transform.any_op
         %buffer_b, %new_b = transform.structured.bufferize_to_allocation %fused_rhs_l1_pack2
           <{{memory_space = 2, bufferize_destination_only, emit_dealloc}}> : !transform.any_op
-
+{tail_share}
+{tail_l1}
         // Prologue: fill -> generalize -> interchange -> tile for herd
         %fill_op = transform.structured.match ops{{["linalg.fill"]}} in %arg1 : (!transform.any_op) -> !transform.any_op
         %generic_fill_op = transform.structured.generalize %fill_op
@@ -488,7 +652,7 @@ module attributes {{transform.with_named_sequence}} {{
         }} : !transform.any_op
         %func_op_updated = transform.air.remove_uninitialized_copy %func6 : (!transform.any_op) -> !transform.any_op
         %func_op_updated_1 = transform.air.eliminate_cascade_memcpy %func_op_updated : (!transform.any_op) -> !transform.any_op
-{hoist_allocs}
+{hoist_allocs}{tail_share_after_hoist}
 {phase_8}    //==========================================================================
     // PHASE 9: TILE FOR VECTORIZATION
     //==========================================================================
@@ -508,9 +672,13 @@ module attributes {{transform.with_named_sequence}} {{
         %parallel1 = transform.loop.forall_to_parallel %forall1  : (!transform.any_op) -> !transform.any_op
         %herd1 = transform.air.par_to_herd %parallel1 : (!transform.any_op) -> !transform.any_op
         transform.annotate %herd1 "prologue_herd" : !transform.any_op
-        %parallel2 = transform.loop.forall_to_parallel %forall2  : (!transform.any_op) -> !transform.any_op
-        %herd2 = transform.air.par_to_herd %parallel2 : (!transform.any_op) -> !transform.any_op
-        transform.annotate %herd2 "compute_herd" : !transform.any_op
+        // (two or three with a peeled last K step: the loop's and the tail's)
+        transform.foreach %forall2 : !transform.any_op {{
+        ^bb0(%forall2_one: !transform.any_op):
+          %parallel2 = transform.loop.forall_to_parallel %forall2_one  : (!transform.any_op) -> !transform.any_op
+          %herd2 = transform.air.par_to_herd %parallel2 : (!transform.any_op) -> !transform.any_op
+          transform.annotate %herd2 "compute_herd" : !transform.any_op
+        }}
         %parallel3 = transform.loop.forall_to_parallel %forall3  : (!transform.any_op) -> !transform.any_op
         %herd3 = transform.air.par_to_herd %parallel3 : (!transform.any_op) -> !transform.any_op
         transform.annotate %herd3 "epilogue_herd" : !transform.any_op
