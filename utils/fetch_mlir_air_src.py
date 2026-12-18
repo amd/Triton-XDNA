@@ -55,6 +55,10 @@ SPARSE_PATHS = (
     "programming_examples/layer_norm",
     "programming_examples/matrix_vector_multiplication",
     "programming_examples/attention_decode",
+    # LFM2's ShortConv leaves and its per-op prefill (`llms/lfm2_1_2b_q4nx`).
+    "programming_examples/conv1d_depthwise",
+    "programming_examples/eltwise_mul",
+    "programming_examples/weighted_rms_norm",
 )
 
 

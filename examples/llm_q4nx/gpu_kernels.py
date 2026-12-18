@@ -2768,3 +2768,58 @@ def attn_decode_gqa(q, layer_slab, geom, n_q, n_kv, dh, S, scale=None, lo=0):
     if not direct:
         _attn_decode_reduce_kernel[(n_q,)](part, ml, out, nsp, DH=dh, BSP=_pow2(nsp))
     return out.reshape(1, n_q * dh)
+
+
+# ---------------------------------------------------------------------------
+# LFM2's ShortConv: gate, causal depthwise convolution, gate
+# ---------------------------------------------------------------------------
+@triton.jit(do_not_specialize=["T"])
+def _shortconv_kernel(
+    BCX, TAPS, S, S_OUT, Y, T, stride_t, C: tl.constexpr, BLOCK: tl.constexpr
+):
+    """Row `t` of `y = c * conv(b * x)` over a block of channels.
+
+    `BCX` rows are `[b | c | x]`, each `C` wide. The convolution's tap `j`
+    reads row `t - 2 + j` of `b * x`; a row before the first comes from the
+    carried state `S` (`[2, C]`, the two rows before row 0). The last row's
+    program writes the next state to `S_OUT`.
+    """
+    t = tl.program_id(0)
+    ch = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
+    acc = tl.zeros((BLOCK,), dtype=tl.float32)
+    for j in tl.static_range(3):
+        r = t - 2 + j
+        row = tl.maximum(r, 0).to(tl.int64) * stride_t
+        live = (ch < C) & (r >= 0)
+        b = tl.load(BCX + row + ch, mask=live, other=0.0).to(tl.float32)
+        x = tl.load(BCX + row + 2 * C + ch, mask=live, other=0.0).to(tl.float32)
+        old = (ch < C) & (r < 0)
+        s = tl.load(S + tl.maximum(r + 2, 0) * C + ch, mask=old, other=0.0)
+        h = b * x + s.to(tl.float32)
+        acc += h * tl.load(TAPS + ch * 3 + j).to(tl.float32)
+        if j > 0:
+            tl.store(S_OUT + (j - 1) * C + ch, h, mask=(ch < C) & (t == T - 1))
+    c = tl.load(BCX + t.to(tl.int64) * stride_t + C + ch).to(tl.float32)
+    tl.store(Y + t.to(tl.int64) * C + ch, c * acc)
+
+
+def shortconv(bcx, taps, state):
+    """LFM2's ShortConv between its two projections.
+
+    `bcx`: the in-projection's `[T, 3 * C]`, `[b | c | x]`. `taps`: `[C, 3]`
+    f32, oldest position first. `state`: `[2, C]` f32, the two rows of
+    `b * x` before row 0 (zeros at the start of a sequence). Returns
+    `(y [T, C] f32, the state after row T - 1)`.
+    """
+    T = bcx.shape[0] if bcx.dim() == 2 else 1
+    bcx = bcx.reshape(T, -1).contiguous()
+    C = taps.shape[0]
+    if bcx.shape[1] != 3 * C or tuple(state.shape) != (2, C):
+        raise ValueError(f"bcx {tuple(bcx.shape)}, state {tuple(state.shape)}, C={C}")
+    y = torch.empty((T, C), dtype=torch.float32, device=bcx.device)
+    out = torch.empty_like(state)
+    BLOCK = 256
+    _shortconv_kernel[(T, C // BLOCK)](
+        bcx, taps, state, out, y, T, bcx.stride(0), C=C, BLOCK=BLOCK
+    )
+    return y, out

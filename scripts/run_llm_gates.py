@@ -59,6 +59,9 @@ MODELS = {
     # Mixture of experts; its decode is the superkernel only, run by the
     # harness itself (driver_api "superkernel").
     "hy_memory_30b_a3b_q4nx": "hy-memory-30b-a3b",
+    # A hybrid of ShortConv and attention layers; decoded by the harness, on
+    # the NPU superkernel or the iGPU.
+    "lfm2_1_2b_q4nx": "lfm2-1.2b",
 }
 
 # The dense models `--prefill-engine triton-fused` runs (fp_superkernel), by
@@ -185,7 +188,16 @@ def plan(ex, spec, fused):
                 npu_decode=True,
             )
         )
-    if spec.supports_igpu:
+    if spec.supports_igpu and spec.driver_api == "superkernel":
+        # A model the harness decodes itself: the iGPU prefill, then the iGPU
+        # decode or (hetero) the NPU superkernel's.
+        igpu = entry + ["--prefill-engine", "igpu"]
+        cases.append(Case("igpu-gpu", igpu + ["--decode", "gpu"] + gen, d, SHOW_IGPU))
+        if spec.superkernel_decoder:
+            cases.append(
+                Case("hetero", igpu + ["--decode", "superkernel"] + gen, d, SHOW_IGPU)
+            )
+    elif spec.supports_igpu:
         cases += [
             # RoPE and attention of the Triton prefill on the iGPU.
             Case(
@@ -295,6 +307,18 @@ def plan(ex, spec, fused):
                 npu_decode=True,
             )
         )
+    if ex == "lfm2_1_2b_q4nx":
+        # The NPU decode by stages (an attention and a ShortConv layer, then
+        # every layer and the LM head) and the NPU prefill past one chunk,
+        # against the float32 host reference.
+        cases += [
+            Case(name, [sys.executable, *test], SHARED, HIDE_IGPU)
+            for name, test in (
+                ("lfm2-decode-layers", ["test_lfm2_decode.py", "--layers", "0,1,2"]),
+                ("lfm2-decode-all", ["test_lfm2_decode.py", "--all", "--steps", "8"]),
+                ("lfm2-prefill", ["test_lfm2_prefill.py", "--prompt-len", "300"]),
+            )
+        ]
     if ex == "hy_memory_30b_a3b_q4nx":
         # The decode's Q4_K GEMV (bit for bit), its LM head, a layer and a
         # wave of four against the CPU reference; the prefill's router against

@@ -42,12 +42,14 @@ class Prefill:
     """prefill(ids) returns the last token's logits."""
 
     EMBED = "model.embed_tokens.weight"
+    #: the family of mlir-air's model table this class runs
+    FAMILY = "dense"
 
     def __init__(self, dev_dir, desc=DESC):
         # what this prefill runs of DensePrefill's: the dense family, without
         # OLMo's norms or a padded head dim
         if (desc.family, desc.post_norm, desc.qk_norm_rows,
-                desc.attn_dh) != ("dense", False, False, 0):  # fmt: skip
+                desc.attn_dh) != (self.FAMILY, False, False, 0):  # fmt: skip
             raise ValueError(f"fp_superkernel does not run {desc}")
         self.desc = desc
         self.cfg = AM.spec(desc).CFG

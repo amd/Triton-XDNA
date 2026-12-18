@@ -173,6 +173,22 @@ MODELS = {
         source="q4_0",  # FastFlowLM's bundle, Q4_0
         default_source="FastFlowLM/Qwen2.5-3B-Instruct-NPU2",
     ),
+    # LFM2: Llama-3.2-1B's sizes with per-head qk-norm on its 6 attention
+    # layers; the other 10 are ShortConv layers (`conv`), an arm of their own
+    "lfm2-1.2b": dict(
+        weights="lfm2_weights",
+        packages=("lfm2_1_2b_q4nx",),
+        default_source="LiquidAI/LFM2-1.2B",
+        lm_rounds=32,  # 4 LM waves of 16384 rows
+        kv_per_cu=2,
+        norms=2,
+        act="silu",
+        glu_half=512,
+        window=False,
+        lm_head="q4_0",  # tied: the embedding in Q4_0
+        source="q4_0",  # the HF checkpoint, quantized to Q4_0 on load
+        conv=True,
+    ),
     "gemma3-4b": dict(
         default_source="FastFlowLM/Gemma3-4B-NPU2",
         weights="gemma3_4b_q4nx_weights",

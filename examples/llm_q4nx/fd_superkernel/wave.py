@@ -34,6 +34,9 @@ from gemma4_superkernel.kernels import (
 )
 
 from .geom import (
+    CD,
+    CI2,
+    CONV,
     D,
     DH,
     DK,
@@ -84,6 +87,7 @@ from .kernels import (
     real_heads,
     real_heads2,
     rope,
+    shortconv,
 )
 from .spec import S as SPEC
 
@@ -133,6 +137,22 @@ SCALE_ = tl.constexpr(SCALE)
 HB = tl.constexpr(16 * DH)  # a kv head's block of 16 keys
 QB = tl.constexpr(KVPC * QPAD * DH)  # a CU's q, padded
 NF0, NF1, NF2, NF3 = NFA
+CONV_ = tl.constexpr(CONV)  # ShortConv layers, arm 2
+CD_ = tl.constexpr(CD)
+CI2_ = tl.constexpr(CI2)
+# a ShortConv layer's buffer: 3 positions' state, a ring, then its 3 taps
+CSL_ = tl.constexpr(6 * CD)
+# what the rms core's one weight transfer holds: a layer's norms (CONV)
+RW_ = tl.constexpr(NORMS * D if CONV else NORMS // 2 * D)
+
+
+@triton.jit
+def attends(arm):
+    """1 in a wave with attention: a layer's, but not a ShortConv layer's."""
+    if CONV_:
+        return (arm == 1).to(tl.int32)
+    else:
+        return (arm != 0).to(tl.int32)
 
 
 def slab_offsets(arms, wbo=None):
@@ -175,6 +195,11 @@ def proj_core(arm, CX0: tl.constexpr):
         j2 = air.table(J2P_, ph)
         # one select, not arithmetic: the channel address encodes it
         dest = tl.where(dec != 0, air.table((0, 1, 2, 1), ph), 1)
+        if CONV_:
+            # a ShortConv layer's in-projection: more rounds, to the conv core
+            cin = (arm == 2).to(tl.int32) * (ph == 0).to(tl.int32)
+            i2 = i2 + cin * (CI2_ - I2P_[0])
+            dest = tl.where(cin != 0, 3, dest)
         for i in range(i2):
             tl.store(acc + r, tl.zeros([32], tl.float32))
             first = (i == 0).to(tl.int32)
@@ -214,8 +239,13 @@ def rms_core(arm):
     added, back to the host as the next layer's x. In an LM wave, the final
     norm (the last D of w) and the logits on to the host."""
     x = air.alloc([D_], tl.bfloat16, memory_space=air.L1)
-    w = air.alloc([WH_], tl.bfloat16, memory_space=air.L1)
-    w2 = air.alloc([WH_], tl.bfloat16, memory_space=air.L1)
+    if CONV_:
+        # both norms in one transfer: the host has no input channel to spare
+        w = air.alloc([RW_], tl.bfloat16, memory_space=air.L1)
+        w2 = w + WH_
+    else:
+        w = air.alloc([WH_], tl.bfloat16, memory_space=air.L1)
+        w2 = air.alloc([WH_], tl.bfloat16, memory_space=air.L1)
     xn = air.alloc([D_], tl.bfloat16, memory_space=air.L1)
     o = air.alloc([D_], tl.bfloat16, memory_space=air.L1)
     if NORMS_ == 4:
@@ -224,13 +254,17 @@ def rms_core(arm):
     sq = air.alloc([64], tl.float32, memory_space=air.L1)
     lo = air.alloc([D_], tl.bfloat16, memory_space=air.L1)
     air.ChannelGet("rmsX", x, sizes=[D_])
-    air.ChannelGet("rmsW", w, sizes=[WH_])
-    air.ChannelGet("rmsW2", w2, sizes=[WH_])
+    air.ChannelGet("rmsW", w, sizes=[RW_])
+    if not CONV_:
+        air.ChannelGet("rmsW2", w2, sizes=[WH_])
     dec = (arm != 0).to(tl.int32)
     # loops of 0 or 1 trips, not ifs: pointers keep their structure
     for _ in range(dec):
         rms_norm(xn, x, w, sq, D_, EPS_)
-        for n in range(I2P_[0]):
+        n0 = I2P_[0]
+        if CONV_:
+            n0 = n0 + (arm == 2).to(tl.int32) * (CI2_ - I2P_[0])
+        for n in range(n0):
             air.ChannelPut("xnorm", xn, offsets=[0], sizes=[D_])
         air.ChannelGet("outY", o, indices=[0, 1], sizes=[D_])
         if NORMS_ == 4:
@@ -279,7 +313,7 @@ def rope_core(arm):
     kk = air.alloc([DK_], tl.bfloat16, memory_space=air.L1)
     v = air.alloc([DK_], tl.bfloat16, memory_space=air.L1)
     sq = air.alloc([64], tl.float32, memory_space=air.L1)
-    for _ in range((arm != 0).to(tl.int32)):
+    for _ in range(attends(arm)):
         for n in range(I2P_[0]):
             air.ChannelGet("outY", qkv, indices=[0, 0], offsets=[n * 512], sizes=[512])
         air.ChannelGet("ropeLUT", w, sizes=[ROPE_W_])
@@ -325,7 +359,7 @@ def qk_core1(arm, pos, CU: tl.constexpr):
     tmp = air.alloc([64], tl.float32, memory_space=air.L1)
     sb = air.alloc([64], tl.float32, memory_space=air.L1)
     mb = air.alloc([64], tl.float32, memory_space=air.L1)
-    for _ in range((arm != 0).to(tl.int32)):
+    for _ in range(attends(arm)):
         tl.store(mst + tl.arange(0, 32), tl.full([32], -1.0e4, tl.float32))
         air.ChannelGet("toAttnQ", q, indices=[CU], sizes=[QPAD_ * DH_])
         lo = window_start(arm, pos)
@@ -357,7 +391,7 @@ def kv_core1(arm, pos, CU: tl.constexpr):
     ct = air.alloc([32], tl.float32, memory_space=air.L1)
     o = air.alloc([NCH_ * 32], tl.bfloat16, memory_space=air.L1)
     o2 = air.alloc([NCH_ * QPC_ * 8], tl.bfloat16, memory_space=air.L1)
-    for _ in range((arm != 0).to(tl.int32)):
+    for _ in range(attends(arm)):
         k = tl.arange(0, 32)
         for c in range(NCH_):
             tl.store(y + c * 32 + k, tl.zeros([32], tl.float32))
@@ -438,7 +472,7 @@ def qk_core2(arm, pos, CU: tl.constexpr):
     sb = air.alloc([64], tl.float32, memory_space=air.L1)
     mb = air.alloc([64], tl.float32, memory_space=air.L1)
     lb = air.alloc([64], tl.float32, memory_space=air.L1)
-    for _ in range((arm != 0).to(tl.int32)):
+    for _ in range(attends(arm)):
         if BIAS_:
             # update_split's (m_hi, m_lo) per head: (bf16 -max, 0)
             for g in tl.static_range(2):
@@ -496,7 +530,7 @@ def kv_core2(arm, pos, CU: tl.constexpr):
     o = air.alloc([QB], tl.bfloat16, memory_space=air.L1)
     if QPC_ < 8:
         o2 = air.alloc([NCH_ * QPC_ * 8], tl.bfloat16, memory_space=air.L1)
-    for _ in range((arm != 0).to(tl.int32)):
+    for _ in range(attends(arm)):
         k = tl.arange(0, 32)
         for c in range(YB * 2 // 32):
             tl.store(y + c * 32 + k, tl.zeros([32], tl.float32))
@@ -534,6 +568,34 @@ def kv_core2(arm, pos, CU: tl.constexpr):
             air.ChannelPut(
                 "attnO", o2, indices=[CU], offsets=[0], sizes=[NCH_ * QPC_ * 8]
             )
+
+
+@triton.jit
+def conv_core(arm):
+    """A ShortConv layer's mixer (`shortconv`): from the in-projection's rows
+    and the layer's state and taps, o-proj's x a round each, and this
+    position's state on to the host, which keeps it. The state's put is in
+    every wave, as the host's get: only a ShortConv wave's is kept."""
+    r = air.alloc([3 * CD_], tl.bfloat16, memory_space=air.L1)
+    s2 = air.alloc([CD_], tl.bfloat16, memory_space=air.L1)
+    s1 = air.alloc([CD_], tl.bfloat16, memory_space=air.L1)
+    t0 = air.alloc([CD_], tl.bfloat16, memory_space=air.L1)
+    t1 = air.alloc([CD_], tl.bfloat16, memory_space=air.L1)
+    t2 = air.alloc([CD_], tl.bfloat16, memory_space=air.L1)
+    y = air.alloc([CD_], tl.bfloat16, memory_space=air.L1)
+    hn = air.alloc([CD_], tl.bfloat16, memory_space=air.L1)
+    for _ in range((arm == 2).to(tl.int32)):
+        for n in range(CI2_):
+            air.ChannelGet("outY", r, indices=[0, 3], offsets=[n * 512], sizes=[512])
+        air.ChannelGet("convW", s2, sizes=[CD_])
+        air.ChannelGet("convW", s1, sizes=[CD_])
+        air.ChannelGet("convW", t0, sizes=[CD_])
+        air.ChannelGet("convW", t1, sizes=[CD_])
+        air.ChannelGet("convW", t2, sizes=[CD_])
+        shortconv(y, hn, r, s2, s1, t0, t1, t2, CD_)
+        for n in range(I2P_[1]):
+            air.ChannelPut("xnorm", y, offsets=[0], sizes=[CD_])
+    air.ChannelPut("convS", hn, offsets=[0], sizes=[CD_])
 
 
 @triton.jit
@@ -631,6 +693,8 @@ def wave(
     W4=None,
     NWB: tl.constexpr = 1,
     WBO: tl.constexpr = None,
+    CS=None,
+    CVS: tl.constexpr = None,
 ):
     """One token: NW waves, the NDEC decoder layers then the LM head's vocab
     chunks, all in one dispatch. A wave's arm (ARMS) is 1 for a layer, 2 for
@@ -649,6 +713,10 @@ def wave(
           scratch slab an LM wave appends to
     pos   the token's position
     S, SM the transform scripts of the cores and of the attention cores.
+    CS    with ShortConv layers, a slab each (CVS: a wave's, the last a
+          scratch one the other waves write): the state of 3 positions, CD
+          each, position p's at p % 3, then the 3 taps, oldest first; and KV
+          holds the attention layers' slabs only
     """
     air.backend(
         use_lock_race_condition_fix_v2=True,
@@ -658,7 +726,11 @@ def wave(
     )
     air.Channel("rmsX", channel_type="npu_dma_packet")
     air.Channel("rmsW")
-    air.Channel("rmsW2")
+    if CONV_:
+        air.Channel("convW")
+        air.Channel("convS")
+    else:
+        air.Channel("rmsW2")
     air.Channel("xnorm", channel_type="npu_dma_packet")
     air.Channel("inX", size=[1, 1], broadcast_shape=[4, 4])
     air.Channel("inW", size=[4, 2])
@@ -670,7 +742,7 @@ def wave(
     air.Channel(
         "outY",
         size=[1, 1],
-        broadcast_shape=[1, 3],
+        broadcast_shape=[1, 4 if CONV_ else 3],
         channel_type="npu_dma_packet",
         tile_dma_channel=1,
     )
@@ -697,13 +769,31 @@ def wave(
         air.ChannelPut("rmsX", XL, offsets=[0], sizes=[D_])
         # an LM wave's rmsW: the final norm as its last D; its rmsW2 unused
         air.ChannelPut(
-            "rmsW", RMS, offsets=[tl.where(lm, NDEC, wave) * RL_], sizes=[WH_]
+            "rmsW", RMS, offsets=[tl.where(lm, NDEC, wave) * RL_], sizes=[RW_]
         )
-        air.ChannelPut(
-            "rmsW2", RMS, offsets=[tl.where(lm, 0, wave * RL_ + WH_)], sizes=[WH_]
-        )
-        if arm != 0:
+        if not CONV_:
+            air.ChannelPut(
+                "rmsW2", RMS, offsets=[tl.where(lm, 0, wave * RL_ + WH_)], sizes=[WH_]
+            )
+        att = arm == 1 if CONV_ else arm != 0  # a wave with attention
+        if att:
             air.ChannelPut("ropeLUT", ROPE, offsets=[wave * ROPE_W_], sizes=[ROPE_W_])
+        if CONV_:
+            # a ShortConv layer's state of the two positions before, then its
+            # taps; this position's state back into the ring
+            cs = air.table(CVS, wave) * CSL_
+            if arm == 2:
+                air.ChannelPut(
+                    "convW", CS, offsets=[cs + (pos + 1) % 3 * CD_], sizes=[CD_]
+                )
+                air.ChannelPut(
+                    "convW", CS, offsets=[cs + (pos + 2) % 3 * CD_], sizes=[CD_]
+                )
+                for j in tl.static_range(3):
+                    air.ChannelPut(
+                        "convW", CS, offsets=[cs + (3 + j) * CD_], sizes=[CD_]
+                    )
+            air.ChannelGet("convS", CS, offsets=[cs + pos % 3 * CD_], sizes=[CD_])
         # the wave's weights, their lengths the arm's: a branch an arm, as
         # air-FLM's index_switch. Before the KV append: the host waits for
         # the append before it reads the KV back, and the append needs them.
@@ -711,7 +801,7 @@ def wave(
         if NWB == 1:
             if arm == 1:
                 feed_arm(W, at, 1)
-            if SWA_ > 0:
+            if SWA_ > 0 or CONV_:
                 if arm == 2:
                     feed_arm(W, at, 2)
             if arm == 0:
@@ -752,8 +842,9 @@ def wave(
         nb = (pos + 16) // 16
         lb = window_start(arm, pos) // 16
         nh = (nb - lb + 1) // 2 * 2
-        if arm != 0:
-            k0 = wave * 2 * NGRP_ * RS + lb * 16 * GW_
+        if att:
+            k0 = (air.table(KVAPP, wave) if CONV_ else wave) * 2 * NGRP_ * RS
+            k0 = k0 + lb * 16 * GW_
             for g in tl.static_range(NGRP_):
                 air.ChannelPut(
                     "inKV_K",
@@ -899,6 +990,8 @@ def wave(
             air.herd(kv_core2, (arm, pos, 2), 1, SM, name="kv2", at=(4, 3))
             air.herd(qk_core2, (arm, pos, 3), 1, SM, name="qk3", at=(4, 4))
             air.herd(kv_core2, (arm, pos, 3), 1, SM, name="kv3", at=(4, 5))
+        if CONV_:
+            air.herd(conv_core, (arm,), 1, S, name="conv", at=(2, 4))
         air.herd(rms_core, (arm,), 1, S, name="rms", at=(2, 2))
         air.herd(glu_core, (arm,), 1, S, name="glu", at=(5, 3))
         # the layer's output over x; an LM wave's logits after it

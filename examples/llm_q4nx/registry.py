@@ -755,6 +755,25 @@ HY_MEMORY_30B_A3B = ModelSpec(
     superkernel_decoder="hy_superkernel.decoder:SuperkernelDecoder",
 )
 
+#: LFM2-1.2B: a hybrid, ten ShortConv layers among six attention ones, so a
+#: prefill hands a decode a ShortConv state as well as K and V
+#: (`lfm2_prefill`). The harness decodes it itself, as it does Hy-Memory:
+#: the decodes are this repo's, the iGPU's and the NPU superkernel's.
+#: mlir-air's driver and its fused decode are the reference to match, not a
+#: path here. The weights are the HF checkpoint, quantized to Q4_0 on load.
+LFM2_1_2B = ModelSpec(
+    name="lfm2-1.2b",
+    decode_env={},
+    model_type="",
+    engine="",
+    air_package="lfm2_1_2b_q4nx",
+    air_inference="lfm2_1_2b_q4nx_inference.py",
+    tokenizer_fallback="LiquidAI/LFM2-1.2B",
+    driver_api="superkernel",
+    supports_igpu=True,
+    superkernel_decoder="fd_superkernel.lfm2_1_2b:SuperkernelDecoder",
+)
+
 SPECS = {
     s.name: s
     for s in (
@@ -770,6 +789,7 @@ SPECS = {
         GEMMA4_E2B,
         GEMMA4_E4B,
         HY_MEMORY_30B_A3B,
+        LFM2_1_2B,
     )
 }
 

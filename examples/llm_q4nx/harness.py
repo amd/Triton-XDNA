@@ -759,6 +759,8 @@ def is_gemma4(cfg):
 
 def igpu_prefill_cls(cfg, prefill_cls):
     """`--prefill-engine igpu`'s prefiller for this model."""
+    if getattr(prefill_cls, "IGPU_CLASS", None) is not None:
+        return prefill_cls.IGPU_CLASS
     if is_gemma4(cfg):
         from gemma4_prefill import Gemma4IgpuPrefill
 
@@ -1064,10 +1066,11 @@ def main(spec, cfg, prefill_cls, doc=None, argv=None):
             and os.environ.get("AMD_TRITON_NPU_RUNTIME") != "hsa"
             else "npu"
         )
-    if spec.driver_api == "superkernel" and args.decode != "superkernel":
+    if spec.driver_api == "superkernel" and args.decode == "npu":
         raise SystemExit(
-            f"{cfg.MODEL_NAME} has only the superkernel decode (mlir-air's "
-            f"driver for it has no generate()); use --decode superkernel."
+            f"{cfg.MODEL_NAME} has no mlir-air decode here (the harness decodes "
+            f"it itself); use --decode superkernel"
+            + (" or --decode gpu." if spec.supports_igpu else ".")
         )
     if args.decode == "superkernel":
         if not spec.superkernel_decoder:
@@ -1101,7 +1104,11 @@ def main(spec, cfg, prefill_cls, doc=None, argv=None):
 
     fused = fused_prefill_config(cfg)
     asked = args.prefill_engine
-    if asked == "auto":
+    # A model whose prefill class carries its own triton-fused one.
+    own = getattr(prefill_cls, "TRITON_FUSED_CLASS", None)
+    if asked == "auto" and own is not None:
+        args.prefill_engine = "triton-fused"
+    elif asked == "auto":
         # Depends only on the model, and on --interactive: the interactive
         # session builds its own prefiller and cannot host a fused one.
         if fused is None or getattr(args, "interactive", False):
@@ -1137,7 +1144,9 @@ def main(spec, cfg, prefill_cls, doc=None, argv=None):
                 f"triton to run the Triton prefill."
             )
     args.backend = args.backend or "npu"
-    if one_device:
+    if own is not None and args.prefill_engine == "triton-fused":
+        prefill_cls = own
+    elif one_device:
         if fused is None:
             raise SystemExit(
                 f"--prefill-engine {args.prefill_engine}: mlir-air has no fused "
@@ -1339,7 +1348,7 @@ def main(spec, cfg, prefill_cls, doc=None, argv=None):
     # prefill seeds its cache and takes the first token from its LM head, as
     # mlir-air's driver for it does.
     decoder = None
-    if spec.driver_api == "superkernel":
+    if spec.driver_api == "superkernel" and args.decode == "superkernel":
         decoder = superkernel_decoder_class(spec)(
             model=args.model or cfg.MODEL_DEFAULT, max_L=len(ids) + args.max_tokens
         )
