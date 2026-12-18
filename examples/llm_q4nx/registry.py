@@ -755,6 +755,19 @@ HY_MEMORY_30B_A3B = ModelSpec(
     superkernel_decoder="hy_superkernel.decoder:SuperkernelDecoder",
 )
 
+QWEN4_35B_A3B = ModelSpec(
+    name="qwen4-35b-a3b",
+    # No mlir-air decode build: the harness decodes through the prefill's engine.
+    decode_env={},
+    model_type="",
+    engine="",
+    air_package="qwen4_35b_a3b_q4nx",
+    air_inference="qwen4_35b_a3b_q4nx_inference.py",
+    tokenizer_fallback="FastFlowLM/Qwen4-35B-A3B-NPU2",
+    driver_api="superkernel",
+    superkernel_decoder="qwen4_superkernel.decoder:SuperkernelDecoder",
+)
+
 SPECS = {
     s.name: s
     for s in (
@@ -770,6 +783,7 @@ SPECS = {
         GEMMA4_E2B,
         GEMMA4_E4B,
         HY_MEMORY_30B_A3B,
+        QWEN4_35B_A3B,
     )
 }
 
