@@ -3,6 +3,7 @@
 
 import collections
 import itertools
+import math
 import functools
 import hashlib
 import json
@@ -1110,15 +1111,16 @@ def get_npu_device_info():
 # Device name mappings aligned with mlir-aie (lit_config_helpers.py, iron_setup.py)
 @functools.lru_cache(maxsize=None)
 def array_resources(npu_version):
-    """The compute cores and the bytes of L2 (memory tiles) of the array of
-    `npu_version` ("npu1", "npu2"), from mlir-aie's target model."""
+    """The compute cores, the bytes of L2 (memory tiles) and the columns of
+    the array of `npu_version` ("npu1", "npu2"), from mlir-aie's target
+    model."""
     from aie.dialects.aie import AIEDevice, get_target_model
 
     tm = get_target_model(getattr(AIEDevice, npu_version))
     tiles = [(c, r) for c in range(tm.columns()) for r in range(tm.rows())]
     cores = sum(tm.is_core_tile(c, r) for c, r in tiles)
     mem_tiles = sum(tm.is_mem_tile(c, r) for c, r in tiles)
-    return cores, mem_tiles * tm.get_mem_tile_size()
+    return cores, mem_tiles * tm.get_mem_tile_size(), tm.columns()
 
 
 NPU_MODELS = {
@@ -1701,7 +1703,7 @@ def _matmul_transform_params(info, npu_version):
     }
 
 
-def _get_transform_ir_string(matmul_info=None, elementwise_info=None):
+def _get_transform_ir_string(matmul_info=None, elementwise_info=None, rows_info=None):
     """
     Get the transform IR string for tiling operations.
 
@@ -1710,7 +1712,8 @@ def _get_transform_ir_string(matmul_info=None, elementwise_info=None):
     (2) an auto-generated matmul schedule when ``matmul_info`` (kwargs for
     ``generate_matmul_transform``) is provided; (3) the elementwise schedule
     when ``elementwise_info`` (from ``_detect_elementwise``) is provided; (4)
-    the built-in default tiling IR string.
+    the row schedule when ``rows_info`` (from ``_detect_rows``) is; (5) the
+    built-in default tiling IR string.
 
     If the script uses `transform.include`, the shared transform library
     (transform_library.mlir) is automatically injected.
@@ -1753,6 +1756,8 @@ def _get_transform_ir_string(matmul_info=None, elementwise_info=None):
 
     if elementwise_info is not None:
         return _inject_transform_library(_elementwise_transform(**elementwise_info))
+    if rows_info is not None:
+        return _inject_transform_library(_rows_transform(**rows_info))
 
     # Default hardcoded transform IR string
     matmul_tiling_size_l1_m = 32
@@ -1819,6 +1824,128 @@ def _detect_elementwise(module):
     if not any(o.name == "linalg.elementwise" for o in _walk(probe.operation)):
         return None
     return {"types": types, "npu_version": detect_npu_version()}
+
+
+def _detect_rows(module):
+    """The schedule parameters of a kernel whose loop `distribute_rows`
+    spread over cores and whose loop body works on one row: elementwise ops
+    on rows, reductions of a row and fills only. None otherwise:
+    {"types": the element types, "npu_version"}."""
+    foralls = [
+        o
+        for o in _walk(module.operation)
+        if o.name == "scf.forall" and str(o.attributes["mapping"]) == _CORES_MAPPING
+    ]
+    if not foralls:
+        return None
+    types, lengths = set(), set()
+    for forall in foralls:
+        for o in _walk(forall):
+            if not o.name.startswith("linalg.") or o.name == "linalg.yield":
+                continue
+            if o.name not in ("linalg.generic", "linalg.reduce", "linalg.fill"):
+                return None
+            for x in o.operands:
+                try:
+                    st = ShapedType(x.type)
+                except ValueError:
+                    continue  # a scalar
+                if st.rank > 1:
+                    return None
+                types.add(str(st.element_type))
+                if st.rank == 1 and o.name != "linalg.fill":
+                    lengths.add(st.shape[0])
+    if not types or not types <= {"f32", "bf16"} or len(lengths) != 1:
+        return None
+    return {
+        "types": sorted(types),
+        "length": lengths.pop(),
+        "npu_version": detect_npu_version(),
+    }
+
+
+def _rows_transform(types, length, npu_version):
+    """The schedule of a kernel `distribute_rows` spread over cores: each
+    core's body fused (elementwise ops into one another, so that a row is
+    read by each reduction and then by the last elementwise op), bufferized,
+    tiled to vector width and vectorized; its forall becomes the herd. The
+    f32 ops the cores have no vector form of run in bf16: a row's max is then
+    the max rounded to bf16, and exp is the AIE2P exp2 instruction's. The
+    driver then places the herd's buffers in L1."""
+    lanes = 32 if set(types) == {"bf16"} and npu_version != "npu1" else 16
+    # A row shorter than a vector is one; vectors divide a longer one.
+    lanes = math.gcd(lanes, length)
+    casts = "".join(
+        f"""
+    %c{i} = transform.structured.match ops{{["{op}"]}}{attrs} in %arg1
+        : (!transform.any_op) -> !transform.any_op
+    %d{i} = transform.air.vector_type_cast %c{i} <{{target_element_type = bf16}}>
+        : (!transform.any_op) -> !transform.any_op"""
+        for i, (op, attrs) in enumerate(
+            [
+                (
+                    "vector.multi_reduction",
+                    " attributes {kind = #vector.kind<maxnumf>}",
+                ),
+                (
+                    "vector.multi_reduction",
+                    " attributes {kind = #vector.kind<maximumf>}",
+                ),
+                ("arith.maxnumf", ""),
+                ("arith.maximumf", ""),
+                ("math.exp", ""),
+            ]
+        )
+    )
+    return f"""
+module attributes {{transform.with_named_sequence}} {{
+  transform.named_sequence @__transform_main(
+      %arg1: !transform.any_op {{transform.readonly}}) {{
+    transform.include @canonicalize_with_fold_dims failures(propagate)
+        (%arg1) : (!transform.any_op) -> ()
+    %func = transform.structured.match ops{{["func.func"]}} in %arg1
+        : (!transform.any_op) -> !transform.any_op
+    %fused = transform.air.fuse_elementwise_linalg %func
+        : (!transform.any_op) -> !transform.any_op
+    transform.include @canonicalize_with_cse failures(propagate)
+        (%arg1) : (!transform.any_op) -> ()
+    transform.include @one_shot_bufferize failures(propagate)
+        (%arg1) : (!transform.any_op) -> ()
+    transform.include @post_bufferize_cleanup failures(propagate)
+        (%arg1) : (!transform.any_op) -> ()
+    %reduces = transform.structured.match ops{{["linalg.reduce"]}} in %arg1
+        : (!transform.any_op) -> !transform.any_op
+    %reduces_g = transform.structured.generalize %reduces
+        : (!transform.any_op) -> !transform.any_op
+    %generics = transform.structured.match ops{{["linalg.generic"]}} in %arg1
+        : (!transform.any_op) -> !transform.any_op
+    %tiled, %loops = transform.structured.tile_using_for %generics
+        tile_sizes [{lanes}] : (!transform.any_op) -> (!transform.any_op, !transform.any_op)
+    %foralls = transform.structured.match ops{{["scf.forall"]}} in %arg1
+        : (!transform.any_op) -> !transform.any_op
+    transform.foreach %foralls : !transform.any_op {{
+    ^bb0(%forall: !transform.any_op):
+      %parallel = transform.loop.forall_to_parallel %forall
+          : (!transform.any_op) -> !transform.any_op
+      %herd = transform.air.par_to_herd %parallel
+          : (!transform.any_op) -> !transform.any_op
+    }}
+    %vgens = transform.structured.match ops{{["linalg.generic"]}} in %arg1
+        : (!transform.any_op) -> !transform.any_op
+    transform.structured.vectorize %vgens : !transform.any_op
+    %vfunc = transform.structured.match ops{{["func.func"]}} in %arg1
+        : (!transform.any_op) -> !transform.any_op
+    transform.apply_patterns to %vfunc {{
+      transform.apply_patterns.vector.lower_masked_transfers
+      transform.apply_patterns.vector.transfer_permutation_patterns
+      transform.apply_patterns.canonicalization
+    }} : !transform.any_op{casts}
+    transform.include @post_vectorize_reduce_cleanup failures(propagate)
+        (%arg1) : (!transform.any_op) -> ()
+    transform.yield
+  }}
+}}
+"""
 
 
 def _elementwise_transform(types, npu_version):
@@ -2925,8 +3052,317 @@ def _normalize_tiles(func, grid, st, part, dest, view):
     return actual + [0] * (2 - len(actual)), list(tile) + [1] * (2 - len(tile))
 
 
+# -- a program's loop over rows, spread over cores ------------------------------
+#
+# A persistent program loops over pieces of work, as many programs running as
+# the device holds. When the pieces are rows (each iteration reduces a row and
+# computes from it) and independent, the iterations run on the cores of a
+# herd, mlir-air's warps: the loop becomes an scf.forall over C cores, each
+# running every C-th iteration in an scf.for. Iterations are independent when
+# no two of them access the same memory with one of them storing to it,
+# checked on the host addresses the kernel is launched with.
+
+#: the mapping that marks the forall: a forall without one and with a single
+#: iteration is folded away, and the herd with it
+_CORES_MAPPING = "[#gpu.thread<x>]"
+
+
+def _arg_view(v, func):
+    """The views from kernel argument to `v` (a reinterpret_cast of the
+    argument, then subviews and casts), outermost first, and the argument's
+    position."""
+    chain = []
+    o = _owner(v)
+    while o is not None and o.name in ("memref.subview", "memref.cast"):
+        chain.append(o)
+        o = _owner(o.operands[0])
+    if o is None or o.name != "memref.reinterpret_cast":
+        raise _Decline("an access not through a view of an argument")
+    args = args_of(func)
+    if o.operands[0] not in args:
+        raise _Decline("a view of something other than an argument")
+    return [o] + chain[::-1], args.index(o.operands[0])
+
+
+def _span(ev, views):
+    """The first and last element of the argument that the last of `views`
+    (as `_arg_view` gives them) covers."""
+    off = _ints(ev, views[0], OFFSETS)[0]
+    sizes = _ints(ev, views[0], SIZES)
+    strides = _ints(ev, views[0], STRIDES)
+    for v in views[1:]:
+        if v.name == "memref.cast":
+            continue
+        sub_sizes = _ints(ev, v, SIZES)
+        if len(sub_sizes) != len(sizes):
+            raise _Decline("a rank-reducing subview")
+        off += sum(o * st for o, st in zip(_ints(ev, v, OFFSETS), strides))
+        strides = [s * st for s, st in zip(_ints(ev, v, STRIDES), strides)]
+        sizes = sub_sizes
+    if any(st < 0 for st in strides):
+        raise _Decline("a negative stride")
+    return off, off + sum((n - 1) * st for n, st in zip(sizes, strides))
+
+
+def _loop_accesses(loop, func):
+    """The accesses of kernel arguments in the body of `loop`: [(the op, its
+    views as `_arg_view` gives them, the argument's position, whether it
+    stores)]."""
+    accesses = []
+    for o in _walk(loop):
+        if o is loop:
+            continue
+        if o.name == "memref.copy":
+            for k, store in ((0, False), (1, True)):
+                try:
+                    accesses.append((o, *_arg_view(o.operands[k], func), store))
+                except _Decline:
+                    pass  # a buffer of the kernel's own
+        elif o.name == "bufferization.materialize_in_destination":
+            accesses.append((o, *_arg_view(o.operands[1], func), True))
+        elif o.name in ("memref.load", "memref.store"):
+            raise _Decline(f"a {o.name} in the loop")
+    return accesses
+
+
+def _independent(loop, func, grid, bases):
+    """Whether the iterations of `loop` (in each program of `grid`) touch
+    disjoint memory where one of them stores. `bases` gives each pointer
+    argument's host address and element size ({position: (address,
+    bytes)}): arguments can alias. Raises _Decline when it cannot tell."""
+    accesses = _loop_accesses(loop, func)
+    if not any(store for *_, store in accesses):
+        raise _Decline("a loop that stores nothing")
+    grid_env, programs = grid_programs(func, grid)
+    iv = loop.regions[0].blocks[0].arguments[0]
+    for program in programs:
+        spans = []  # (first byte, last byte, iteration, stores)
+        for op, views, arg, store in accesses:
+            if arg not in bases:
+                raise _Decline("an argument without a host address")
+            base, size = bases[arg]
+
+            def visit(ev, views=views, base=base, size=size, store=store):
+                first, last = _span(ev, views)
+                spans.append(
+                    (base + first * size, base + (last + 1) * size - 1, ev(iv), store)
+                )
+                return False
+
+            each_point(op, func.operation, grid_env, [program], [EVAL_BUDGET], visit)
+        # Two spans of different iterations, one a store, must not overlap.
+        spans.sort()
+        open_ = []  # spans that may still overlap the next one
+        for lo, hi, it, store in spans:
+            open_ = [t for t in open_ if t[1] >= lo]
+            if any(t[2] != it and (t[3] or store) for t in open_):
+                _log("loop iterations that access the same memory")
+                return False
+            open_.append((lo, hi, it, store))
+    return True
+
+
+def _works_on_rows(op):
+    """Whether the linalg ops in `op` work on rows: elementwise ops, fills
+    and reductions of 1-D tensors and buffers, with at least one reduction
+    of a row (to a 0-D tensor)."""
+    reduces = 0
+    for o in _walk(op):
+        if not o.name.startswith("linalg.") or o.name == "linalg.yield":
+            continue
+        if o.name not in ("linalg.generic", "linalg.reduce", "linalg.fill"):
+            return False
+        ranks = []
+        for x in o.operands:
+            try:
+                ranks.append(ShapedType(x.type).rank)
+            except ValueError:
+                pass  # a scalar
+        if any(r > 1 for r in ranks):
+            return False
+        reduces += o.name == "linalg.reduce" and ranks[:1] == [1]
+    return reduces > 0
+
+
+def _fill_the_rest(op):
+    """In `op`, make a fill of a buffer that a copy then writes the start of
+    (a masked load's padding: fill, then copy the part in bounds) fill the
+    rest only. The two writes are then disjoint and need no order: a core's
+    next row can arrive while it pads this one."""
+    from air.dialects import memref
+
+    for alloc in [o for o in _walk(op) if o.name == "memref.alloc"]:
+        buf = alloc.results[0]
+        shape = MemRefType(buf.type).shape
+        if len(shape) != 1:
+            continue
+        fills, parts = [], []
+        for u in buf.uses:
+            o = u.owner.operation
+            if o.name == "linalg.fill" and u.operand_number == 1:
+                fills.append(o)
+            elif o.name == "memref.subview":
+                parts.append(o)
+        if len(fills) != 1 or len(parts) != 1:
+            continue
+        part = parts[0]
+        offs, sizes = _mixed(part, *OFFSETS), _mixed(part, *SIZES)
+        copies = [
+            u.owner.operation
+            for u in part.results[0].uses
+            if u.owner.operation.name == "memref.copy" and u.operand_number == 1
+        ]
+        if offs != [0] or not isinstance(sizes[0], int) or len(copies) != 1:
+            continue
+        n = sizes[0]
+        if not 0 < n < shape[0]:
+            continue
+        fill = fills[0]
+        with InsertionPoint(fill), Location.unknown():
+            rest = memref.SubViewOp(
+                MemRefType.get(
+                    [shape[0] - n],
+                    MemRefType(buf.type).element_type,
+                    Attribute.parse(f"strided<[1], offset: {n}>"),
+                    MemRefType(buf.type).memory_space,
+                ),
+                buf,
+                [],
+                [],
+                [],
+                DenseI64ArrayAttr.get([n]),
+                DenseI64ArrayAttr.get([shape[0] - n]),
+                DenseI64ArrayAttr.get([1]),
+            ).result
+        fill.operands[1] = rest
+
+
+def _on_a_core(m, func, ctx):
+    """`m` with the body of `func` (but its constants) in a forall of one
+    core."""
+    from air.dialects import scf
+
+    block = func.regions[0].blocks[0]
+    ops = [
+        o.operation
+        for o in block.operations
+        if o.operation.name not in ("arith.constant", "func.return")
+    ]
+    forall = scf.ForallOp(
+        [0],
+        [1],
+        [1],
+        mapping=Attribute.parse(_CORES_MAPPING),
+        ip=InsertionPoint(ops[0]),
+    )
+    body = forall.regions[0].blocks[0]
+    with InsertionPoint(body):
+        scf.InParallelOp()
+    for o in ops:
+        o.move_before(list(body.operations)[-1])
+    _fill_the_rest(forall.operation)
+    air.passmanager.PassManager.parse(
+        "builtin.module(canonicalize,cse)", context=ctx
+    ).run(m.operation)
+    return str(m).encode("utf-8")
+
+
+def distribute_rows(asm_src, grid, bases, cores):
+    """`asm_src` (specialized) with its kernel's loop over independent
+    iterations of work on rows spread over at most `cores` cores (see
+    above), or a program that is one such iteration put on a core; None
+    otherwise. `bases` as for `_independent`."""
+    with Context() as ctx, Location.unknown():
+        m = Module.parse(asm_src.decode("utf-8"))
+        func = _kernel_func(m)
+        if func is None:
+            return None
+        block = func.regions[0].blocks[0]
+        loops = [o.operation for o in block.operations if o.operation.name == "scf.for"]
+        if not loops:
+            if not _works_on_rows(func.operation):
+                return None
+            return _on_a_core(m, func, ctx)
+        if len(loops) != 1 or len(loops[0].results) or not _works_on_rows(loops[0]):
+            return None
+        loop = loops[0]
+        try:
+            grid_env, programs = grid_programs(func, grid)
+            trips = set()
+            for program in programs:
+                ev = _Eval({**grid_env, **program}, [EVAL_BUDGET])
+                lb, ub, step = (ev(loop.operands[i]) for i in range(3))
+                if step <= 0:
+                    raise _Decline("a loop step that is not positive")
+                trips.add(max(0, -(-(ub - lb) // step)))
+            if len(trips) != 1:
+                raise _Decline("programs running different numbers of iterations")
+            trips = trips.pop()
+            # (a single iteration has nothing to be independent of)
+            if trips < 1 or (trips > 1 and not _independent(loop, func, grid, bases)):
+                return None
+        except (_Decline, _Unknown) as e:
+            _log(e)
+            return None
+        from air.dialects import arith, scf
+
+        n_cores = min(cores, trips)
+        whole, rest = divmod(trips, n_cores)
+        it = IntegerType(loop.regions[0].blocks[0].arguments[0].type)
+        lb, step = loop.operands[0], loop.operands[2]
+
+        def spread(target, count, first):
+            """Run `target`'s iterations first + k * count + c for c the core
+            and k from 0 to its trip count, on `count` cores."""
+            ip = InsertionPoint(target)
+            forall = scf.ForallOp(
+                [0], [count], [1], mapping=Attribute.parse(_CORES_MAPPING), ip=ip
+            )
+            body = forall.regions[0].blocks[0]
+            with InsertionPoint(body):
+                core = arith.IndexCastOp(it, body.arguments[0]).result
+                scf.InParallelOp()
+            target.move_before(list(body.operations)[-1])
+            loop_body = target.regions[0].blocks[0]
+            iv = loop_body.arguments[0]
+            with InsertionPoint.at_block_begin(loop_body):
+                c = lambda x: arith.ConstantOp(it, IntegerAttr.get(it, x)).result
+                k = arith.MulIOp(iv, c(count)).result
+                i = arith.AddIOp(arith.AddIOp(k, core).result, c(first)).result
+                orig = arith.AddIOp(lb, arith.MulIOp(i, step).result).result
+            uses = [u for u in iv.uses if u.owner.operation != k.owner.operation]
+            for u in uses:
+                u.owner.operation.operands[u.operand_number] = orig
+            with InsertionPoint(target):
+                zero = arith.ConstantOp(it, IntegerAttr.get(it, 0)).result
+                one = arith.ConstantOp(it, IntegerAttr.get(it, 1)).result
+            target.operands[0] = zero
+            target.operands[2] = one
+
+        def bound(target, n):
+            with InsertionPoint(target):
+                target.operands[1] = arith.ConstantOp(it, IntegerAttr.get(it, n)).result
+
+        if rest:
+            tail = loop.clone(InsertionPoint(loop))
+            # Moved below the main loop: the remaining iterations, one each.
+            tail.move_after(loop)
+            bound(tail, 1)
+            spread(tail, rest, whole * n_cores)
+        bound(loop, whole)
+        spread(loop, n_cores, 0)
+        _fill_the_rest(func.operation)
+        air.passmanager.PassManager.parse(
+            "builtin.module(canonicalize,cse)", context=ctx
+        ).run(m.operation)
+        return str(m).encode("utf-8")
+
+
 #: specialized module text by (module text, specialized values, grid)
 _specialized_cache = {}
+#: distribute_rows's result by (specialized module text, grid, cores, where
+#: the arguments lie)
+_rows_cache = {}
 #: normalize_boundary's result by (specialized module text, grid)
 _boundary_cache = {}
 
@@ -2954,9 +3390,10 @@ def _ttshared_to_air(
         pm = air.passmanager.PassManager.parse(pipeline, context=air_context)
         pm.run(air_module.operation)
         # MLIR-AIR compilation step 2: tiling the launch body
-        elementwise_info = None
+        elementwise_info = rows_info = None
         if matmul_info is None and not npu_config.transform_tiling_script:
-            elementwise_info = _detect_elementwise(air_module)
+            rows_info = _detect_rows(air_module)
+            elementwise_info = None if rows_info else _detect_elementwise(air_module)
             if elementwise_info and "f16" in elementwise_info["types"]:
                 # The cores have no f16 arithmetic: compute in f32, between
                 # conversions emulate_f16 rewrites. f32's 24-bit significand
@@ -2968,10 +3405,20 @@ def _ttshared_to_air(
                     context=air_context,
                 ).run(air_module.operation)
         transform_ir_string = _get_transform_ir_string(
-            matmul_info=matmul_info, elementwise_info=elementwise_info
+            matmul_info=matmul_info,
+            elementwise_info=elementwise_info,
+            rows_info=rows_info,
         )
         transform_ir = Module.parse(transform_ir_string, context=air_context)
         run_transform(transform_ir, air_module)
+        if rows_info:
+            # The herd's buffers, each core's row and what it computes from
+            # it, are the core's.
+            air.passmanager.PassManager.parse(
+                "builtin.module(air-override-memref-memory-space"
+                "{scope=herd memory-space=2})",
+                context=air_context,
+            ).run(air_module.operation)
         # MLIR-AIR compilation step 3: converting to AIR
         wrap_params = f"loop-bounds={gridX},{gridY},{gridZ}"
         if actual_sizes:
@@ -4328,6 +4775,33 @@ def compile_module(
                     if sizes is not None:
                         launch_sizes = ",".join(str(x) for x in sizes + [1])
                         launch_tiles = ",".join(str(x) for x in tiles)
+            # A program's loop over independent iterations goes to its warps,
+            # the cores of a herd: num_warps of them, a row of the array when
+            # it is not given, never more.
+            if (
+                launch_sizes is None
+                and signature is not None
+                and not npu_config.transform_tiling_script
+            ):
+                bases = {}
+                for k, i in enumerate(params):
+                    if hasattr(args[i], "data_ptr"):
+                        bases[k] = (args[i].data_ptr(), args[i].element_size())
+                columns = array_resources(detect_npu_version())[2]
+                warps = kernel_metadata[0]
+                cores = min(warps, columns) if warps > 0 else columns
+                # Keyed by where the arguments lie relative to each other.
+                first = min((b for b, _ in bases.values()), default=0)
+                rkey = (
+                    asm_src,
+                    grid,
+                    cores,
+                    tuple((k, b - first, e) for k, (b, e) in sorted(bases.items())),
+                )
+                if rkey not in _rows_cache:
+                    _rows_cache[rkey] = distribute_rows(asm_src, grid, bases, cores)
+                if _rows_cache[rkey] is not None:
+                    asm_src = _rows_cache[rkey]
 
         # Auto-generate a matmul tiling schedule when the IR is a plain matmul
         # and no user script is supplied. f32 matmul additionally turns on
@@ -4844,7 +5318,7 @@ class NPUUtils(object):
     # whose shared memory is the array's L2.
     @staticmethod
     def get_device_properties(device):
-        cores, l2 = array_resources(detect_npu_version())
+        cores, l2, _ = array_resources(detect_npu_version())
         return {
             "max_shared_mem": l2,
             "multiprocessor_count": 1,

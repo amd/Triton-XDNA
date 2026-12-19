@@ -309,6 +309,9 @@ runs:
         # The device properties reported in a GPU's terms (tutorial 02 sizes
         # its grid from them). No NPU.
         python3 scripts/test_device_properties.py
+        # A program's loop over rows spread over cores, and the row schedule
+        # (tutorial 02's softmax). No NPU.
+        python3 scripts/test_distribute_rows.py
         python3 scripts/test_f16_emulation.py
 
         # The host side of the NPU prefills, as Triton kernels on triton-cpu,
