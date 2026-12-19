@@ -7,11 +7,11 @@ arithmetic.
 
 The scalar IR each conversion builds is interpreted here over every f16 value
 (f16 -> bf16, f16 -> f32) and over f32 values across and past the f16 range
-(f32 -> f16), against numpy's conversions with the documented exceptions:
-f16 subnormals read as 0, f32 values below the f16 normal range become 0,
-NaN becomes inf. Then a module with a contraction over f16 tiles is rewritten
-and its tiles checked: bf16 throughout, converted in place after their DMA;
-a tile filled in parts is not, and its conversions go element by element.
+(f32 -> f16), against numpy's conversions with the documented exception:
+f16 subnormals become 0 in bf16. Then a module with a contraction over f16
+tiles is rewritten and its tiles checked: bf16 throughout, converted in place
+after their DMA; a tile filled in parts is not, and its conversions go element
+by element.
 
 Runs on the air Python bindings; no NPU. Exits 77 when air is not installed.
 """
@@ -139,9 +139,7 @@ def check_f16_to_f32():
     for h in range(1 << 16):
         got = interpret(f, h)
         exp = (h >> 10) & 0x1F
-        if exp == 0:
-            want = (h & 0x8000) << 16
-        elif exp == 31:
+        if exp == 31:
             want = ((h & 0x8000) << 16) | 0x7F800000 | ((h & 0x3FF) << 13)
         else:
             x = np.array([h], np.uint16).view(np.float16)[0]
@@ -162,7 +160,10 @@ def check_f32_to_f16():
         ]
         + [
             np.array(
-                [0.0, -0.0, 65504.0, 65520.0, 6.1035e-05, 6.1e-05, 1.0, -2.5],
+                [0.0, -0.0, 65504.0, 65520.0, 6.1035e-05, 6.1e-05, 1.0, -2.5]
+                # f16 subnormals and the halfway points between them
+                + [k * 2.0**-25 for k in range(-2100, 2100)]
+                + [2.0**-25, 2.0**-26, 1e-30, 1e-45],
                 np.float32,
             )
         ]
@@ -172,17 +173,15 @@ def check_f32_to_f16():
         got = interpret(f, f32_bits(float(x)))
         with np.errstate(over="ignore"):
             want = int(np.array([x], np.float32).astype(np.float16).view(np.uint16)[0])
-        if ((want >> 10) & 0x1F) == 0:  # numpy's subnormal: 0 of its sign
-            want &= 0x8000
         if got != want:
             bad.append((float(x), hex(got), hex(want)))
     check(not bad, f"{len(vals)} values {bad[:3]}")
     inf, nan = float("inf"), float("nan")
-    special = [(inf, 0x7C00), (-inf, 0xFC00), (nan, 0x7C00), (-nan, 0xFC00)]
+    special = [(inf, 0x7C00), (-inf, 0xFC00), (nan, 0x7E00), (-nan, 0xFE00)]
     got = [(x, hex(interpret(f, f32_bits(x)))) for x, _ in special]
     check(
         all(int(g, 16) == w for (_, g), (_, w) in zip(got, special)),
-        f"inf stays inf, NaN becomes inf of its sign: {got}",
+        f"inf stays inf, NaN a quiet NaN of its sign: {got}",
     )
 
 

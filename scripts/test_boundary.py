@@ -196,6 +196,40 @@ def run(M, N, K, kernel=None):
     return driver.normalize_boundary(src, grid), src, grid
 
 
+def elementwise_2d(M, N, block):
+    """out = x + 1 over an M x N matrix in block x block tiles, a program per
+    tile on a 2-D grid, specialized. None without the NPU backend."""
+    import os
+
+    os.environ.setdefault("AMD_TRITON_NPU_TARGET", "npu2")
+    try:
+        import torch
+        import triton
+        import triton.language as tl
+        from triton.backends.amd_triton_npu import codegen
+
+        sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "examples"))
+        import benchmark
+
+        benchmark.select_npu_backend()
+    except ImportError:
+        return None
+
+    @triton.jit
+    def add_one(x_ptr, o_ptr, M, N, B: tl.constexpr):
+        r = tl.program_id(0) * B + tl.arange(0, B)[:, None]
+        c = tl.program_id(1) * B + tl.arange(0, B)[None, :]
+        m = (r < M) & (c < N)
+        tl.store(o_ptr + r * N + c, tl.load(x_ptr + r * N + c, mask=m) + 1.0, mask=m)
+
+    x = torch.zeros(M, N)
+    grid = (triton.cdiv(M, block), triton.cdiv(N, block), 1)
+    k = add_one.warmup(x, x, M, N, B=block, grid=grid[:2])
+    asm = k.asm["ttsharedir"]
+    asm = asm if isinstance(asm, bytes) else asm.encode()
+    return codegen.specialize(asm, {2: M, 3: N}, grid)
+
+
 def store_offsets(src, grid):
     """The host offsets the kernel's programs store their tiles at."""
     from air.ir import Context, Module
@@ -446,10 +480,53 @@ def main():
         f"f16 rows of 77 elements: {err}",
     )
 
-    print("a 1-D kernel:")
+    print("a 1-D kernel (n = 100, blocks of 64):")
     from triton.backends.amd_triton_npu import driver
 
-    check(driver.normalize_boundary(VEC.encode(), (2, 1, 1)) is None, "left as it is")
+    out = driver.normalize_boundary(VEC.encode(), (2, 1, 1))
+    check(out is not None, "normalized")
+    if out is not None:
+        src, grid, actual, tile, k_tail = out
+        src = src.decode()
+        check(grid == (2, 1, 1), f"the grid stays: {grid}")
+        check(
+            (actual, tile) == ([100, 0], [64, 1]),
+            f"as 100 x 1 in 64 x 1 tiles: {actual} {tile}",
+        )
+        check(k_tail is None, "no K tail")
+        check("memref.subview" not in src, "the load and the store take whole blocks")
+
+    print("1-D tiles the padding path cannot clip:")
+    empty = VEC.replace("arith.constant 100 : index", "arith.constant 64 : index")
+    check(
+        driver.normalize_boundary(empty.encode(), (2, 1, 1)) is None,
+        "64 elements in two blocks of 64: the second stores nothing",
+    )
+    fixed = VEC.replace(
+        "%src = memref.reinterpret_cast %arg0 to offset: [%off]",
+        "%zero = arith.constant 0 : index\n"
+        "  %src = memref.reinterpret_cast %arg0 to offset: [%zero]",
+    )
+    check(
+        driver.normalize_boundary(fixed.encode(), (2, 1, 1)) is None,
+        "a load at a fixed offset, not moving with the tile",
+    )
+
+    print("a 2-D elementwise tile (100 x 100 in 64 x 64 tiles):")
+    src2d = elementwise_2d(100, 100, 64)
+    if src2d is None:
+        check(False, "compiled")
+    else:
+        check(
+            driver.normalize_boundary(src2d, (2, 2, 1)) is None,
+            "left as it is: its inputs would need padding along both dims",
+        )
+
+    print("a row minus its max, the row masked (100 of 128, -inf past it):")
+    check(
+        driver.normalize_boundary(ROW_MAX.encode(), (1, 1, 1)) is None,
+        "left as it is: the max reads the whole row",
+    )
 
     if failures:
         print(f"{len(failures)} check(s) failed")
@@ -485,6 +562,53 @@ func.func @copy(%arg0: memref<*xf32>, %arg1: memref<*xf32>,
       : memref<64xf32, strided<[1], offset: ?>> to memref<?xf32, strided<[1], offset: ?>>
   bufferization.materialize_in_destination %part in writable %dv
       : (tensor<?xf32>, memref<?xf32, strided<[1], offset: ?>>) -> ()
+  return
+}
+"""
+
+# out[r, c] = x[r, c] - max(x[r, :100]) for c < 100, a row of 128 per program
+# loaded with -inf past the 100th element.
+ROW_MAX = """
+#map = affine_map<(d0) -> (d0)>
+func.func @row_max(%arg0: memref<*xf32>, %arg1: memref<*xf32>,
+                   %nx: i32, %ny: i32, %nz: i32, %px: i32, %py: i32, %pz: i32) {
+  %c100 = arith.constant 100 : index
+  %ninf = arith.constant 0xFF800000 : f32
+  %p = arith.index_cast %px : i32 to index
+  %off = arith.muli %p, %c100 : index
+  %src = memref.reinterpret_cast %arg0 to offset: [%off], sizes: [128],
+      strides: [1] : memref<*xf32> to memref<128xf32, strided<[1], offset: ?>>
+  %buf = memref.alloc() : memref<128xf32>
+  linalg.fill ins(%ninf : f32) outs(%buf : memref<128xf32>)
+  %s = memref.subview %src[0] [100] [1]
+      : memref<128xf32, strided<[1], offset: ?>> to memref<100xf32, strided<[1], offset: ?>>
+  %d = memref.subview %buf[0] [100] [1]
+      : memref<128xf32> to memref<100xf32, strided<[1]>>
+  memref.copy %s, %d : memref<100xf32, strided<[1], offset: ?>> to memref<100xf32, strided<[1]>>
+  %t = bufferization.to_tensor %buf restrict writable : memref<128xf32> to tensor<128xf32>
+  %e0 = tensor.empty() : tensor<f32>
+  %i0 = linalg.fill ins(%ninf : f32) outs(%e0 : tensor<f32>) -> tensor<f32>
+  %r = linalg.reduce ins(%t : tensor<128xf32>) outs(%i0 : tensor<f32>) dimensions = [0]
+    (%in: f32, %init: f32) {
+      %m = arith.maxnumf %in, %init : f32
+      linalg.yield %m : f32
+    }
+  %mx = tensor.extract %r[] : tensor<f32>
+  %e = tensor.empty() : tensor<128xf32>
+  %b = linalg.fill ins(%mx : f32) outs(%e : tensor<128xf32>) -> tensor<128xf32>
+  %o = linalg.generic {indexing_maps = [#map, #map, #map], iterator_types = ["parallel"]}
+      ins(%t, %b : tensor<128xf32>, tensor<128xf32>) outs(%e : tensor<128xf32>) {
+  ^bb0(%x: f32, %y: f32, %z: f32):
+    %v = arith.subf %x, %y : f32
+    linalg.yield %v : f32
+  } -> tensor<128xf32>
+  %part = tensor.extract_slice %o[0] [100] [1] : tensor<128xf32> to tensor<100xf32>
+  %dst = memref.reinterpret_cast %arg1 to offset: [%off], sizes: [128],
+      strides: [1] : memref<*xf32> to memref<128xf32, strided<[1], offset: ?>>
+  %dv = memref.subview %dst[0] [100] [1]
+      : memref<128xf32, strided<[1], offset: ?>> to memref<100xf32, strided<[1], offset: ?>>
+  bufferization.materialize_in_destination %part in writable %dv
+      : (tensor<100xf32>, memref<100xf32, strided<[1], offset: ?>>) -> ()
   return
 }
 """
