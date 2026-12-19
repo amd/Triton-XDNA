@@ -238,6 +238,10 @@ class Qwen4Prefill:
 
     def attach_decoder(self, dec):
         self.dec = dec
+        # past the dense reach, the NPU path decodes as mlir-air's schedule;
+        # the other placements keep the engine's decode (the host's forward)
+        if self.backend == "npu" and dec.past_dense_reach():
+            dec.use_air_decode()
         if self.engine is not None:
             dec.attach(self.engine)
             self._ready()
@@ -247,12 +251,6 @@ class Qwen4Prefill:
         ids = [int(t) for t in np.asarray(ids).reshape(-1)]
         self.engine.reset()
         long = getattr(self.dec, "long", None)
-        if long is not None and self.fused is None:
-            raise RuntimeError(
-                f"past position {W.IDX_POOL * W.IDX_TOPK} the decode is "
-                "mlir-air's schedule, which takes the prompt's state from the "
-                "NPU prefill: --backend npu"
-            )
         if self.fused is not None:
             self.fused.reset()
             res = self.fused.run(ids, lm=False)

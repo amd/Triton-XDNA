@@ -20,15 +20,23 @@ class SuperkernelDecoder:
         self.model = model
         self.maxL = self.ATTN_MAXL = max_L or 64
         self.engine = None
-        # Past the indexer's dense reach the indexer picks each token's keys
-        # (in the layer's own state, mid-dispatch), which this decode's
-        # device attention cannot follow: mlir-air's decode schedule then
-        # (`qwen4_air_decode`), the host answering each attention layer.
+        self.verbose = verbose
+        # mlir-air's decode (`use_air_decode`), where the prefill asks for it
         self.long = None
-        if self.maxL > W.IDX_POOL * W.IDX_TOPK:
-            from qwen4_air_decode.decoder import SuperkernelDecoder as AirDecoder
 
-            self.long = AirDecoder(model=model, max_L=self.maxL, verbose=verbose)
+    def past_dense_reach(self):
+        """Whether the positions asked for go past the indexer's dense reach,
+        where it picks each token's keys (in the layer's own state,
+        mid-dispatch), which the NPU decode's device attention cannot follow."""
+        return self.maxL > W.IDX_POOL * W.IDX_TOPK
+
+    def use_air_decode(self):
+        """Decode as mlir-air's decode schedule (`qwen4_air_decode`): the host
+        answers each attention layer with the keys the indexer selects. The
+        NPU prefill seeds it."""
+        from qwen4_air_decode.decoder import SuperkernelDecoder as AirDecoder
+
+        self.long = AirDecoder(model=self.model, max_L=self.maxL, verbose=self.verbose)
 
     def attach(self, engine):
         self.engine = engine

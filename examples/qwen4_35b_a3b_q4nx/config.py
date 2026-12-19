@@ -29,4 +29,8 @@ BOS = None
 #: " Paris. The capital of France is not Lyon."
 EXPECT_IDS = [11751, 13, 561, 6511, 314, 9338, 369, 524, 53347, 13]
 
+#: The same from the iGPU's prefill and decode (`--prefill-engine igpu
+#: --decode gpu`, qwen4_igpu): the reference's continuation.
+EXPECT_IDS_IGPU = EXPECT_IDS
+
 MODEL_DEFAULT = os.environ.get("Q4NX_MODEL_SOURCE", "FastFlowLM/Qwen4-35B-A3B-NPU2")

@@ -578,7 +578,14 @@ def _rewrite_copy(arg, rc, layout, cp):
     if layout == 1:
         dyn_off = _rows_byte_offset(dyn_off if dyn_off is not None else off, s, old, tk)
     elif layout in (2, 3):
-        rows, tile_bytes, half = (32, 4608, 1152) if layout == 2 else (64, 10240, 5120)
+        if layout == 2:
+            # (the tile height _snippet_air_tiles decodes: a tensor of 16-row
+            # tiles, one row block pair each, where the load is not of whole
+            # 32-row tiles; a K half is 1152 bytes into a pair either way)
+            rows = 32 if tm % 32 == 0 and live % 32 == 0 else 16
+            tile_bytes, half = rows * 144, 1152
+        else:
+            rows, tile_bytes, half = 64, 10240, 5120
         dyn_off = _tiles_byte_offset(
             dyn_off if dyn_off is not None else off,
             s,

@@ -460,6 +460,28 @@ def _raises(what, kernel, *args):
     raise AssertionError(f"{kernel.fn.__name__} compiled")
 
 
+@triton.jit
+def tile16_load(A, C, R0: tl.constexpr, K0: tl.constexpr, S: tl.constexpr):
+    A = bfp16(A, "air_tiles", tl.float32)
+    om, ok = tl.arange(0, 16), tl.arange(0, 128)
+    a = tl.load(A + (R0 + om)[:, None] * S + (K0 + ok)[None, :])
+    tl.store(C + om[:, None] * 128 + ok[None, :], a)
+
+
+def test_air_tiles_16_rows_offset():
+    """A 16-row load reads a tensor of 16-row tiles (2304 bytes each), as a
+    16-row store writes it: tile (1, 0) of a 256-column tensor 2 * 2304 bytes
+    in, tile (0, 1) 2304, tile (1, 1) 3 * 2304; a row offset off the 16-row
+    tiles is an error."""
+    a = torch.zeros(2304 * 4, dtype=torch.uint8)
+    c = torch.zeros(16, 128, dtype=torch.float32)
+    for (r0, k0), want in (((16, 0), 4608), ((0, 128), 2304), ((16, 128), 6912)):
+        ir = _asm(tile16_load, a, c, r0, k0, 256)["ttsharedir"]
+        if f"arith.constant {want} : index" not in ir:
+            raise AssertionError(f"tile at ({r0}, {k0}): no byte offset {want}")
+    _raises("not on 16x128 tiles", tile16_load, a, c, 8, 0, 256)
+
+
 def test_rejects_misaligned_tiles():
     """A static "air_tiles" offset off the 32x128 tiles is an error, not a
     read of the enclosing tile."""

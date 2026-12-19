@@ -1074,6 +1074,17 @@ def main(spec, cfg, prefill_cls, doc=None, argv=None):
             f"for it has no generate()); use --decode superkernel"
             + (" or --decode gpu." if spec.supports_igpu else ".")
         )
+    if (
+        spec.driver_api == "superkernel"
+        and not args.prefill_only
+        and igpu != (args.decode == "gpu")
+    ):
+        # (its iGPU decode continues from the state its iGPU prefill left on
+        # the device; its superkernel decode from an NPU or host prefill's)
+        raise SystemExit(
+            f"{cfg.MODEL_NAME}'s iGPU decode and iGPU prefill go together: "
+            f"--prefill-engine igpu --decode gpu."
+        )
     if args.decode == "superkernel":
         if not spec.superkernel_decoder:
             raise SystemExit(
