@@ -462,6 +462,12 @@ def main():
         check(k_tail is None, "no K tail")
         check("memref.subview" not in src, "the load and the store take whole blocks")
 
+    print("a row minus its max, the row masked (100 of 128, -inf past it):")
+    check(
+        driver.normalize_boundary(ROW_MAX.encode(), (1, 1, 1)) is None,
+        "left as it is: the max reads the whole row",
+    )
+
     if failures:
         print(f"{len(failures)} check(s) failed")
         return 1
@@ -496,6 +502,53 @@ func.func @copy(%arg0: memref<*xf32>, %arg1: memref<*xf32>,
       : memref<64xf32, strided<[1], offset: ?>> to memref<?xf32, strided<[1], offset: ?>>
   bufferization.materialize_in_destination %part in writable %dv
       : (tensor<?xf32>, memref<?xf32, strided<[1], offset: ?>>) -> ()
+  return
+}
+"""
+
+# out[r, c] = x[r, c] - max(x[r, :100]) for c < 100, a row of 128 per program
+# loaded with -inf past the 100th element.
+ROW_MAX = """
+#map = affine_map<(d0) -> (d0)>
+func.func @row_max(%arg0: memref<*xf32>, %arg1: memref<*xf32>,
+                   %nx: i32, %ny: i32, %nz: i32, %px: i32, %py: i32, %pz: i32) {
+  %c100 = arith.constant 100 : index
+  %ninf = arith.constant 0xFF800000 : f32
+  %p = arith.index_cast %px : i32 to index
+  %off = arith.muli %p, %c100 : index
+  %src = memref.reinterpret_cast %arg0 to offset: [%off], sizes: [128],
+      strides: [1] : memref<*xf32> to memref<128xf32, strided<[1], offset: ?>>
+  %buf = memref.alloc() : memref<128xf32>
+  linalg.fill ins(%ninf : f32) outs(%buf : memref<128xf32>)
+  %s = memref.subview %src[0] [100] [1]
+      : memref<128xf32, strided<[1], offset: ?>> to memref<100xf32, strided<[1], offset: ?>>
+  %d = memref.subview %buf[0] [100] [1]
+      : memref<128xf32> to memref<100xf32, strided<[1]>>
+  memref.copy %s, %d : memref<100xf32, strided<[1], offset: ?>> to memref<100xf32, strided<[1]>>
+  %t = bufferization.to_tensor %buf restrict writable : memref<128xf32> to tensor<128xf32>
+  %e0 = tensor.empty() : tensor<f32>
+  %i0 = linalg.fill ins(%ninf : f32) outs(%e0 : tensor<f32>) -> tensor<f32>
+  %r = linalg.reduce ins(%t : tensor<128xf32>) outs(%i0 : tensor<f32>) dimensions = [0]
+    (%in: f32, %init: f32) {
+      %m = arith.maxnumf %in, %init : f32
+      linalg.yield %m : f32
+    }
+  %mx = tensor.extract %r[] : tensor<f32>
+  %e = tensor.empty() : tensor<128xf32>
+  %b = linalg.fill ins(%mx : f32) outs(%e : tensor<128xf32>) -> tensor<128xf32>
+  %o = linalg.generic {indexing_maps = [#map, #map, #map], iterator_types = ["parallel"]}
+      ins(%t, %b : tensor<128xf32>, tensor<128xf32>) outs(%e : tensor<128xf32>) {
+  ^bb0(%x: f32, %y: f32, %z: f32):
+    %v = arith.subf %x, %y : f32
+    linalg.yield %v : f32
+  } -> tensor<128xf32>
+  %part = tensor.extract_slice %o[0] [100] [1] : tensor<128xf32> to tensor<100xf32>
+  %dst = memref.reinterpret_cast %arg1 to offset: [%off], sizes: [128],
+      strides: [1] : memref<*xf32> to memref<128xf32, strided<[1], offset: ?>>
+  %dv = memref.subview %dst[0] [100] [1]
+      : memref<128xf32, strided<[1], offset: ?>> to memref<100xf32, strided<[1], offset: ?>>
+  bufferization.materialize_in_destination %part in writable %dv
+      : (tensor<100xf32>, memref<100xf32, strided<[1], offset: ?>>) -> ()
   return
 }
 """

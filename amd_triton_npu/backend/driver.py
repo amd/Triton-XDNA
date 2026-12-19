@@ -2176,7 +2176,15 @@ def _tiles(tile):
             todo.append((list(block.operations)[-1].operation.operands[i], dims))
             continue
         name = o.name
-        if name in ("linalg.fill", "tensor.empty", "arith.constant"):
+        if name == "linalg.fill":
+            # A fill of a computed value (a reduction of the tile, as a
+            # softmax's max) depends on every element it is computed from.
+            if _owner(o.operands[0]) is None or _owner(o.operands[0]).name != (
+                "arith.constant"
+            ):
+                raise _Decline("a fill of a computed value")
+            continue
+        if name in ("tensor.empty", "arith.constant"):
             continue
         if name == "scf.for":
             i = list(o.results).index(v)
