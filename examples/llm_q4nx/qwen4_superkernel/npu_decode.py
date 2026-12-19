@@ -123,8 +123,14 @@ class NpuDecode:
 
     def build(self):
         """Each part's kernel, its weights resident."""
+        from qwen4_host.decode import _parallel_reader
+
         P.blas_threads(4)  # (the process's: see `wave_pack.blas_threads`)
         e, w = self.e, self.e.w
+        # a token's n-gram rows asked for together (mostly cold on disk), not
+        # page-faulted one at a time through the memmap: the host's records
+        # before each dispatch, 7 ms -> 1 ms
+        _parallel_reader(w.ngram)
         sk = os.path.join(os.path.dirname(__file__), "..", "gemma4_superkernel")
         sk = os.path.abspath(sk)
         self.parts = []

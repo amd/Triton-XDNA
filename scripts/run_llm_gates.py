@@ -188,7 +188,19 @@ def plan(ex, spec, fused):
                 npu_decode=True,
             )
         )
-    if spec.supports_igpu:
+    if spec.supports_igpu and spec.driver_api == "superkernel":
+        # A model the harness decodes itself has no Triton prefill engine nor
+        # mlir-air decode: its iGPU path is the prompt and the decode both on
+        # the iGPU.
+        cases.append(
+            Case(
+                "igpu-gpu",
+                entry + ["--prefill-engine", "igpu", "--decode", "gpu"] + gen,
+                d,
+                SHOW_IGPU,
+            )
+        )
+    elif spec.supports_igpu:
         cases += [
             # RoPE and attention of the Triton prefill on the iGPU.
             Case(
@@ -317,9 +329,27 @@ def plan(ex, spec, fused):
             )
         ]
     if ex == "qwen4_35b_a3b_q4nx":
-        # The default is the all-NPU placement (`--backend npu`); this is the
-        # iGPU-resident forward, gated on the same continuation.
-        cases.append(Case("gpu", entry + ["--backend", "gpu"] + gen, d, SHOW_IGPU))
+        # The prefill's host ops bit for bit against mlir-air's host C; the
+        # NPU prefill against the CPU reference; the LM head against the
+        # dequantized weights; past the dense reach, the decode (mlir-air's
+        # schedule), every layer and the next token, against the CPU
+        # reference.
+        cases += [
+            Case(name, [sys.executable, *test], SHARED, HIDE_IGPU)
+            for name, test in (
+                ("qwen4-host", ["test_qwen4_host.py"]),
+                ("qwen4-prefill", ["test_qwen4_npu.py"]),
+                ("qwen4-lm-head", ["test_qwen4_lm_head.py"]),
+                ("qwen4-decode", ["test_qwen4_decode.py"]),
+            )
+        ]
+        # the iGPU path's kernels, against the dequantized weights and the
+        # CPU reference
+        cases.append(
+            Case(
+                "qwen4-igpu", [sys.executable, "test_qwen4_igpu.py"], SHARED, SHOW_IGPU
+            )
+        )
     if both:
         # The Triton prefill and this repo's superkernel decode, gated on the
         # same continuation. Triton builds the decode: no mlir-air build.

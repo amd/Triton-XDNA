@@ -23,10 +23,11 @@ blocks and padding each, copied whole; its decode writes [TM/64][4][2][8]
 rows by [TK/128][2][8][8] columns and a collapse makes that [TM, TK], with no
 unpack.
 
-A store to an "air_tiles" argument takes one whole 32x128 tile, or one of its
-K halves (64 columns), at a static offset on the tiles. The stored tensor is
-transposed into a scratch buffer in a packed accumulator's order,
-[TK/8][4][8][8], so that a computation writing it needs no other view of its
+A store to an "air_tiles" argument takes one whole 32x128 tile, or a 16-row
+one (of a tensor of 16-row tiles, as loads take them), or one K half or quarter
+of either (64 or 32 columns), at a static offset on the tiles. The stored
+tensor is transposed into a scratch buffer in a packed accumulator's order,
+[TK/8][TM/8][8][8], so that a computation writing it needs no other view of its
 operands; per row block pair, aievec.encode_bfp16_blocks then converts the
 8x8 tiles and writes their blocks in the layout's order. The function keeps one
 scratch buffer per shape, at its entry, shared by its stores.
@@ -242,27 +243,30 @@ func.func @snip(%arg: memref<*xi8>, %bo: index) -> tensor<{tm}x{tk}x{et}> {{
 
 def _snippet_air_tiles(tm, tk, s, et, live):
     _check(
-        tm % 32 == 0
+        tm % 16 == 0
         and (tk % 128 == 0 or tk == 64)
         and s % 128 == 0
-        and live % 32 == 0,
-        f'an "air_tiles" load takes whole 32x128 tiles or their K halves '
-        f"(tile {tm}x{tk}, row stride {s})",
+        and live % 16 == 0,
+        f'an "air_tiles" load takes whole 32x128 tiles, their 16-row halves, '
+        f"or their K halves (tile {tm}x{tk}, row stride {s})",
     )
     # blocks [pair 2][column block 16][the pair's two]; the decode iterates
     # (s, kb, t, p, w) and reads block (t, s, p, kb, w). A K half (64
-    # columns) is 8 of a tile's column blocks.
+    # columns) is 8 of a tile's column blocks. A 16-row half of a tile is one
+    # pair: rows in 16s are tiles of one pair, 2304 bytes, which lay out
+    # memory as the 32-row tiles do.
     kb = 8 if tk == 64 else 16
+    rows, pairs = (32, 2) if tm % 32 == 0 and live % 32 == 0 else (16, 1)
     return _tiles_snippet(
         tm,
         tk,
         s,
         et,
         live,
-        32,
-        4608,
-        [(2, 2304), (kb, 144), (2, 72)],
-        [max(tk // 128, 1), kb, tm // 32, 2, 2],
+        rows,
+        2304 * pairs,
+        [(pairs, 2304), (kb, 144), (2, 72)],
+        [max(tk // 128, 1), kb, tm // rows, pairs, 2],
         "d2, d0, d3, d1, d4, d5",
         [[0, 1], [2, 3, 4], [5], [6]],
         st=max(tk // 128, 1),
@@ -595,34 +599,36 @@ def _rewrite_copy(arg, rc, layout, cp):
         rc.erase()
 
 
-def _snippet_store_air_tiles(tk, et, bo, half):
-    """MLIR that stores `x`, one [32, tk] tile (tk 128: a whole tile; tk 64:
-    K half `half` of one), as "air_tiles" blocks at byte `bo` of the argument.
+def _snippet_store_air_tiles(tm, tk, et, bo, part):
+    """MLIR that stores `x`, [tm, tk], as "air_tiles" blocks at byte `bo` of
+    the argument: tm 32, a tile, or 16, one row block pair of one (a 16-row
+    tile); tk 128 all its columns, or 64 or 32, its K part `part` of that
+    many.
 
     `x` is first transposed into a buffer in a packed accumulator's order,
-    [tk/8][4][8][8], so that the computation producing it needs no other view
-    of its operands. Then, for each of the tile's two row block pairs,
+    [tk/8][tm/8][8][8], so that the computation producing it needs no other
+    view of its operands. Then, for each of the row block pairs,
     aievec.encode_bfp16_blocks encodes the pair's 8x8 tiles and writes their
     blocks in the layout's order: for each column block, the pair's two row
-    blocks. A row block pair takes 2304 bytes, a K half 1152 of them; the
-    second half starts 1152 bytes in."""
-    cbn = tk // 8
-    bt = f"{cbn}x4x8x8x{et}"
-    et_e = f"4x8x{cbn}x8x{et}"
-    n_all = 32 * tk
-    runs = [(p * 2 * 64, bo + p * 2304 + half * 1152) for p in range(2)]
+    blocks. A row block pair takes 2304 bytes, 144 a column block; K part
+    `part` starts `part` tk / 8 column blocks in."""
+    cbn, rbn = tk // 8, tm // 8
+    bt = f"{cbn}x{rbn}x8x8x{et}"
+    et_e = f"{rbn}x8x{cbn}x8x{et}"
+    n_all = tm * tk
+    runs = [(p * 2 * 64, bo + p * 2304 + part * cbn * 144) for p in range(tm // 16)]
     end = max(o + cbn * 2 * 72 for _, o in runs)
     calls = []
     for i, (f0, o) in enumerate(runs):
         calls.append(
             f"""  %o{i} = arith.constant {o} : index
   %f{i} = arith.constant {f0} : index
-  aievec.encode_bfp16_blocks %flat[%f{i}], %dst[%o{i}] {{blocks = {cbn} : i64, inner = 2 : i64, stride = 256 : i64}} : memref<{n_all}x{et}>, memref<{end}xi8>"""
+  aievec.encode_bfp16_blocks %flat[%f{i}], %dst[%o{i}] {{blocks = {cbn} : i64, inner = 2 : i64, stride = {rbn * 64} : i64}} : memref<{n_all}x{et}>, memref<{end}xi8>"""
         )
     return f"""
-func.func @snip(%arg: memref<*xi8>, %x: tensor<32x{tk}x{et}>) {{
+func.func @snip(%arg: memref<*xi8>, %x: tensor<{tm}x{tk}x{et}>) {{
   %buf = memref.alloc() : memref<{bt}>
-  %e = tensor.expand_shape %x [[0, 1], [2, 3]] output_shape [4, 8, {cbn}, 8] : tensor<32x{tk}x{et}> into tensor<{et_e}>
+  %e = tensor.expand_shape %x [[0, 1], [2, 3]] output_shape [{rbn}, 8, {cbn}, 8] : tensor<{tm}x{tk}x{et}> into tensor<{et_e}>
   %ini = tensor.empty() : tensor<{bt}>
   %t = linalg.transpose ins(%e : tensor<{et_e}>) outs(%ini : tensor<{bt}>) permutation = [2, 0, 1, 3]
   bufferization.materialize_in_destination %t in restrict writable %buf : (tensor<{bt}>, memref<{bt}>) -> ()
@@ -636,8 +642,8 @@ func.func @snip(%arg: memref<*xi8>, %x: tensor<32x{tk}x{et}>) {{
 def _rewrite_store(f, arg, rc, layout, mid):
     """Rewrites a store through view `rc` of the argument, which triton-shared
     lowers to a materialize_in_destination into the view. Only "air_tiles"
-    stores of one whole 32x128 tile, or of one K half of it, at a static offset
-    on the tiles are supported."""
+    stores of one whole 32x128 or 16-row tile, or of one K half or quarter of
+    it, at a static offset on the tiles are supported."""
     from air.ir import Module, UnitAttr
 
     _check(layout == 2, 'stores take the "air_tiles" layout only')
@@ -651,19 +657,21 @@ def _rewrite_store(f, arg, rc, layout, mid):
         "stores need static sizes, strides and offset",
     )
     _check(
-        one == 1 and tm == 32 and s % 128 == 0 and tk in (64, 128),
-        f'an "air_tiles" store takes one 32x128 tile or one of its K halves '
-        f"(tile {tm}x{tk}, row stride {s})",
+        one == 1 and tm in (16, 32) and s % 128 == 0 and tk in (32, 64, 128),
+        f'an "air_tiles" store takes one 32x128 tile or 16-row tile, or a K '
+        f"half or quarter of one (tile {tm}x{tk}, row stride {s})",
     )
     m0, k0 = divmod(offs[0], s)
     _check(
-        m0 % 32 == 0 and k0 % (64 if tk == 64 else 128) == 0,
+        m0 % tm == 0 and k0 % tk == 0,
         f"store at ({m0}, {k0}) is not on its tiles",
     )
-    bo = m0 // 32 * (s // 128 * 4608) + k0 // 128 * 4608
+    # (16-row stores: the tensor's tiles are 16-row tiles, as for loads)
+    tb = tm * 144
+    bo = m0 // tm * (s // 128 * tb) + k0 // 128 * tb
     x = mid.operands[0]
     et = str(x.type).split("x")[-1].rstrip(">")
-    sm = Module.parse(_snippet_store_air_tiles(tk, et, bo, (k0 % 128) // 64))
+    sm = Module.parse(_snippet_store_air_tiles(tm, tk, et, bo, (k0 % 128) // tk))
     body = list(sm.body.operations)[0].operation.regions[0].blocks[0]
     sarg, sx = body.arguments
     sops = list(body.operations)[:-1]

@@ -38,6 +38,9 @@ on the NPU and compares with numpy:
              its own transfers
   q4gemv     a core gets q4 weight blocks into a buffer of its own and
              reads them in parts: 32 rows of a GEMV, in vectors
+  call       a core calls a noinline function (one copy, in a loop) on its
+             buffers: its buffers' writes before the call and the call's
+             writes seen after it
   proj16     a GEMV on 16 cores: x broadcast through a memtile, weight
              streams through the cores' memtiles, rows gathered back
              through them as packets whose header picks one of three
@@ -289,6 +292,49 @@ module attributes {transform.with_named_sequence} {
     } : !transform.any_op
     %hx = transform.structured.match ops{["air.herd"]} in %f3 : (!transform.any_op) -> !transform.any_op
     %hx1 = transform.foreach_match in %hx @match_transcendental -> @action_cast_to_bf16, @match_cmpf -> @action_cast_cmpf_to_bf16 : (!transform.any_op) -> !transform.any_op
+    // The functions the core calls out of line (air.core_helper): core code
+    // on its own buffers, scheduled as the herd's body but for DMAs; one
+    // function at a time, matched again after each step (some consume it)
+    %cf = transform.structured.match ops{["func.func"]} attributes {air.core_helper} in %f3 : (!transform.any_op) -> !transform.any_op
+    transform.foreach %cf : !transform.any_op {
+    ^bb0(%k0: !transform.any_op):
+      %k0r = transform.air.override_memref_memory_space %k0 <{memory_space = 2 : i32}> : (!transform.any_op) -> !transform.any_op
+    }
+    %cfa = transform.structured.match ops{["func.func"]} attributes {air.core_helper} in %f3 : (!transform.any_op) -> !transform.any_op
+    transform.foreach %cfa : !transform.any_op {
+    ^bb0(%k1: !transform.any_op):
+      %k1r = transform.air.convert_memref_copy_to_linalg_copy %k1 : (!transform.any_op) -> !transform.any_op
+    }
+    %cfb = transform.structured.match ops{["func.func"]} attributes {air.core_helper} in %f3 : (!transform.any_op) -> !transform.any_op
+    %cfq = transform.foreach_match in %cfb @match_rank2 -> @tile_rows, @match_rank1 -> @tile_32 : (!transform.any_op) -> !transform.any_op
+    %cfc = transform.structured.match ops{["func.func"]} attributes {air.core_helper} in %f3 : (!transform.any_op) -> !transform.any_op
+    transform.apply_patterns to %cfc {
+      transform.apply_patterns.linalg.tiling_canonicalization
+      transform.apply_patterns.scf.for_loop_canonicalization
+      transform.apply_patterns.canonicalization
+    } : !transform.any_op
+    transform.foreach %cfc : !transform.any_op {
+    ^bb0(%k2: !transform.any_op):
+      %cfv = transform.structured.match ops{["linalg.generic", "linalg.fill", "linalg.copy"]} in %k2 : (!transform.any_op) -> !transform.any_op
+      transform.foreach %cfv : !transform.any_op {
+      ^bb0(%v: !transform.any_op):
+        transform.include @vectorize_one failures(suppress) (%v) : (!transform.any_op) -> ()
+      }
+    }
+    %cfd = transform.structured.match ops{["func.func"]} attributes {air.core_helper} in %f3 : (!transform.any_op) -> !transform.any_op
+    transform.foreach %cfd : !transform.any_op {
+    ^bb0(%k3: !transform.any_op):
+      transform.include @post_vectorize_reduce_cleanup failures(propagate) (%k3) : (!transform.any_op) -> ()
+    }
+    // the copies through buffers of the function's own forwarded in
+    // registers: a function a herd calls allocates nothing
+    %cfh = transform.structured.match ops{["func.func"]} attributes {air.core_helper} in %f3 : (!transform.any_op) -> !transform.any_op
+    transform.foreach %cfh : !transform.any_op {
+    ^bb0(%k4: !transform.any_op):
+      %k4r = transform.air.eliminate_redundant_vector_transfers %k4 : (!transform.any_op) -> !transform.any_op
+    }
+    %cfk = transform.structured.match ops{["func.func"]} attributes {air.core_helper} in %f3 : (!transform.any_op) -> !transform.any_op
+    transform.apply_patterns to %cfk { transform.apply_patterns.canonicalization } : !transform.any_op
     transform.yield
   }
 }
@@ -683,8 +729,8 @@ def snd(Sh, D: tl.constexpr):
 def send_shared(
     X, Y, NW: tl.constexpr, D: tl.constexpr, T: tl.constexpr, S: tl.constexpr
 ):
-    # A herd sends its neighbour's L1 buffer through a channel: compiled
-    # alone, its kernel copies the buffer into one of its own and sends that.
+    # A herd sends its neighbour's L1 buffer through a channel: its kernel
+    # copies the buffer, read in place, into one of its own and sends that.
     air.Channel("out")
     sh = air.alloc([D], tl.bfloat16, memory_space=air.L1)
     for wave in range(NW):
@@ -775,6 +821,50 @@ def q4gemv(
             air.ChannelPut("inW", W, offsets=[j * 2560], sizes=[2560])
         air.herd(gemv_core, (D // T,), 1, S, name="gemv")
         air.ChannelGet("outY", Y, offsets=[0], sizes=[32])
+
+
+@triton.jit(noinline=True)
+def sumsq_at(a, ao, sq, k1):
+    """sq[0:32] = the 32 lanes' sums of a[ao + 32 i + lane]^2 over 8 i, out of
+    line: a call of the core's, its code once. k1 the run-time 1 (a call
+    takes buffers and ints)."""
+    r = tl.arange(0, 32)
+    tl.store(sq + r, tl.zeros([32], tl.float32))
+    for i in range(8):
+        v = tl.load(a + ao + i * 32 + r) * k1.to(tl.float32)
+        tl.store(sq + r, tl.load(sq + r) + v * v)
+
+
+@triton.jit
+def call_core(k1):
+    """Four streams of 256 floats copied into one buffer, then each stream's
+    lane sums by sumsq_at, plus the 1.0 the core put in sq before the call
+    (a value written before a call must not reach a read after it)."""
+    res = air.alloc([1024], tl.float32, memory_space=air.L1)
+    rec = air.alloc([256], tl.float32, memory_space=air.L1)
+    sq = air.alloc([32], tl.float32, memory_space=air.L1)
+    o = air.alloc([128], tl.float32, memory_space=air.L1)
+    r = tl.arange(0, 32)
+    for s in range(4):
+        air.ChannelGet("inR", rec, sizes=[256])
+        for c in range(8):
+            tl.store(res + s * 256 + c * 32 + r, tl.load(rec + c * 32 + r))
+    for s in range(4):
+        tl.store(sq + r, tl.full([32], 1.0, tl.float32))
+        sumsq_at(res, s * 256, sq, k1)
+        tl.store(o + s * 32 + r, tl.load(sq + r) + 1.0)
+    air.ChannelPut("outO", o, sizes=[128])
+
+
+@triton.jit(do_not_specialize=["k1"])
+def call_sk(X, Y, k1, S: tl.constexpr):
+    air.backend(stack_size=4096)
+    air.Channel("inR")
+    air.Channel("outO")
+    for wave in range(1):
+        air.ChannelPut("inR", X, offsets=[0], sizes=[1024])
+        air.herd(call_core, (k1,), 1, S, name="call", at=(2, 2))
+        air.ChannelGet("outO", Y, offsets=[0], sizes=[128])
 
 
 @triton.jit
@@ -1145,14 +1235,15 @@ EXPLICIT = {
         lambda x: bf(bf(2 * x) + 1),
         ["memref<1024xbf16, 2 : i32>, memref<*xbf16>"],
     ),
-    # The copies between a herd's buffer and its neighbour's stay, for aircc
-    # to make the cores': no DMA of one core may touch another's memory.
+    # A herd reads its neighbour's buffer in place, through a view of it: the
+    # copy into its own buffer is the core's, no DMA of one core touching
+    # another's memory.
     "send_shared": (
         send_shared,
         XD,
         XD,
         lambda x: bf(2 * x),
-        ["memref<1024xbf16, 2 : i32>, memref<1024xbf16, 2 : i32>)"],
+        ["memref<1024xbf16, strided<[1]>, 2 : i32> to memref<1024xbf16, 2 : i32>"],
     ),
     "wave_alloc": (
         wave_alloc,
@@ -1389,6 +1480,40 @@ def run_q4gemv(script, has_npu, proj):
     check(
         bool(np.all(np.abs(got - want) <= ulp)),
         "q4gemv: NPU result matches numpy to one ulp",
+    )
+
+
+def run_call(script, has_npu, proj):
+    x = torch.from_numpy(
+        np.random.default_rng(4).standard_normal(1024).astype(np.float32)
+    )
+    y = torch.zeros(128, dtype=torch.float32)
+    kw = dict(S=script)
+    text = module_text(call_sk, (x, y, 1), kw, proj)
+    helper = re.search(r"func\.func private @(\S*sumsq_at\S*)\((.*?)\)", text)
+    check(bool(helper), "call: a noinline function stays a function of its own")
+    check(
+        bool(helper) and text.count(f"call @{helper[1]}(") == 1,
+        "call: the core calls it (once, in its loop over the streams)",
+    )
+    check(
+        bool(helper)
+        and "memref<*x" not in helper[2]
+        and "memref<1xf32, 2 : i32>" in helper[2],
+        "call: its buffers are passed as L1 pointers, not unranked descriptors",
+    )
+    if not has_npu:
+        return
+    from triton.backends.amd_triton_npu.driver_scope import driver_scope
+
+    with driver_scope("npu"):
+        call_sk[(1,)](x, y, 1, **kw)
+    a = x.numpy().astype(np.float64).reshape(4, 8, 32)
+    want = (a * a).sum(1) + 1.0
+    got = y.numpy().reshape(4, 32)
+    check(
+        bool(np.allclose(got, want, rtol=1e-5)),
+        "call: NPU result matches numpy (the call's writes seen after it)",
     )
 
 
@@ -1713,6 +1838,8 @@ def main():
             run_core_put(direct, has_npu, os.path.join(tmp, "core_put"))
             print("q4gemv:", flush=True)
             run_q4gemv(vector, has_npu, os.path.join(tmp, "q4gemv"))
+            print("call:", flush=True)
+            run_call(vector, has_npu, os.path.join(tmp, "call"))
             print("proj16:", flush=True)
             run_proj16(vector, has_npu, os.path.join(tmp, "proj16"))
             for name, (kernel, extra, kwargs, ref, n) in CASES.items():

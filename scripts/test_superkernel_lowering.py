@@ -15,11 +15,17 @@
   tool args       air.backend's opt_args and llc_args reach aircc as one -Xopt
                   or -Xllc each, commas kept
   call buffers    a buffer only a call reads stays, with the call, through the
-                  herds' rewrites; one nothing reads goes
+                  herds' rewrites; one nothing reads goes; a write before a
+                  call is not forwarded to a read after it
+  helper args     an out-of-line function's L1 buffer parameters become
+                  memref<1xT> pointers, each call passing the buffer itself
   write through   a core's vector writes into a buffer it sends, through a
                   view of it, name the buffer, at the view's offset, so that
                   AIR orders them before the transfers that send the buffer;
                   writes into a buffer nothing sends stay on their views
+  rounding        a herd's rounding_mode goes on its vector ops that round
+                  to bf16 (truncf, mulf, ...) as arith's roundingmode; float32
+                  and scalar ops keep none; an unknown mode is an error
 
 Needs no NPU.
 
@@ -435,7 +441,8 @@ module {
         S._unhide_call_buffers(m.operation)
         h = herd_of(m)
         casts = S._ops_named(h, "builtin.unrealized_conversion_cast")
-        return h, not casts and m.operation.verify()
+        marks = S._ops_named(h, S._CALL_BUFFER)
+        return h, not casts and not marks and m.operation.verify()
 
     def owners(op):
         return [v.owner.name for v in op.operands]
@@ -481,6 +488,23 @@ module {
         "call buffers: a call with a result is not given casts",
     )
 
+    # A vector written before the call is not forwarded past it to a read
+    # after it: the call may write the buffer.
+    m = module("""
+      %w = arith.constant dense<2.0> : vector<8xf32>
+      vector.transfer_write %w, %buf[%c0] {in_bounds = [true]} : vector<8xf32>, memref<8xf32, 2>
+      func.call @use(%buf) : (memref<8xf32, 2>) -> ()
+      %r = vector.transfer_read %buf[%c0], %x {in_bounds = [true]} : memref<8xf32, 2>, vector<8xf32>
+      vector.transfer_write %r, %buf[%c0] {in_bounds = [true]} : vector<8xf32>, memref<8xf32, 2>
+      func.call @use(%buf) : (memref<8xf32, 2>) -> ()
+""")
+    h, clean = herds(m)
+    check(
+        len(S._ops_named(h, "vector.transfer_read")) == 1,
+        "call buffers: a write before a call is not forwarded to a read after it",
+    )
+    check(clean, "call buffers: no marker is left after a forwarding check")
+
     # Casts not made here are not undone.
     m = module("""
       %c = builtin.unrealized_conversion_cast %buf : memref<8xf32, 2> to memref<8xf32, 2>
@@ -493,6 +517,51 @@ module {
         owners(call) == ["builtin.unrealized_conversion_cast"],
         "call buffers: a herd's own cast stays",
     )
+
+
+def helper_args():
+    print("helper args")
+    m = Module.parse("""
+module {
+  func.func private @h(%a: memref<*xf32, 2 : i32>, %n: i32) attributes {air.core_helper} {
+    %c0 = arith.constant 0 : index
+    %v = memref.reinterpret_cast %a to offset: [4], sizes: [4], strides: [1] : memref<*xf32, 2 : i32> to memref<4xf32, strided<[1], offset: 4>, 2 : i32>
+    %x = arith.constant 1.0 : f32
+    memref.store %x, %v[%c0] : memref<4xf32, strided<[1], offset: 4>, 2 : i32>
+    return
+  }
+  func.func @f(%n: i32) {
+    %c1 = arith.constant 1 : index
+    air.herd tile (%tx, %ty) in (%sx=%c1, %sy=%c1) args(%k=%n) : i32 {
+      %buf = memref.alloc() : memref<16xf32, 2 : i32>
+      %s = memref.memory_space_cast %buf : memref<16xf32, 2 : i32> to memref<16xf32>
+      %u = memref.cast %s : memref<16xf32> to memref<*xf32>
+      %l = memref.memory_space_cast %u : memref<*xf32> to memref<*xf32, 2 : i32>
+      func.call @h(%l, %k) : (memref<*xf32, 2 : i32>, i32) -> ()
+    }
+    return
+  }
+}
+""")
+    S._rank_helper_args(m)
+    text = str(m)
+    check(
+        "@h(%arg0: memref<1xf32, 2 : i32>, %arg1: i32)" in text,
+        "helper args: an unranked L1 parameter becomes memref<1xf32> (a pointer)",
+    )
+    call = S._ops_named(herd_of(m), "func.call")[0]
+    rc = call.operands[0].owner
+    check(
+        rc.name == "memref.reinterpret_cast"
+        and rc.operands[0].owner.name == "memref.alloc",
+        "helper args: the call passes the core's buffer itself, from its start",
+    )
+    check(
+        "memref<*x" not in text.split("func.func @f", 1)[1],
+        "helper args: the casts to an unranked memref are gone from the caller",
+    )
+    m.operation.verify()
+    check(True, "helper args: the module verifies")
 
 
 def bd_wraps():
@@ -596,6 +665,36 @@ module {
     )
 
 
+def rounding():
+    print("rounding")
+    m = Module.parse(
+        herd_module("""      %a = arith.constant dense<1.5> : vector<32xf32>
+      %t = arith.truncf %a : vector<32xf32> to vector<32xbf16>
+      %p = arith.mulf %t, %t : vector<32xbf16>
+      %q = arith.mulf %a, %a : vector<32xf32>
+      %s = arith.constant 2.5 : f32
+      %u = arith.truncf %s : f32 to bf16""")
+    )
+    S._round_bf16_results(m, "downward")
+    ops = {n: S._ops_named(herd_of(m), n) for n in ("arith.truncf", "arith.mulf")}
+    mode = lambda o: (  # noqa: E731
+        str(o.attributes["roundingmode"]) if "roundingmode" in o.attributes else None
+    )
+    tv, ts = ops["arith.truncf"]
+    mb, mf = ops["arith.mulf"]
+    check(mode(tv) is not None, "a vector truncf to bf16 takes the mode")
+    check(mode(mb) is not None, "a bf16 vector mulf takes the mode")
+    check(mode(mf) is None, "a float32 vector mulf keeps none")
+    check(mode(ts) is None, "a scalar truncf keeps none")
+    m.operation.verify()
+    check("downward" in str(m), "the module prints arith's downward mode")
+    try:
+        L._ROUNDING_MODES.index("floor")
+        check(False, "floor is not a mode")
+    except ValueError:
+        check(True, "an unknown mode is no mode")
+
+
 def main():
     with Context() as ctx, Location.unknown():
         ctx.allow_unregistered_dialects = True
@@ -606,6 +705,8 @@ def main():
         call_buffers()
         write_through()
         bd_wraps()
+        rounding()
+        helper_args()
     herd_depth()
     tool_args()
     elf_parameters()

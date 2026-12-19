@@ -35,7 +35,11 @@ kernel may not read it. Any other kernel is split over its cores by its
 `schedule`: the path of a transform script whose `@__transform_main` takes,
 after the payload, one `!transform.param<i64>` per core dimension, for use
 as `num_threads`. `at` gives the (column, row) of a herd's corner; AIR's
-placer places the herds without it.
+placer places the herds without it. `rounding_mode`, an arith rounding mode
+name ("downward", "to_nearest_even", ...), is how the herd's vector results
+round to bf16, as mlir-air's air.api herd takes it: a herd standing in for a
+C++ kernel passes the mode that kernel runs in (one a core). Absent, the
+compiler chooses.
 
 The loop over the waves must have a constexpr trip count. Ints computed from
 the wave index, such as `wave * 2 + 1` or `air.table(values, wave)`, are
@@ -71,9 +75,10 @@ class _PartitionContext:
     its own, and marks it with the herd's settings. The functions it
     calls stay out of line as well, so that the backend finds the kernels."""
 
-    def __init__(self, step, index, cores, schedule, at, name, ddr=()):
+    def __init__(self, step, index, cores, schedule, at, name, ddr=(), rounding=None):
         self.step, self.index = step, index
         self.cores, self.schedule, self.at, self.name = cores, schedule, at, name
+        self.rounding = rounding
         self.marked = False
         # the positions of the herd's function's arguments that are DDR
         # buffers, and once it is compiled, their values
@@ -83,6 +88,12 @@ class _PartitionContext:
         return f"_H{self.step}"
 
     def initialize_callee(self, fn, builder):
+        # out of line until the backend has found the kernels; air.inline
+        # marks the functions it then inlines (those not noinline)
+        # (the function in generic form: its attributes last)
+        attrs = fn.str_nodebug().rstrip().rsplit("{", 1)[-1]
+        if "noinline = true" not in attrs:
+            fn.set_attr("air.inline", builder.get_bool_attr(True))
         fn.set_attr("noinline", builder.get_bool_attr(True))
         if self.marked:
             return
@@ -95,9 +106,22 @@ class _PartitionContext:
         fn.set_attr("air.cores_y", i32(self.cores[1]))
         fn.set_attr("air.schedule", builder.get_string_attr(self.schedule))
         fn.set_attr("air.name", builder.get_string_attr(self.name))
+        if self.rounding is not None:
+            fn.set_attr("air.rounding_mode", builder.get_string_attr(self.rounding))
         if self.at is not None:
             fn.set_attr("air.at_col", i32(self.at[0]))
             fn.set_attr("air.at_row", i32(self.at[1]))
+
+
+# the arith rounding modes a herd's rounding_mode may name (mlir-air's air.api
+# herd takes the same)
+_ROUNDING_MODES = (
+    "to_nearest_even",
+    "downward",
+    "upward",
+    "toward_zero",
+    "to_nearest_away",
+)
 
 
 def _values(seq):
@@ -141,10 +165,26 @@ def _in_herd():
 
 
 @core.builtin
-def herd(fn, args, size, schedule, name=None, at=None, _semantic=None, _generator=None):
+def herd(
+    fn,
+    args,
+    size,
+    schedule,
+    name=None,
+    at=None,
+    rounding_mode=None,
+    _semantic=None,
+    _generator=None,
+):
     """Run `fn` on `args` as a herd of `size` cores; see the module's
     documentation."""
     fn = core._unwrap_if_constexpr(fn)
+    rounding_mode = core._unwrap_if_constexpr(rounding_mode)
+    if rounding_mode is not None and rounding_mode not in _ROUNDING_MODES:
+        raise ValueError(
+            f"herd {fn.__name__}: rounding_mode={rounding_mode!r} is not an "
+            f"arith rounding mode; use one of {sorted(_ROUNDING_MODES)}"
+        )
     schedule = core._unwrap_if_constexpr(schedule)
     if not isinstance(schedule, str):
         raise ValueError(f"herd {fn.__name__}: the schedule must be a path")
@@ -160,7 +200,9 @@ def herd(fn, args, size, schedule, name=None, at=None, _semantic=None, _generato
         for i, a in enumerate(values)
         if a.type.is_ptr() and a.handle.id() not in _onchip(_generator)
     ]
-    ctx = _PartitionContext(step, 0, _shape(size), schedule, corner, name, ddr)
+    ctx = _PartitionContext(
+        step, 0, _shape(size), schedule, corner, name, ddr, rounding_mode
+    )
     token = _HERD.set(_HERD.get() + 1)
     try:
         _generator.call_JitFunction(
@@ -503,6 +545,7 @@ def _dma(
             _semantic,
             _generator,
             dest,
+            own=not _is_ddr(buf, _generator),
         )
     if _in_herd():
         return _core_dma(
@@ -567,15 +610,15 @@ def _record_transfer(prefix, operands, kind, name, sizes, strides, indices, _sem
     b.call(module.get_function(symbol), [o.handle for o in operands])
 
 
-def _core_transfer(
-    kind, name, buf, offsets, sizes, strides, indices, _semantic, _generator, dest
-):
+def _core_transfer(kind, name, buf, offsets, sizes, strides, indices, _semantic, _generator, dest, own=False,):  # fmt: skip
     """A kernel's transfer between a channel and a DDR buffer its herd is
     passed, or a buffer of the core's own in a pattern of more than one
     dimension: the core starts a DMA of the buffer's `sizes` elements at
     `offsets` with `strides`, which may be computed on the core. Recorded as
     a call of a function declared for it, taking the channel, the buffer,
-    the offsets, the indices and the dest; the declaration holds the rest."""
+    the offsets, the indices and the dest; the declaration holds the rest.
+    `own`: the buffer is the core's own, which the call keeps as its last
+    operand (see superkernel_jit._transfers_as_scalars)."""
     b = _semantic.builder
     module = _generator.module
     if any(not isinstance(v, int) for v in sizes):
@@ -588,7 +631,7 @@ def _core_transfer(
         operands.append(_i32(dest, _semantic))
     _record_transfer(
         "air.transfer.", operands, kind, name, sizes, strides, indices, _semantic,
-        _generator, **{"air.dma_dest": dest is not None},
+        _generator, **{"air.dma_dest": dest is not None, "air.dma_own": own},
     )  # fmt: skip
 
 

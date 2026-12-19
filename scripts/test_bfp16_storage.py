@@ -702,6 +702,16 @@ def tile_store(
 
 
 @triton.jit
+def tile16_store(
+    X, Q, R0: tl.constexpr, K0: tl.constexpr, BK: tl.constexpr, S: tl.constexpr
+):
+    Q = bfp16(Q, "air_tiles", tl.float32)
+    om, ok = tl.arange(0, 16), tl.arange(0, BK)
+    x = tl.load(X + om[:, None] * BK + ok[None, :])
+    tl.store(Q + (R0 + om)[:, None] * S + (K0 + ok)[None, :], x)
+
+
+@triton.jit
 def tile_update(Q):
     """An in-place update of one tile: the load and the store use the same
     pointers, so they can share one view of the argument."""
@@ -744,10 +754,10 @@ def _store_ir(kernel, dtype, *args, **kw):
     return _asm(kernel, x, q, *args, **kw)["ttsharedir"]
 
 
-def _encodes(ir):
+def _encodes(ir, stride=256):
     return re.findall(
         r"aievec\.encode_bfp16_blocks %\w+\[%(\w+)\], %\w+\[%(\w+)\] "
-        r"\{blocks = (\d+) : i64, inner = 2 : i64, stride = 256 : i64\}",
+        rf"\{{blocks = (\d+) : i64, inner = 2 : i64, stride = {stride} : i64\}}",
         ir,
     )
 
@@ -756,9 +766,9 @@ def _constants(ir):
     return dict(re.findall(r"%(\w+) = arith\.constant (\d+) : index", ir))
 
 
-def _store_offsets(ir):
+def _store_offsets(ir, stride=256):
     c = _constants(ir)
-    return [(int(c[f]), int(c[o]), int(n)) for f, o, n in _encodes(ir)]
+    return [(int(c[f]), int(c[o]), int(n)) for f, o, n in _encodes(ir, stride)]
 
 
 def test_air_tiles_store():
@@ -785,6 +795,35 @@ def test_air_tiles_store_k_half():
     got = _store_offsets(_store_ir(tile_store, torch.bfloat16, 0, 0, 64, 128))
     if got != [(0, 0, 8), (128, 2304, 8)]:
         raise AssertionError(f"first half: {got}")
+
+
+def test_air_tiles_store_k_quarter():
+    """A K quarter of a tile: 4 column blocks a row block pair, quarter 3
+    3 * 576 bytes into the tile."""
+    got = _store_offsets(_store_ir(tile_store, torch.bfloat16, 32, 96, 32, 128))
+    if got != [(0, 4608 + 1728, 4), (128, 4608 + 2304 + 1728, 4)]:
+        raise AssertionError(f"quarter 3 of the second tile: {got}")
+
+
+def test_air_tiles_store_16_rows():
+    """A 16-row tile, as the row-split GEMM's A (one row block pair, 2304
+    bytes; the tensor's tiles are 16-row tiles): one encode of its column
+    blocks, the scratch [tk/8][2][8][8]. Its K quarter 1 at row 16, column
+    128 of a 256-column tensor: tile (1, 1), 3 * 2304 bytes in, then 576."""
+    x = torch.zeros(16, 32, dtype=torch.float32)
+    q = torch.zeros(2304 * 4, dtype=torch.uint8)
+    ir = _asm(tile16_store, x, q, 16, 160, 32, 256)["ttsharedir"]
+    if "{bfp16_scratch} : memref<4x2x8x8xf32>" not in ir:
+        raise AssertionError("no scratch buffer [4][2][8][8]")
+    got = _store_offsets(ir, stride=128)
+    if got != [(0, 3 * 2304 + 576, 4)]:
+        raise AssertionError(f"encodes (source, byte offset, blocks): {got}")
+    x = torch.zeros(16, 128, dtype=torch.float32)
+    got = _store_offsets(
+        _asm(tile16_store, x, q, 0, 0, 128, 128)["ttsharedir"], stride=128
+    )
+    if got != [(0, 0, 16)]:
+        raise AssertionError(f"a whole 16-row tile: {got}")
 
 
 def test_air_tiles_store_f32():
@@ -828,8 +867,9 @@ def test_rejects_unsupported_stores():
     x = torch.zeros(32, 128, dtype=torch.bfloat16)
     q = torch.zeros(4608 * 4, dtype=torch.uint8)
     _raises('stores take the "air_tiles" layout only', rows_store, x, q)
-    _raises("one 32x128 tile or one of its K halves", tile_store, x, q, 0, 0, 32, 128)
+    _raises("one 32x128 tile or 16-row tile", tile_store, x, q, 0, 0, 16, 128)
     _raises("is not on its tiles", tile_store, x, q, 0, 32, 64, 128)
+    _raises("is not on its tiles", tile_store, x, q, 0, 16, 32, 128)
     _raises("stores need static sizes, strides and offset", tile_store_dyn, x, q, 32)
 
 
