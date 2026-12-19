@@ -3003,7 +3003,16 @@ def _ttshared_to_air(
         return air_module
 
 
-def _generate_launcher(constants, signature, kernel_name):
+def _generate_launcher(constants, signature, kernel_name, written=None):
+    """Generate the C++ launcher for an xclbin. ``written`` are the positional
+    indices of the pointer arguments the kernel may store to
+    (``codegen.written_pointer_args``), copied back after the run; None for
+    all of them."""
+    out_args = [
+        i
+        for i, ty in signature.items()
+        if i not in constants and ty[0] == "*" and (written is None or i in written)
+    ]
     arg_decls = ", ".join(f"{ty_to_cpp(ty)} arg{i}" for i, ty in signature.items())
     args_format = "".join([format_of(extracted_type(ty)) for ty in signature.values()])
     format = "iiiOOOO" + args_format
@@ -3175,9 +3184,7 @@ static void _launch(std::string &err, int gridX, int gridY, int gridZ, {', '.joi
 
     if (verbosity >= 1)
         std::cout << "Copying results." << std::endl;
-    // TODO: Assuming the last tensor is the only output tensor.
-    bo_{next((i for i, ty in reversed(signature.items()) if i not in constants and ty[0] == "*"), None)}.sync(XCL_BO_SYNC_BO_FROM_DEVICE);
-    memcpy(arg{next((i for i, ty in reversed(signature.items()) if i not in constants and ty[0] == "*"), None)}, buf{next((i for i, ty in reversed(signature.items()) if i not in constants and ty[0] == "*"), None)}, size{next((i for i, ty in reversed(signature.items()) if i not in constants and ty[0] == "*"), None)});
+    {' '.join(f'bo_{i}.sync(XCL_BO_SYNC_BO_FROM_DEVICE); memcpy(arg{i}, buf{i}, size{i});' for i in out_args)}
 
     if (verbosity >= 1)
         std::cout << "Launch finished." << std::endl;
@@ -3276,11 +3283,15 @@ def _common_header_hash():
         return "missing"
 
 
-def _generate_elf_launcher(constants, signature, kernel_name, write_only=()):
+def _generate_elf_launcher(
+    constants, signature, kernel_name, write_only=(), written=None
+):
     """Generate C++ launcher code using XRT ELF APIs (for NPU2/AIE2P only).
 
     ``write_only`` are positional indices of pointer arguments that are not
-    staged host-to-device (``npu_config.skip_write_only_upload``).
+    staged host-to-device (``npu_config.skip_write_only_upload``). ``written``
+    are those the kernel may store to (``codegen.written_pointer_args``),
+    copied back after the run; None for all of them.
     """
     arg_decls = ", ".join(f"{ty_to_cpp(ty)} arg{i}" for i, ty in signature.items())
     args_format = "".join([format_of(extracted_type(ty)) for ty in signature.values()])
@@ -3297,14 +3308,7 @@ def _generate_elf_launcher(constants, signature, kernel_name, write_only=()):
     ptr_args = [
         (i, ty) for i, ty in signature.items() if i not in constants and ty[0] == "*"
     ]
-    last_ptr_idx = next(
-        (
-            i
-            for i, ty in reversed(signature.items())
-            if i not in constants and ty[0] == "*"
-        ),
-        None,
-    )
+    out_args = [i for i, ty in ptr_args if written is None or i in written]
 
     # Build set_arg lines for kernel invocation
     set_arg_lines = "\n    ".join(
@@ -3660,10 +3664,9 @@ static void _launch(std::string &err, int gridX, int gridY, int gridZ, {', '.joi
 
     if (verbosity >= 1)
         std::cout << "Copying results." << std::endl;
-    // TODO: Assuming the last tensor is the only output tensor.
-    b.bo_{last_ptr_idx}.sync(XCL_BO_SYNC_BO_FROM_DEVICE);
+    {' '.join(f'b.bo_{i}.sync(XCL_BO_SYNC_BO_FROM_DEVICE);' for i in out_args)}
     run_lock.unlock();
-    if (buf{last_ptr_idx} != arg{last_ptr_idx}) tritonNpuStagingCopy(arg{last_ptr_idx}, buf{last_ptr_idx}, size{last_ptr_idx});
+    {' '.join(f'if (buf{i} != arg{i}) tritonNpuStagingCopy(arg{i}, buf{i}, size{i});' for i in out_args)}
 
     if (verbosity >= 1)
         std::cout << "Launch finished." << std::endl;
@@ -4735,10 +4738,14 @@ class NPULauncher(object):
                         if npu_config.skip_write_only_upload
                         else ()
                     ),
+                    written=written_pointer_args(src),
                 )
             else:
                 launcher_src = _generate_launcher(
-                    constants, signature, self.kernel_placeholder_name
+                    constants,
+                    signature,
+                    self.kernel_placeholder_name,
+                    written=written_pointer_args(src),
                 )
             link_profile = "xrt"
 
