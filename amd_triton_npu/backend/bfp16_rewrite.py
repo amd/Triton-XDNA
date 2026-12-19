@@ -710,7 +710,7 @@ def _rewrite_store(f, arg, rc, layout, mid):
 #   element.
 #
 # f32 -> f16 rounds to nearest even; values past the f16 range become inf, NaN
-# becomes inf. f16 -> f32 is exact. f16 -> bf16 rounds to nearest even, f16
+# a quiet NaN. f16 -> f32 is exact. f16 -> bf16 rounds to nearest even, f16
 # subnormals to 0.
 
 
@@ -807,7 +807,7 @@ def _f16_bits_to_f32_bits(o, h):
 
 def _f32_bits_to_f16_bits(o, f):
     """f16 bits (i32, low 16) of f32 bits `f` (i32): nearest even, out of
-    range to inf, NaN to inf."""
+    range to inf, NaN to a quiet NaN of its sign."""
     sign = o.and_(o.shru(f, 16), 0x8000)
     mag = o.and_(f, 0x7FFFFFFF)
     # rebias 127 -> 15 (- 112 << 23), round 23 mantissa bits to 10
@@ -824,6 +824,10 @@ def _f32_bits_to_f16_bits(o, f):
     sub = o.shru(o.add(o.add(big, o.sub(half, 1)), o.and_(o.shru(big, r), 1)), r)
     is_sub = o.sub(o.c(0), o.min(o.max(o.sub(o.c(113), e), 0), 1))
     h = o.or_(o.and_(h, o.sub(o.c(-1), is_sub)), o.and_(sub, is_sub))
+    # A NaN (exponent all ones, a mantissa) has become inf above: make it a
+    # quiet NaN.
+    is_nan = o.min(o.max(o.sub(mag, 0x7F800000), 0), 1)
+    h = o.or_(h, o.and_(o.c(0x200), o.sub(o.c(0), is_nan)))
     return o.or_(h, sign)
 
 

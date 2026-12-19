@@ -95,6 +95,35 @@ func.func @k(%a: tensor<64xf32>, %b: tensor<64xf32>) -> tensor<64xf32> {
 }
 """
 
+# x + s, s a scalar argument the body captures.
+CAPTURED = """
+#map = affine_map<(d0) -> (d0)>
+func.func @k(%a: tensor<64xf32>, %s: f32) -> tensor<64xf32> {
+  %e = tensor.empty() : tensor<64xf32>
+  %r = linalg.generic {indexing_maps = [#map, #map], iterator_types = ["parallel"]} ins(%a : tensor<64xf32>) outs(%e : tensor<64xf32>) {
+  ^bb0(%x: f32, %o: f32):
+    %v = arith.addf %x, %s : f32
+    linalg.yield %v : f32
+  } -> tensor<64xf32>
+  return %r : tensor<64xf32>
+}
+"""
+
+# a + b, b a row added to every row of a.
+BROADCAST = """
+#row = affine_map<(d0, d1) -> (d1)>
+#map = affine_map<(d0, d1) -> (d0, d1)>
+func.func @k(%a: tensor<8x64xf32>, %b: tensor<64xf32>) -> tensor<8x64xf32> {
+  %e = tensor.empty() : tensor<8x64xf32>
+  %r = linalg.generic {indexing_maps = [#map, #row, #map], iterator_types = ["parallel", "parallel"]} ins(%a, %b : tensor<8x64xf32>, tensor<64xf32>) outs(%e : tensor<8x64xf32>) {
+  ^bb0(%x: f32, %y: f32, %o: f32):
+    %v = arith.addf %x, %y : f32
+    linalg.yield %v : f32
+  } -> tensor<8x64xf32>
+  return %r : tensor<8x64xf32>
+}
+"""
+
 
 def vadd(t="f32", n=98432, op=None):
     op = op or ("arith.addi" if t.startswith("i") else "arith.addf")
@@ -129,10 +158,19 @@ def check_detection(driver):
         ("an i32 add", vadd("i32")),
         ("a reduction", ROWSUM),
         ("two elementwise ops", TWO_OPS),
+        ("a row broadcast over the rows of the other input", BROADCAST),
     ]
     for what, src in cases:
         info = driver._detect_elementwise(air_input(src, air.ir.Context()))
         check(info is None, f"{what}: not an elementwise schedule")
+    try:
+        info = driver._detect_elementwise(air_input(CAPTURED, air.ir.Context()))
+        check(
+            info is not None and info["types"] == ["f32", "f32"],
+            f"x + a scalar it captures: {info and info['types']}",
+        )
+    except Exception as e:
+        check(False, f"x + a scalar it captures: {type(e).__name__}: {e}")
 
 
 def check_generation(driver):

@@ -1765,22 +1765,45 @@ def _get_transform_ir_string(matmul_info=None, elementwise_info=None):
 
 def _detect_elementwise(module):
     """The schedule parameters of a kernel whose only linalg op is one
-    elementwise op (upstream's linalg-specialize-generic-ops recognizes it), or
-    None: {"types": the element types of its operands, "npu_version"}."""
+    elementwise generic, or None: {"types": the element types of its
+    operands, "npu_version"}. The generic must read and write tensors of one
+    shape through identity maps (what the schedule flattens and splits), and
+    be an elementwise op: one upstream's linalg-specialize-generic-ops makes a
+    linalg.elementwise of."""
+    ops = [
+        o
+        for o in _walk(module.operation)
+        if o.name.startswith("linalg.") and o.name != "linalg.yield"
+    ]
+    if len(ops) != 1 or ops[0].name != "linalg.generic":
+        return None
+    op = ops[0]
+    kinds = [str(t) for t in op.attributes["iterator_types"]]
+    if any(t != "#linalg.iterator_type<parallel>" for t in kinds):
+        return None
+    ds = ",".join(f"d{i}" for i in range(len(kinds)))
+    if any(
+        str(m).replace(" ", "") != f"affine_map<({ds})->({ds})>"
+        for m in op.attributes["indexing_maps"]
+    ):
+        return None
+    tensors = []
+    for x in op.operands:
+        try:
+            tensors.append(RankedTensorType(x.type))
+        except ValueError:
+            return None  # a scalar or a buffer
+    if len({tuple(t.shape) for t in tensors}) != 1:
+        return None
+    types = [str(t.element_type) for t in tensors]
+    if not set(types) <= {"f32", "bf16", "f16"}:
+        return None
     probe = Module.parse(str(module), context=module.context)
     air.passmanager.PassManager.parse(
         "builtin.module(func.func(linalg-specialize-generic-ops))",
         context=module.context,
     ).run(probe.operation)
-    ops = [
-        o
-        for o in _walk(probe.operation)
-        if o.name.startswith("linalg.") and o.name != "linalg.yield"
-    ]
-    if len(ops) != 1 or ops[0].name != "linalg.elementwise":
-        return None
-    types = [str(ShapedType(x.type).element_type) for x in ops[0].operands]
-    if not set(types) <= {"f32", "bf16", "f16"}:
+    if not any(o.name == "linalg.elementwise" for o in _walk(probe.operation)):
         return None
     return {"types": types, "npu_version": detect_npu_version()}
 
@@ -2820,6 +2843,11 @@ def _normalize_tiles(func, grid, st, part, dest, view):
         for key, (ext, _) in stored.items():
             if ext[d] != max(0, min(extent[d] - key[d] * tile[d], tile[d])):
                 raise _Decline("a stored part that is not the matrix's")
+    # A program that stores nothing (more blocks than the matrix fills) would
+    # store a whole tile: the padding path does not clip a launch whose
+    # extent is a multiple of the tile.
+    if any(0 in ext for ext, _ in stored.values()):
+        raise _Decline("a program that stores nothing")
 
     # For each tile buffer, the first piece must cover every element the
     # stored part reaches, and the other pieces none of them.
@@ -2827,7 +2855,25 @@ def _normalize_tiles(func, grid, st, part, dest, view):
     pids = list(func.regions[0].blocks[0].arguments)[-3:]
     loads = [(_Load(alloc), dims) for alloc, dims in _tiles(part.operands[0]).items()]
     whole = tuple(range(len(tile)))
-    if not all(tuple(dims) == whole for _, dims in loads):
+    elementwise = all(tuple(dims) == whole for _, dims in loads)
+    if elementwise and len(tile) > 1:
+        # The padding path clips each input along one launch dim; a 2-D tile
+        # of an elementwise kernel needs both.
+        raise _Decline("an elementwise tile that is not 1-D")
+    if elementwise:
+        # Each load must move with the tile, as the store does, for the
+        # padding path to clip it along the vector.
+        for load, _ in loads:
+            view = load.first[2]
+            stride = _mixed(view, *STRIDES)[0]
+
+            def offset(p, view=view):
+                env = {**grid_env, pids[0]: p, pids[1]: 0, pids[2]: 0}
+                return _ints(_Eval(env, [EVAL_BUDGET]), view, OFFSETS)[0]
+
+            if not isinstance(stride, int) or offset(1) - offset(0) != tile[0] * stride:
+                raise _Decline("a load that does not move with the tile")
+    if not elementwise:
         # A contraction: A, padded along its rows, must be the first argument
         # and B, padded along its columns, the second, as the padding path
         # assumes where their offsets do not say.

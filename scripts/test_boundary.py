@@ -196,6 +196,40 @@ def run(M, N, K, kernel=None):
     return driver.normalize_boundary(src, grid), src, grid
 
 
+def elementwise_2d(M, N, block):
+    """out = x + 1 over an M x N matrix in block x block tiles, a program per
+    tile on a 2-D grid, specialized. None without the NPU backend."""
+    import os
+
+    os.environ.setdefault("AMD_TRITON_NPU_TARGET", "npu2")
+    try:
+        import torch
+        import triton
+        import triton.language as tl
+        from triton.backends.amd_triton_npu import codegen
+
+        sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "examples"))
+        import benchmark
+
+        benchmark.select_npu_backend()
+    except ImportError:
+        return None
+
+    @triton.jit
+    def add_one(x_ptr, o_ptr, M, N, B: tl.constexpr):
+        r = tl.program_id(0) * B + tl.arange(0, B)[:, None]
+        c = tl.program_id(1) * B + tl.arange(0, B)[None, :]
+        m = (r < M) & (c < N)
+        tl.store(o_ptr + r * N + c, tl.load(x_ptr + r * N + c, mask=m) + 1.0, mask=m)
+
+    x = torch.zeros(M, N)
+    grid = (triton.cdiv(M, block), triton.cdiv(N, block), 1)
+    k = add_one.warmup(x, x, M, N, B=block, grid=grid[:2])
+    asm = k.asm["ttsharedir"]
+    asm = asm if isinstance(asm, bytes) else asm.encode()
+    return codegen.specialize(asm, {2: M, 3: N}, grid)
+
+
 def store_offsets(src, grid):
     """The host offsets the kernel's programs store their tiles at."""
     from air.ir import Context, Module
@@ -461,6 +495,32 @@ def main():
         )
         check(k_tail is None, "no K tail")
         check("memref.subview" not in src, "the load and the store take whole blocks")
+
+    print("1-D tiles the padding path cannot clip:")
+    empty = VEC.replace("arith.constant 100 : index", "arith.constant 64 : index")
+    check(
+        driver.normalize_boundary(empty.encode(), (2, 1, 1)) is None,
+        "64 elements in two blocks of 64: the second stores nothing",
+    )
+    fixed = VEC.replace(
+        "%src = memref.reinterpret_cast %arg0 to offset: [%off]",
+        "%zero = arith.constant 0 : index\n"
+        "  %src = memref.reinterpret_cast %arg0 to offset: [%zero]",
+    )
+    check(
+        driver.normalize_boundary(fixed.encode(), (2, 1, 1)) is None,
+        "a load at a fixed offset, not moving with the tile",
+    )
+
+    print("a 2-D elementwise tile (100 x 100 in 64 x 64 tiles):")
+    src2d = elementwise_2d(100, 100, 64)
+    if src2d is None:
+        check(False, "compiled")
+    else:
+        check(
+            driver.normalize_boundary(src2d, (2, 2, 1)) is None,
+            "left as it is: its inputs would need padding along both dims",
+        )
 
     print("a row minus its max, the row masked (100 of 128, -inf past it):")
     check(
