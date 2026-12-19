@@ -279,9 +279,17 @@ class NPUBackend(BaseBackend):
                 text = _allow_fp_contraction(text)
             return _optimize_ttsharedir(text, metadata)
 
-        stages["ttsharedir"] = lambda src, metadata: _superkernel_ttir(
-            src, metadata
-        ) or ttsharedir(src, metadata)
+        def lower(src, metadata):
+            text = _superkernel_ttir(src, metadata) or ttsharedir(src, metadata)
+            # The shared memory a program uses, in the GPU's terms: a
+            # program's segment spans the array, L2 included (see
+            # NPUUtils.get_device_properties).
+            from .driver import array_resources, detect_npu_version
+
+            metadata["shared"] = array_resources(detect_npu_version())[1]
+            return text
+
+        stages["ttsharedir"] = lower
 
     @functools.lru_cache()
     def hash(self):
