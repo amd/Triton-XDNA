@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: MIT
 """Compile the fused decode's AIE kernels with Peano.
 
-The decode links six hand-written AIE kernels -- seven on the PLE engine, which
+The decode links four hand-written AIE kernels -- five on the PLE engine, which
 adds its own `ple.cc`. mlir-air's Makefile builds them and this used to shell
 out to it; doing the compiler invocations here instead means `FusedDecodeOp`
 needs mlir-air's *sources* rather than its build system, and everything else
@@ -10,13 +10,13 @@ the compile needs -- Peano and the aie_api headers -- already comes from wheels
 this repo pins.
 
 It is also most of what `make compile-decode` was waiting for: measured at
-~12 s for all six, against ~15 min for the delegated target, nearly all of
+~12 s for all four, against ~15 min for the delegated target, nearly all of
 which was building templates we then relower ourselves.
 
 Outputs are cached on a hash of the source, the flags and the compiler, so a
 rebuild is free unless something that matters changed.
 
-    python decode_kernels.py            # build (or reuse) all six
+    python decode_kernels.py            # build (or reuse) all four
     python decode_kernels.py --force    # ignore the cache
 """
 
@@ -37,16 +37,16 @@ import registry  # noqa: E402
 # Makefile, which found both the hard way:
 #
 #   attn_qk/attn_kv MUST be -O1  -- -O2 deadlocks the attention do-while loop
-#   the other four  MUST be -O2  -- rope miscompiles at -O1
+#   the others      MUST be -O2
 #
-# Neither failure is a build error. One hangs the device, the other returns
-# wrong tokens.
-NONATTN_KERNELS = ("proj_qmm", "rms_residual", "glu", "rope")
+# A wrong level is not a build error: the device hangs or returns wrong
+# tokens. The RMS norms and the rope are vector ops in the AIR program.
+NONATTN_KERNELS = ("proj_qmm", "glu")
 ATTN_KERNELS = ("attn_qk", "attn_kv")
 
-#: Kernels an engine adds to those six, compiled out of its OWN `kernels/` at
+#: Kernels an engine adds to those four, compiled out of its OWN `kernels/` at
 #: the -O2 group's level. The PLE fork's `ple.cc` is the only one: it takes the
-#: other six from its parent's directory, at its parent's optimization levels,
+#: other four from its parent's directory, at its parent's optimization levels,
 #: and adds this. See `fused_decode_ple/Makefile`.
 ENGINE_KERNELS = {
     "fused_decode": (),
@@ -241,7 +241,7 @@ def build(spec=None, src_dir=None, out_dir=None, force=False, verbose=True, part
     """Compile every kernel `spec`'s engine links. Returns their paths.
 
     `src_dir` is the SHARED engine's directory whichever engine is in play: it
-    holds the six kernels and the headers both engines compile against. Only
+    holds the four kernels and the headers both engines compile against. Only
     the extras in `ENGINE_KERNELS` come from elsewhere. `parts` is the build's
     `kv_parts`, if any.
     """

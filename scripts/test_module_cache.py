@@ -47,7 +47,8 @@ class Lookups(dict):
         return super().__contains__(key)
 
 
-ASM = b"module { tt.func @k() { tt.return } }"
+# launch parses the IR it is given, which is triton-shared output (func, not tt).
+ASM = b"module { func.func @k() { return } }"
 PLACEHOLDER = "KERNEL_NAME_PLACEHOLDER"
 METADATA = (None,) * 6 + ("k",)  # kernel_metadata[6] is the kernel name
 
@@ -91,6 +92,21 @@ def test_cache_key():
         check(
             state == "miss" and key_b != key_a,
             "the same IR with another launcher does not reuse its module",
+        )
+
+        # Shapes that differ only in their boundary tiles share IR and grid.
+        c300 = drv.compile_module(
+            f"launcher a {PLACEHOLDER}(x)", PLACEHOLDER, actual_sizes="300,64,1"
+        )
+        c310 = drv.compile_module(
+            f"launcher a {PLACEHOLDER}(x)", PLACEHOLDER, actual_sizes="310,64,1"
+        )
+        _, key_300 = launch(c300)
+        drv._global_module_cache[key_300] = "module 300"
+        state, key_310 = launch(c310)
+        check(
+            state == "miss" and key_310 != key_300,
+            "the same IR with other actual sizes does not reuse its module",
         )
 
         npu_config.core_stack_size = npu_config.core_stack_size * 2

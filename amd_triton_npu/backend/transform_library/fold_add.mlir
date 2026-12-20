@@ -39,19 +39,23 @@ transform.named_sequence @fold_add_into_matmul_init(
       ops{["linalg.matmul", "linalg.batch_matmul"]} in %fold_f
       : (!transform.any_op) -> !transform.any_op
 
-  // Suppressed per op: a contraction whose consumer is a store or a cast has
-  // nothing to fold.
-  %fold_raw = transform.get_consumers_of_result %fold_mm[0]
-      : (!transform.any_op) -> !transform.any_op
-  // The add reads the matmul in both `ins` and `outs`, so it comes back twice,
-  // and `foreach` rejects a handle naming one payload op twice.
-  %fold_use = transform.merge_handles deduplicate %fold_raw : !transform.any_op
-  transform.foreach %fold_use : !transform.any_op {
-  ^fold_bb1(%fold_one: !transform.any_op):
-    transform.sequence %fold_one : !transform.any_op failures(suppress) {
-    ^fold_bb2(%fold_x: !transform.any_op):
-      transform.structured.specialize %fold_x emit_category = true
-          : (!transform.any_op) -> !transform.any_op
+  // The consumers of each contraction in turn (a K loop and its peeled last
+  // step are two). Suppressed per op: a contraction whose consumer is a store
+  // or a cast has nothing to fold.
+  transform.foreach %fold_mm : !transform.any_op {
+  ^fold_bb0(%fold_one_mm: !transform.any_op):
+    %fold_raw = transform.get_consumers_of_result %fold_one_mm[0]
+        : (!transform.any_op) -> !transform.any_op
+    // The add reads the matmul in both `ins` and `outs`, so it comes back
+    // twice, and `foreach` rejects a handle naming one payload op twice.
+    %fold_use = transform.merge_handles deduplicate %fold_raw : !transform.any_op
+    transform.foreach %fold_use : !transform.any_op {
+    ^fold_bb1(%fold_one: !transform.any_op):
+      transform.sequence %fold_one : !transform.any_op failures(suppress) {
+      ^fold_bb2(%fold_x: !transform.any_op):
+        transform.structured.specialize %fold_x emit_category = true
+            : (!transform.any_op) -> !transform.any_op
+      }
     }
   }
 
