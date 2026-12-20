@@ -124,7 +124,11 @@ class Engine(R.Reference):
         if not hasattr(self, "_npu"):
             self._npu = None
             bs = [b for b in self.placement.values() if b != "cpu"]
-            if bs and all(type(b).__name__ == "NpuBackend" for b in bs):
+            # Not with host experts (`npu-cpu`): the decoder runs every routed
+            # expert on the NPU.
+            if bs and all(
+                type(b).__name__ == "NpuBackend" and not b.x_rows for b in bs
+            ):
                 from .npu_decode import NpuDecode
 
                 self._npu = NpuDecode(self, self.decode_rows)
@@ -136,7 +140,8 @@ class Engine(R.Reference):
         if self.fast() is not None:
             return self.fast().forward(ids)
         d = self.npu_decoder()
-        if d is not None and len(ids) == 1:
+        if d is not None and len(ids) == 1 and self.pos:
+            # (a first token has no prompt state to seed the decoder from)
             return d.step(ids[0])
         if d is not None and d.seeded is self.tokens:
             # (the decoder's tokens left the states on the device)
