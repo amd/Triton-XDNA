@@ -167,11 +167,16 @@ class NpuDecode:
 
     # ---- state ----
 
+    def _check(self, pos):
+        """A token at `pos` fits the cache, and the indexer still selects
+        every key (past its dense reach the model attends a selection)."""
+        if pos + 1 > self.kvrows or pos >= W.IDX_POOL * W.IDX_TOPK:
+            raise RuntimeError(f"position {pos}: past the decoder's cache")
+
     def seed(self):
         """The layers' state from the engine, as the prompt left it."""
         e, w = self.e, self.e.w
-        if e.pos + 1 > self.kvrows or e.pos >= W.IDX_POOL * W.IDX_TOPK:
-            raise RuntimeError(f"position {e.pos}: past the decoder's cache")
+        self._check(e.pos)
         for p in self.parts:
             t = p["rs"].tensors
             c = np.stack([P.conv_row(w, l, e.conv[l].numpy()) for l in p["gdn"]])
@@ -239,8 +244,7 @@ class NpuDecode:
         if self.seeded is not e.tokens:
             self.seed()
         pos = e.pos
-        if pos + 1 > self.kvrows:
-            raise RuntimeError(f"position {pos}: past the decoder's cache")
+        self._check(pos)
         e.tokens += [int(tok)]
         tm = self.times
         t0 = time.perf_counter()

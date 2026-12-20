@@ -24,7 +24,8 @@ def main(prefill_cls, config, doc=None, argv=None):
     """Run `prefill_cls` for the example whose `config` module is bound.
 
     `--backend` choices are the rows of the class's `PLACEMENT`, and `--ops`
-    names its `NPU_OPS`. `--kv-out` is offered only where `SAVES_KV_NPZ`.
+    names its `NPU_OPS`. `--kv-out` is offered only where `SAVES_KV_NPZ`, and
+    `--compare-cpu` only where the class has `share_weights_from`.
     """
     ap = argparse.ArgumentParser(
         description=doc, formatter_class=argparse.RawDescriptionHelpFormatter
@@ -45,11 +46,12 @@ def main(prefill_cls, config, doc=None, argv=None):
         ap.add_argument(
             "--kv-out", default=None, help="write the decode handoff npz here"
         )
-    ap.add_argument(
-        "--compare-cpu",
-        action="store_true",
-        help="also run the CPU reference and report per-layer KV divergence",
-    )
+    if hasattr(prefill_cls, "share_weights_from"):
+        ap.add_argument(
+            "--compare-cpu",
+            action="store_true",
+            help="also run the CPU reference and report per-layer KV divergence",
+        )
     args = ap.parse_args(argv)
 
     ids = (
@@ -94,7 +96,7 @@ def main(prefill_cls, config, doc=None, argv=None):
         print(f"[prefill] first token {first} (gate not applicable)")
         verdict = "PASS"
 
-    if args.compare_cpu and args.backend != "cpu":
+    if getattr(args, "compare_cpu", False) and args.backend != "cpu":
         ref = prefill_cls(backend="cpu", n_layers=args.n_layers, max_seq=args.max_seq)
         # Shares everything the class lists in `WEIGHT_ATTRS`.
         ref.share_weights_from(m)
