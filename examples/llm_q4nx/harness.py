@@ -1394,7 +1394,7 @@ def main(spec, cfg, prefill_cls, doc=None, argv=None):
 
         # The decode gate. Everything above this line is prefill: the
         # first-token check cannot see the builder environment, -DMODEL_TYPE,
-        # GLU_SLICE, the core stack, or which driver API was used, because all
+        # the core stack, or which driver API was used, because all
         # of those live in the artifact this generation just ran.
         rc = _decode_gate(air, spec, cfg, args, ids, out)
     finally:

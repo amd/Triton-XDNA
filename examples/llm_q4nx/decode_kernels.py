@@ -41,10 +41,10 @@ import registry  # noqa: E402
 #
 # A wrong level is not a build error: the device hangs or returns wrong
 # tokens. The RMS norms and the rope are vector ops in the AIR program.
-NONATTN_KERNELS = ("proj_qmm", "glu")
+NONATTN_KERNELS = ("proj_qmm",)
 ATTN_KERNELS = ("attn_qk", "attn_kv")
 
-#: Kernels an engine adds to those four, compiled out of its OWN `kernels/` at
+#: Kernels an engine adds to those three, compiled out of its OWN `kernels/` at
 #: the -O2 group's level. The PLE fork's `ple.cc` is the only one: it takes the
 #: other four from its parent's directory, at its parent's optimization levels,
 #: and adds this. See `fused_decode_ple/Makefile`.
@@ -71,9 +71,9 @@ BASE_FLAGS = (
     "-DAIE_API_EMULATE_BFLOAT16_MMUL_WITH_BFP16",
 )
 
-#: One cache file per model: the kernels differ by -DMODEL_TYPE and
-#: -DGLU_SLICE_EXPECTED, and two models sharing a cache file would each see the
-#: other's entries as its own and skip a rebuild it needs.
+#: One cache file per model: the kernels differ by -DMODEL_TYPE, and two
+#: models sharing a cache file would each see the other's entries as its own
+#: and skip a rebuild it needs.
 CACHE_FILE_FMT = ".decode_kernels.{model_type}.json"
 
 
@@ -138,19 +138,6 @@ def _builder_const(spec, name, env):
     """The builder's integer `name` under `env`, as text, or None."""
     v = _builder_print(spec, name, env)
     return v if v is not None and v.isdigit() else None
-
-
-def glu_slice_expected(spec):
-    """The builder's own GLU_SLICE for this model, or None.
-
-    `glu.cc` checks its compile-time slice against `GLU_SLICE_EXPECTED` and the
-    builder derives that from the model's egress-round parity, so the two have
-    to be told the same thing. mlir-air's Makefile asks the builder rather than
-    tabulating it (fused_decode/Makefile:65), and so does this -- a table would
-    be one more thing to get silently wrong per model. None leaves the define
-    off, exactly as the Makefile's `$(if ...)` does.
-    """
-    return _builder_const(spec, "GLU_SLICE", spec.decode_env)
 
 
 def round_nearest(spec):
@@ -253,15 +240,11 @@ def build(spec=None, src_dir=None, out_dir=None, force=False, verbose=True, part
         raise SystemExit(f"no kernels/ under {src_dir}")
     os.makedirs(out_dir, exist_ok=True)
 
-    # Both defines are model-specific and neither failure is a build error:
-    # the wrong MODEL_TYPE compiles and decodes to garbage, and a GLU_SLICE
-    # mismatch trips glu.cc's own static check.
+    # MODEL_TYPE is model-specific and a wrong one is not a build error: it
+    # compiles and decodes to garbage.
     defines = [f"-DMODEL_TYPE={spec.model_type}"]
     if round_nearest(spec):
         defines.append("-DDECODE_ROUND_NEAREST")
-    glu_slice = glu_slice_expected(spec)
-    if glu_slice is not None:
-        defines.append(f"-DGLU_SLICE_EXPECTED={glu_slice}")
     # The kernels' default is one part.
     if parts and parts > 1:
         defines.append(f"-DATTN_KV_PARTS={parts}")

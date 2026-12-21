@@ -931,8 +931,9 @@ def _geglu_kernel(G, U, Y, C2: tl.constexpr, K: tl.constexpr, BLOCK: tl.constexp
 
     Substituting the usual `x * sigmoid(1.702x)` fast GELU (which is what
     examples/gelu uses) is a different function and still ruled out: mlir-air's
-    decode runs gelu_tanh in `glu.cc`, so an approximation here would make the
-    prefill and the decode disagree about the model.
+    decode runs gelu_tanh in its GLU (fused_decode's lut_glu), so an
+    approximation here would make the prefill and the decode disagree about the
+    model.
 
     `tl.extra.cuda.libdevice.tanh` is not CUDA here. It emits
     `tt.extern_elementwise` naming `__nv_tanhf`, triton-shared maps that symbol

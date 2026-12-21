@@ -31,8 +31,8 @@ import triton.language as tl
 #: The GeGLU constants, spelled as `kernels._geglu_kernel` spells them: `C2` is
 #: *twice* sqrt(2/pi) because `tanh(z) = 2*sigmoid(2z) - 1` turns
 #: gelu_pytorch_tanh into the exact `x * sigmoid(2z)`. Not an approximation, and
-#: not a second definition -- mlir-air's decode runs gelu_tanh in `glu.cc`, and
-#: all three have to agree about the model.
+#: not a second definition -- mlir-air's decode runs gelu_tanh in its GLU
+#: (fused_decode's lut_glu), and all three have to agree about the model.
 _GELU_2C = 1.5957691216057308
 _GELU_K = 0.044715
 
