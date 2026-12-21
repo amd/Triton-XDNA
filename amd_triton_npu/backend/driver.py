@@ -1857,24 +1857,146 @@ def _detect_rows(module):
                     lengths.add(st.shape[0])
     if not types or not types <= {"f32", "bf16"} or len(lengths) != 1:
         return None
-    return {
+    length = lengths.pop()
+    info = {
         "types": sorted(types),
-        "length": lengths.pop(),
+        "length": length,
         "npu_version": detect_npu_version(),
     }
+    if length * (4 if "f32" in types else 2) <= _ROW_IN_L1:
+        return info
+    # A row too long for a core's memory goes through it in chunks: the part
+    # its load reads (the rest is the load's padding) and the rest each
+    # divided into chunks of whole vectors.
+    valid = _loaded_length(foralls, length)
+    lanes = _row_lanes(types, npu_version=info["npu_version"])
+    if valid is None or valid % lanes or (length - valid) % lanes:
+        return None
+    return {**info, "valid": valid}
 
 
-def _rows_transform(types, length, npu_version):
+#: marks a module whose loops share channels (aircc --fuse-sequential-loops)
+_SEQUENTIAL_LOOPS = "npu.fuse_sequential_loops"
+#: the longest row (in bytes) a core holds whole; a longer one is streamed
+_ROW_IN_L1 = 16384
+#: the largest chunk (in bytes) of a streamed row
+_ROW_CHUNK = 4096
+
+
+def _row_lanes(types, npu_version):
+    """The vector width of the row schedule for element types `types`."""
+    return 32 if set(types) == {"bf16"} and npu_version != "npu1" else 16
+
+
+def _loaded_length(foralls, length):
+    """How much of the rows of `length` elements in `foralls` their load
+    reads: the size of the copy into the start of each row's buffer (the rest
+    is the load's padding), the same for all; None when that is not so."""
+    sizes = set()
+    for forall in foralls:
+        for o in _walk(forall):
+            if o.name != "memref.alloc" or MemRefType(o.results[0].type).shape != [
+                length
+            ]:
+                continue
+            loaded = length
+            for u in o.results[0].uses:
+                sub = u.owner.operation
+                if sub.name != "memref.subview" or _mixed(sub, *OFFSETS) != [0]:
+                    continue
+                if any(
+                    w.owner.operation.name == "memref.copy" and w.operand_number == 1
+                    for w in sub.results[0].uses
+                ):
+                    loaded = _mixed(sub, *SIZES)[0]
+            sizes.add(loaded)
+    if len(sizes) != 1 or not isinstance(next(iter(sizes)), int):
+        return None
+    return sizes.pop()
+
+
+def _row_chunk(n, lanes, nbytes):
+    """The largest chunk of whole vectors of `lanes` that divides `n` and
+    holds at most _ROW_CHUNK bytes of `nbytes`-byte elements."""
+    most = max(lanes, _ROW_CHUNK // nbytes)
+    return max(c for c in range(lanes, min(n, most) + 1, lanes) if n % c == 0)
+
+
+def _rows_transform(types, length, npu_version, valid=None):
     """The schedule of a kernel `distribute_rows` spread over cores: each
     core's body fused (elementwise ops into one another, so that a row is
     read by each reduction and then by the last elementwise op), bufferized,
     tiled to vector width and vectorized; its forall becomes the herd. The
     f32 ops the cores have no vector form of run in bf16: a row's max is then
     the max rounded to bf16, and exp is the AIE2P exp2 instruction's. The
-    driver then places the herd's buffers in L1."""
-    lanes = 32 if set(types) == {"bf16"} and npu_version != "npu1" else 16
+    driver then places the herd's buffers in L1.
+
+    With `valid` (how much of a row its load reads), the row is too long for
+    a core's memory: each op is split where the load's padding starts and
+    each part tiled into chunks, each chunk of the row copied into the
+    core's memory; then (see _stream_rows) the chunks come straight from the
+    load's source or its padding, and go straight to the store's
+    destination. A reduction then reads its elementwise producer's operands
+    rather than a row of its results."""
+    lanes = _row_lanes(types, npu_version)
     # A row shorter than a vector is one; vectors divide a longer one.
     lanes = math.gcd(lanes, length)
+    chunks = ""
+    if valid is not None:
+        nbytes = 4 if "f32" in types else 2
+        parts = []
+        if valid:
+            parts.append(("head", _row_chunk(valid, lanes, nbytes)))
+        if valid < length:
+            parts.append(("tail", _row_chunk(length - valid, lanes, nbytes)))
+        if len(parts) == 2:
+            split = f"""
+      %parts = transform.structured.split %g after {valid} {{dimension = 0}}
+          : !transform.any_op
+      %head, %tail = transform.split_handle %parts
+          : (!transform.any_op) -> (!transform.any_op, !transform.any_op)"""
+        else:
+            split = f"""
+      %{parts[0][0]} = transform.cast %g : !transform.any_op to !transform.any_op"""
+        tiles = "".join(
+            f"""
+      %t_{name}, %l_{name} = transform.structured.tile_using_for %{name}
+          tile_sizes [{chunk}] : (!transform.any_op) -> (!transform.any_op, !transform.any_op)"""
+            for name, chunk in parts
+        )
+        chunks = f"""
+    %row_ops = transform.structured.match ops{{["linalg.generic"]}} in %arg1
+        : (!transform.any_op) -> !transform.any_op
+    transform.foreach %row_ops : !transform.any_op {{
+    ^bb0(%g: !transform.any_op):{split}{tiles}
+    }}
+    transform.include @canonicalize_with_cse failures(propagate)
+        (%arg1) : (!transform.any_op) -> ()
+    %chunk_ops = transform.structured.match ops{{["linalg.generic"]}} in %arg1
+        : (!transform.any_op) -> !transform.any_op
+    transform.foreach %chunk_ops : !transform.any_op {{
+    ^bb0(%c: !transform.any_op):
+      %padded, %pad, %copy = transform.structured.pad %c <{{
+          padding_values=["0.0", "0.0"], padding_dimensions=[0],
+          nofold_flags=[1, 1], copy_back_op="linalg.copy"}}>
+          : (!transform.any_op) -> (!transform.any_op, !transform.any_op, !transform.any_op)
+      %pad_dps = transform.structured.rewrite_in_destination_passing_style %pad
+          : (!transform.any_op) -> !transform.any_op
+      %in = transform.get_producer_of_operand %padded[0]
+          : (!transform.any_op) -> (!transform.any_op)
+      %in_l1, %in_new = transform.structured.bufferize_to_allocation %in
+          <{{memory_space = 2, bufferize_destination_only, emit_dealloc}}> : !transform.any_op
+    }}
+    transform.include @canonicalize_with_cse failures(propagate)
+        (%arg1) : (!transform.any_op) -> ()"""
+        # (reductions generalized first, so that exp fuses into the sum)
+        generalize_first = """
+    %reduces0 = transform.structured.match ops{["linalg.reduce"]} in %arg1
+        : (!transform.any_op) -> !transform.any_op
+    %reduces0_g = transform.structured.generalize %reduces0
+        : (!transform.any_op) -> !transform.any_op"""
+    else:
+        generalize_first = ""
     casts = "".join(
         f"""
     %c{i} = transform.structured.match ops{{["{op}"]}}{attrs} in %arg1
@@ -1902,13 +2024,13 @@ module attributes {{transform.with_named_sequence}} {{
   transform.named_sequence @__transform_main(
       %arg1: !transform.any_op {{transform.readonly}}) {{
     transform.include @canonicalize_with_fold_dims failures(propagate)
-        (%arg1) : (!transform.any_op) -> ()
+        (%arg1) : (!transform.any_op) -> (){generalize_first}
     %func = transform.structured.match ops{{["func.func"]}} in %arg1
         : (!transform.any_op) -> !transform.any_op
     %fused = transform.air.fuse_elementwise_linalg %func
         : (!transform.any_op) -> !transform.any_op
     transform.include @canonicalize_with_cse failures(propagate)
-        (%arg1) : (!transform.any_op) -> ()
+        (%arg1) : (!transform.any_op) -> (){chunks}
     transform.include @one_shot_bufferize failures(propagate)
         (%arg1) : (!transform.any_op) -> ()
     transform.include @post_bufferize_cleanup failures(propagate)
@@ -3241,6 +3363,356 @@ def _fill_the_rest(op):
         fill.operands[1] = rest
 
 
+def _views(v):
+    """The buffer `v` is a view of (through subviews and casts), and the
+    subviews from it to `v`, outermost first."""
+    chain = []
+    o = _owner(v)
+    while o is not None and o.name in ("memref.subview", "memref.cast"):
+        if o.name == "memref.subview":
+            chain.append(o)
+        v = o.operands[0]
+        o = _owner(v)
+    return v, chain[::-1]
+
+
+def _window(v):
+    """The elements [first, last + 1) of its buffer that `v`, a rank-1
+    unit-stride view of it, lies in (the outermost subview's), None unless
+    static."""
+    buf, chain = _views(v)
+    if any(_mixed(o, *STRIDES) != [1] for o in chain):
+        return None
+    shape = MemRefType(buf.type).shape
+    if shape[0] == DYNAMIC:
+        return None
+    if not chain:
+        return 0, shape[0]
+    off, size = _mixed(chain[0], *OFFSETS)[0], _mixed(chain[0], *SIZES)[0]
+    if isinstance(off, tuple):
+        # (a chunk at a loop's offset: somewhere in the buffer)
+        return 0, shape[0]
+    if isinstance(size, tuple):
+        return None
+    return off, off + size
+
+
+def _view_on(root, chain, shift, ip):
+    """`chain` (as `_views` gives it) rebuilt on `root`, its outermost
+    offset moved by `shift`, at `ip`."""
+    from air.dialects import memref
+
+    v = root
+    with ip, Location.unknown():
+        for k, sub in enumerate(chain):
+            offs, sizes = _mixed(sub, *OFFSETS), _mixed(sub, *SIZES)
+            static_offs = [DYNAMIC if isinstance(x, tuple) else x for x in offs]
+            static_sizes = [DYNAMIC if isinstance(x, tuple) else x for x in sizes]
+            if k == 0 and shift:
+                # (_window gives a dynamic offset the whole buffer, which
+                # only a view of all of it holds: no shift then)
+                assert static_offs[0] != DYNAMIC
+                static_offs[0] += shift
+            vt = MemRefType(v.type)
+            v = memref.SubViewOp(
+                MemRefType.get(
+                    static_sizes,
+                    vt.element_type,
+                    Attribute.parse("strided<[1], offset: ?>"),
+                    vt.memory_space,
+                ),
+                v,
+                [sub.operands[x[0]] for x in offs if isinstance(x, tuple)],
+                [sub.operands[x[0]] for x in sizes if isinstance(x, tuple)],
+                [],
+                DenseI64ArrayAttr.get(static_offs),
+                DenseI64ArrayAttr.get(static_sizes),
+                DenseI64ArrayAttr.get([1]),
+            ).result
+    return v
+
+
+def _hoist(v, before):
+    """Move what defines `v` in the block of `before`, and what that uses,
+    up to just before `before` when it comes after it."""
+    o = _owner(v)
+    if o is None or o.parent != before.parent:
+        return
+    for x in o.operands:
+        _hoist(x, before)
+    if before.is_before_in_block(o):
+        o.move_before(before)
+
+
+def _effects_inside(loop):
+    """Whether everything `loop` writes is a buffer allocated in it."""
+    for o in _walk(loop):
+        if o.name == "memref.copy":
+            written = [o.operands[1]]
+        elif o.name in ("memref.store", "vector.transfer_write"):
+            written = [o.operands[1]]
+        elif o.name.startswith("linalg."):
+            written = [x for x in o.operands if isinstance(x.type, MemRefType)][-1:]
+        elif o.name in ("func.call", "air.dma_memcpy_nd"):
+            return False
+        else:
+            continue
+        for w in written:
+            buf = _owner(_views(w)[0])
+            if buf is None or buf.name != "memref.alloc":
+                return False
+            p = buf.parent
+            while p is not None and p != loop:
+                p = p.parent
+            if p is None:
+                return False
+    return True
+
+
+def _stream_rows(module, length):
+    """In each herd of `module`, the row schedule's chunks of a row too long
+    for a core (see _rows_transform) taken straight from where the row comes
+    from, and put straight where it goes: a chunk of the row's buffer that its
+    load copied there is copied from the load's source instead, one that the
+    load's padding filled is filled; a chunk of the result's buffer that is
+    then stored is stored, one that is not is not computed. The row's and the
+    result's buffers (of `length` elements) are then gone. Returns whether
+    every herd's were."""
+    herds = [o for o in _walk(module.operation) if o.name == "air.herd"]
+    done = True
+    for herd in herds:
+        allocs = [
+            o
+            for o in _walk(herd)
+            if o.name == "memref.alloc"
+            and MemRefType(o.results[0].type).shape == [length]
+        ]
+        for alloc in allocs:
+            if not (_forward_loaded(alloc) or _forward_stored(alloc)):
+                done = False
+        _erase_idle_loops(herd)
+        for alloc in allocs:
+            _erase_unused(alloc)
+        blocks = []
+        for loop in [o for o in _walk(herd) if o.name == "scf.for"]:
+            b = _block_of(loop)
+            if not any(b == x for x in blocks):
+                blocks.append(b)
+        for b in blocks:
+            _share_loop_buffers(b)
+    return done
+
+
+def _erase_idle_loops(op):
+    """Erase the loops in `op` that write nothing but buffers of their own."""
+    for region in op.regions:
+        for block in region.blocks:
+            for o in list(block.operations):
+                o = o.operation
+                if o.name == "scf.for" and _effects_inside(o):
+                    o.erase()
+                else:
+                    _erase_idle_loops(o)
+
+
+def _block_of(op):
+    """The block `op` is in."""
+    for region in op.parent.regions:
+        for block in region.blocks:
+            if any(o.operation == op for o in block.operations):
+                return block
+    return None
+
+
+def _share_loop_buffers(block):
+    """The buffers the loops of `block` (run one after the other) allocate
+    each for itself, the k-th of a type in one loop and in another, made one
+    buffer allocated before them: the chunks of a streamed row's passes go
+    through the same core memory, and so can share a channel (aircc
+    --fuse-sequential-loops)."""
+    shared = {}  # (type, k) -> the alloc kept
+    for o in list(block.operations):
+        loop = o.operation
+        if loop.name != "scf.for":
+            continue
+        seen = {}
+        for a in list(loop.regions[0].blocks[0].operations):
+            a = a.operation
+            if a.name != "memref.alloc" or len(a.operands):
+                continue
+            t = str(a.results[0].type)
+            k = seen[t] = seen.get(t, -1) + 1
+            for u in list(a.results[0].uses):
+                if u.owner.operation.name == "memref.dealloc":
+                    u.owner.operation.erase()
+            if (t, k) not in shared:
+                a.move_before(loop)
+                shared[(t, k)] = a
+            else:
+                a.results[0].replace_all_uses_with(shared[(t, k)].results[0])
+                a.erase()
+
+
+def _accesses(buf):
+    """The copies from and to views of `buf`, and whether it has other users:
+    (reads, writes, fills, other)."""
+    reads, writes, fills, other = [], [], [], False
+    stack = [buf.results[0]]
+    while stack:
+        v = stack.pop()
+        for u in v.uses:
+            o = u.owner.operation
+            if o.name in ("memref.subview", "memref.cast"):
+                stack.append(o.results[0])
+            elif o.name == "memref.copy":
+                (reads if u.operand_number == 0 else writes).append(o)
+            elif o.name == "linalg.fill" and u.operand_number == 1:
+                fills.append(o)
+            elif o.name != "memref.dealloc":
+                other = True
+    return reads, writes, fills, other
+
+
+def _forward_loaded(alloc):
+    """A row's buffer that a copy and a fill write (the load) and copies of
+    its chunks read: each chunk copied from the copy's source or filled
+    instead."""
+    reads, writes, fills, other = _accesses(alloc)
+    if other or len(writes) > 1 or len(fills) > 1 or not reads:
+        return False
+    sources = []  # (window, the writer)
+    for w in writes + fills:
+        if w.parent != (writes + fills)[0].parent:
+            return False
+        win = _window(w.operands[1])
+        if win is None:
+            return False
+        sources.append((win, w))
+    plan = []
+    for r in reads:
+        win = _window(r.operands[0])
+        if win is None or any(
+            _top(r, w) is None or not w.is_before_in_block(_top(r, w))
+            for _, w in sources
+        ):
+            return False
+        hit = [(sw, w) for sw, w in sources if sw[0] <= win[0] and win[1] <= sw[1]]
+        if not hit:
+            return False
+        plan.append((r, *hit[0]))
+    for r, sw, w in plan:
+        if w.name == "memref.copy":
+            # the chunk's offset in the copy's source: its offset in the
+            # buffer, less where the copy put the source's start
+            inner = _views(r.operands[0])[1]
+            src_view = _view_on(w.operands[0], inner, -sw[0], InsertionPoint(r))
+            r.operands[0] = src_view
+        else:
+            fill = w.clone(InsertionPoint(r))
+            fill.operands[1] = r.operands[1]
+            r.erase()
+    for w in writes + fills:
+        w.erase()
+    return True
+
+
+def _top(op, anchor):
+    """The ancestor of `op` (or `op`) in the block of `anchor`, None if it
+    has none there."""
+    target = anchor.parent
+    while op is not None:
+        parent = op.parent
+        if parent is None:
+            return None
+        if parent == target:
+            return op
+        op = parent
+    return None
+
+
+def _forward_stored(alloc):
+    """A result's buffer that copies of its chunks write and one copy
+    stores (its part in the store's window, at least): each chunk in the
+    window stored instead, the others not written."""
+    reads, writes, fills, other = _accesses(alloc)
+    # (a read in whose block every write lies, after them)
+    stores = [
+        r
+        for r in reads
+        if writes
+        and all(
+            _top(w, r) is not None and _top(w, r).is_before_in_block(r) for w in writes
+        )
+    ]
+    if other or fills or len(stores) != 1:
+        return False
+    store = stores[0]
+    win = _window(store.operands[0])
+    if win is None:
+        return False
+    plan = []
+    for w in writes:
+        ww = _window(w.operands[1])
+        if ww is None:
+            return False
+        if win[0] <= ww[0] and ww[1] <= win[1]:
+            plan.append((w, True))
+        elif ww[1] <= win[0] or win[1] <= ww[0]:
+            plan.append((w, False))
+        else:
+            return False
+    for r in reads:
+        if r is store:
+            continue
+        rw = _window(r.operands[0])
+        # (a chunk of the result read back, as a computation's initial
+        # value, only outside the window: it goes with its computation)
+        if rw is None or not (rw[1] <= win[0] or win[1] <= rw[0]):
+            return False
+    dest = store.operands[1]
+    first = store
+    for w in writes:
+        if _top(w, store).is_before_in_block(first):
+            first = _top(w, store)
+    _hoist(dest, first)
+    for w, stored in plan:
+        if stored:
+            inner = _views(w.operands[1])[1]
+            w.operands[1] = _view_on(dest, inner, -win[0], InsertionPoint(w))
+        else:
+            w.erase()
+    store.erase()
+    return True
+
+
+def _erase_unused(alloc):
+    """Erase `alloc` and its views when nothing but deallocs and unused
+    views use it."""
+
+    def dead(v):
+        return all(
+            u.owner.operation.name == "memref.dealloc"
+            or (
+                u.owner.operation.name in ("memref.subview", "memref.cast")
+                and dead(u.owner.operation.results[0])
+            )
+            for u in v.uses
+        )
+
+    if not dead(alloc.results[0]):
+        return
+
+    def erase(v):
+        for u in list(v.uses):
+            o = u.owner.operation
+            if o.name in ("memref.subview", "memref.cast"):
+                erase(o.results[0])
+            o.erase()
+
+    erase(alloc.results[0])
+    alloc.erase()
+
+
 def _on_a_core(m, func, ctx):
     """`m` with the body of `func` (but its constants) in a forall of one
     core."""
@@ -3437,6 +3909,14 @@ def _ttshared_to_air(
         )
         transform_ir = Module.parse(transform_ir_string, context=air_context)
         run_transform(transform_ir, air_module)
+        if rows_info and "valid" in rows_info:
+            if _stream_rows(air_module, rows_info["length"]):
+                # (read by launch: the passes over a row share channels)
+                air_module.operation.attributes[_SEQUENTIAL_LOOPS] = UnitAttr.get(
+                    air_context
+                )
+            else:
+                _log("a streamed row's buffers are left in the core's memory")
         if rows_info:
             # The herd's buffers, each core's row and what it computes from
             # it, are the core's.
@@ -5065,8 +5545,14 @@ def compile_module(
                     bf16_emulation=effective_bf16,
                     stack_size=npu_config.core_stack_size,
                     # A peeled K tail's transfers share the loop's channels
-                    # and buffers, after the loop's.
-                    extra_args=["--fuse-sequential-loops"] if k_tail else None,
+                    # and buffers, after the loop's; so do a streamed row's
+                    # passes.
+                    extra_args=(
+                        ["--fuse-sequential-loops"]
+                        if k_tail
+                        or _SEQUENTIAL_LOOPS in air_output.operation.attributes
+                        else None
+                    ),
                 )
 
                 # Cache format-specific artifacts first, then the .so last.

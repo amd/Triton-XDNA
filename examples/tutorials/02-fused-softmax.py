@@ -157,7 +157,7 @@ def softmax(x):
 
 
 # (rows, columns): the tutorial's unit test, and some of its benchmark's.
-CASES = [(1823, 781), (4096, 256), (4096, 1024), (37, 1000)]
+CASES = [(1823, 781), (4096, 256), (4096, 1024), (4096, 12672), (37, 1000)]
 
 
 def err_bound(x):

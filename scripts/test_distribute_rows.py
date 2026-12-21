@@ -15,6 +15,9 @@ as a launch would:
 - a masked row's -inf padding fills only the part the load does not write;
 - a single row is put on a core; a kernel that does not work on rows is not;
 - the row schedule makes the foralls herds, vectorized, max and exp in bf16;
+- a row too long for a core is streamed: its chunks copied from the input
+  or filled with the padding, the result's stored straight to the output,
+  the passes sharing one buffer;
 - the launchers copy back every argument a kernel may store to.
 
 Needs no NPU (the target is npu2). Exits 77 when the NPU backend is not
@@ -191,6 +194,65 @@ def main():
             check(
                 re.search(r"maxnumf.*vector<16xbf16>", t) is not None,
                 "the max on bf16 vectors",
+            )
+        except Exception as e:
+            check(False, f"{type(e).__name__}: {str(e)[:300]}")
+
+    print("a row too long for a core (12672 of 16384, f32), streamed:")
+    long_src, _ = softmax_ir(triton, torch, 4, 12672, 4)
+    long_out = driver.distribute_rows(long_src, (4, 1, 1), apart, 8)
+    lm = Module.parse(long_out.decode(), context=ctx)
+    air.passmanager.PassManager.parse(
+        "builtin.module(air-resolve-tensor-opoperand-conflicts,"
+        "air-override-memref-memory-space{scope=func memory-space=1})",
+        context=ctx,
+    ).run(lm.operation)
+    linfo = driver._detect_rows(lm)
+    check(
+        linfo is not None and linfo.get("valid") == 12672,
+        f"detected, the load reading 12672: {linfo}",
+    )
+    if linfo:
+        try:
+            script = driver._get_transform_ir_string(rows_info=linfo)
+            run_transform(Module.parse(script, context=ctx), lm)
+            check(driver._stream_rows(lm, 16384), "the row's buffers forwarded")
+            t = str(lm)
+            check(
+                re.search(r"memref\.alloc.*memref<16384x", t) is None,
+                "no buffer of a whole row is left",
+            )
+            # the three passes' chunks of the loaded part: copies straight
+            # from the input, into the one buffer the passes share
+            head = re.findall(
+                r'"memref\.copy"\(%\w+, (%\w+)\) : \(memref<704xf32, '
+                r"strided<\[1\], offset: \?>>, memref<704xf32, 2>\)",
+                t,
+            )
+            check(
+                len(head) == 3 and len(set(head)) == 1,
+                f"3 passes copy 704-element chunks from the input into one buffer: {head}",
+            )
+            # the padding's chunks: filled, in the passes that reduce; the
+            # last pass's are not stored, so not computed
+            tail_fills = re.findall(
+                r"linalg\.fill.*memref<928xf32, 2>|\(f32, memref<928xf32, 2>\)", t
+            )
+            check(
+                len(tail_fills) == 2,
+                f"the padding filled in 2 passes: {len(tail_fills)}",
+            )
+            stores = re.findall(
+                r'"memref\.copy"\(%\w+, %\w+\) : \(memref<704xf32(?:, 2 : i32)?>, '
+                r"memref<704xf32, strided<\[1\], offset: \?>>\)",
+                t,
+            )
+            check(
+                len(stores) == 1, f"chunks stored straight to the output: {len(stores)}"
+            )
+            check(
+                re.search(r"math\.exp.*vector<16xbf16>", t) is not None,
+                "exp on bf16 vectors",
             )
         except Exception as e:
             check(False, f"{type(e).__name__}: {str(e)[:300]}")
