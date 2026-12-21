@@ -40,6 +40,9 @@ SPARSE_PATHS = (
     # without it a clean checkout has no `fused_decode_ple.py` and no `ple.cc`
     # -- so Gemma4's `make compile-decode` fails before it builds anything.
     "programming_examples/fused_decode_ple",
+    # The Gated DeltaNet decode engine: Qwen4's reference decode compiles its
+    # attention kernels from here.
+    "programming_examples/fused_decode_gdn",
     "programming_examples/llms",
     # The AIE kernels the fused prefill compiles beside its own
     # (`llms/shared/fused_prefill/build.py`, which `llms` above carries).
