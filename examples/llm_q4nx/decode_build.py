@@ -46,7 +46,7 @@ import registry  # noqa: E402
 # The kernels aircc links into the module. Built by decode_kernels.py with
 # Peano (`make compile-decode` builds them before the templates); this step
 # consumes them.
-KERNEL_OBJECTS = ("proj_qmm.o",)
+KERNEL_OBJECTS = tuple(f"{n}.o" for n in decode_kernels.KERNELS)
 
 #: What each engine links beyond those. Mirrors
 #: `decode_kernels.ENGINE_KERNELS` in object form: the PLE fork's own `ple.o`,

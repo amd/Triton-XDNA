@@ -762,6 +762,7 @@ QWEN4_35B_A3B = ModelSpec(
     tokenizer_fallback="FastFlowLM/Qwen4-35B-A3B-NPU2",
     driver_api="superkernel",
     superkernel_decoder="qwen4_superkernel.decoder:SuperkernelDecoder",
+    supports_igpu=True,
 )
 
 SPECS = {

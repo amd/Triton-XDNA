@@ -254,22 +254,39 @@ class Superkernel:
         """The func's buffer arguments, in order."""
         return [t for t in self.tensors if not t.onchip]
 
-    def call(self, name, ttir, args, at, herd, schedule, cores, transfers=None):
+    def call(
+        self,
+        name,
+        ttir,
+        args,
+        at,
+        herd,
+        schedule,
+        cores,
+        transfers=None,
+        rounding_mode=None,
+    ):
         """Add a call to the wave: the kernel `name` with TTIR `ttir` (one
         public function), on `args` (per argument of that function: a Tensor,
         _Wave, _Scalar or number), on the herd `herd` with corner `at`, compiled
         with the transform script at path `schedule` into `cores` (columns,
-        rows) cores."""
+        rows) cores; its bf16 results rounded by `rounding_mode` (an arith
+        rounding mode name), if given."""
         ttshared = _ttir_to_ttsharedir(ttir)
         if self.fp_fusion:
             ttshared = _allow_fp_contraction(ttshared)
         ttshared = _optimize_ttsharedir(ttshared, {})
         ttshared = _allocate_locals(ttshared, args)
+        ttshared = _mark_helpers(ttshared)
         ttshared = _forward_copies(ttshared, args)
+        ttshared = _neighbour_buffers_in_l1(ttshared, args)
         ttshared = _mark_transfers(ttshared, transfers or {})
         with config_context(transform_tiling_script=schedule):
             m = _ttshared_to_air(ttshared, 1, 1, 1)
+        _rank_helper_args(m)
         _lower_transfers(m, transfers or {}, args)
+        if rounding_mode is not None:
+            _round_bf16_results(m, rounding_mode)
         _write_through_buffers(m)
         # A kernel that reads its herd ids runs one program a core: its
         # schedule compiles one program. Any other is split over its cores
@@ -464,6 +481,7 @@ class Superkernel:
                     per = [value[id(x)] for x in per]
                     by_buffer[_edge_key(value[id(t)], edge_buffers)] = (loop, kind, per)
             _lower_edges(top, seg, edge_buffers, by_buffer)
+            _drop_l1_casts(top)
             PassManager.parse(
                 "builtin.module(func.func(air-renumber-dma{mode=segment}))"
             ).run(top.operation)
@@ -727,18 +745,22 @@ module attributes {transform.with_named_sequence} {
 # MLIR's transform.memref.erase_dead_alloc_and_stores reads an op that
 # declares no memory effects as one that does not read its operands, so it
 # erases a buffer only result-less calls read, with the calls (twice, for a
-# call that takes it twice). So while _HERDS runs, each buffer a herd's
-# result-less call takes reaches the call through a marked cast: a use with a
-# result, which keeps the buffer.
+# call that takes it twice); and it forwards a vector write to a later read
+# past every op it takes for effect free, a call reached only through a pure
+# op among them. So while _HERDS runs, each buffer a herd's result-less call
+# takes reaches the call through an op of no registered dialect, named
+# `_CALL_BUFFER`: a use with a result, which keeps the buffer, and an op of
+# unknown effects right before the call, which stops the forwarding there.
 _CALL_BUFFER = "npu.call_buffer"
 
 
 def _hide_call_buffers(top):
     """Pass each buffer operand of the result-less calls in `top`'s herds
-    through an `unrealized_conversion_cast` marked `_CALL_BUFFER`."""
-    from air.dialects import builtin
-    from air.ir import InsertionPoint, MemRefType, UnitAttr, UnrankedMemRefType
+    through a `_CALL_BUFFER` op (`top`'s context then allows ops of
+    unregistered dialects, until `_unhide_call_buffers`)."""
+    from air.ir import InsertionPoint, MemRefType, Operation, UnrankedMemRefType
 
+    top.context.allow_unregistered_dialects = True
     for h in _ops_named(top, "air.herd"):
         for c in _ops_named(h, "func.call"):
             if len(c.results):
@@ -747,19 +769,18 @@ def _hide_call_buffers(top):
                 if not isinstance(v.type, (MemRefType, UnrankedMemRefType)):
                     continue
                 with InsertionPoint(c):
-                    cast = builtin.UnrealizedConversionCastOp([v.type], [v])
-                cast.operation.attributes[_CALL_BUFFER] = UnitAttr.get()
-                c.operands[i] = cast.result
+                    op = Operation.create(_CALL_BUFFER, results=[v.type], operands=[v])
+                c.operands[i] = op.result
 
 
 def _unhide_call_buffers(top):
-    """Undo `_hide_call_buffers`: each marked cast still in a herd is
-    replaced by its operand (a rewrite may have folded some away)."""
+    """Undo `_hide_call_buffers`: each `_CALL_BUFFER` op is replaced by its
+    operand."""
     for h in _ops_named(top, "air.herd"):
-        for c in _ops_named(h, "builtin.unrealized_conversion_cast"):
-            if _CALL_BUFFER in c.attributes:
-                c.results[0].replace_all_uses_with(c.operands[0])
-                c.erase()
+        for c in _ops_named(h, _CALL_BUFFER):
+            c.results[0].replace_all_uses_with(c.operands[0])
+            c.erase()
+    top.context.allow_unregistered_dialects = False
 
 
 #: the core array AIR places herds on, per NPU: columns, first core row,
@@ -1180,6 +1201,45 @@ def _sent(buf):
     return False
 
 
+# arith::RoundingMode, by name, in its encoding (as mlir-air's air.api herd
+# rounding_mode takes it)
+ROUNDING_MODES = {
+    "to_nearest_even": 0,
+    "downward": 1,
+    "upward": 2,
+    "toward_zero": 3,
+    "to_nearest_away": 4,
+}
+
+
+def _round_bf16_results(m, mode):
+    """Give every vector arith op of kernel module `m` that rounds its result
+    to bf16 (truncf, addf, subf, mulf, divf) the rounding mode named `mode`,
+    as mlir-air's air.api does for a herd's rounding_mode: mlir-aie then runs
+    the core in that mode (one a core). A herd standing in for a C++ kernel
+    passes the mode that kernel runs in."""
+    from air.ir import BF16Type, IntegerAttr, IntegerType, VectorType
+
+    i32 = IntegerType.get_signless(32)
+    attr = IntegerAttr.get(i32, ROUNDING_MODES[mode])
+    rounding = ("arith.truncf", "arith.addf", "arith.subf", "arith.mulf", "arith.divf")
+
+    def walk(op):
+        for region in op.regions:
+            for block in region.blocks:
+                for o in block.operations:
+                    o = o.operation
+                    if o.name in rounding and len(o.results) == 1:
+                        ty = o.results[0].type
+                        if isinstance(ty, VectorType) and isinstance(
+                            ty.element_type, BF16Type
+                        ):
+                            o.attributes["roundingmode"] = attr
+                    walk(o)
+
+    walk(m.operation)
+
+
 def _write_through_buffers(m):
     """In each herd of kernel module `m`, make the vector writes into the
     core's own buffers through views of them (memref.reinterpret_cast of a
@@ -1577,6 +1637,188 @@ def _lower_locals(seg, owns):
         holder.owner.erase()
 
 
+def _mark_helpers(ttshared):
+    """Kernel module `ttshared` with the functions its kernel calls out of line
+    (noinline Triton functions, kept by superkernel_jit) marked
+    `air.core_helper`: core code on the core's own buffers, which the
+    schedule vectorizes as the herd's body (and gives no DMAs). Their memref
+    parameters, and the views of them, are L1's (memory space 2), as the
+    buffers the kernel passes them (cast to it at each call)."""
+    from air.dialects import memref
+    from air.ir import Attribute, Context, FunctionType, InsertionPoint, Location
+    from air.ir import MemRefType, Module, StringAttr, TypeAttr, UnitAttr
+    from air.ir import UnrankedMemRefType
+
+    with Context() as ctx, Location.unknown():
+        ctx.allow_unregistered_dialects = True
+        m = Module.parse(ttshared)
+        funcs = [o for o in m.body.operations if o.operation.name == "func.func"]
+        defined = [f for f in funcs if len(f.regions[0].blocks)]
+        # (the air.* functions stand for transfers, channel ops, ...)
+        helpers = {
+            StringAttr(f.attributes["sym_name"]).value: f
+            for f in defined[1:]
+            if not StringAttr(f.attributes["sym_name"]).value.startswith("air.")
+        }
+        if not helpers:
+            return ttshared
+        l1 = Attribute.parse("2 : i32")
+
+        def in_l1(t):
+            if isinstance(t, UnrankedMemRefType):
+                return UnrankedMemRefType.get(UnrankedMemRefType(t).element_type, l1)
+            if isinstance(t, MemRefType):
+                mt = MemRefType(t)
+                return MemRefType.get(mt.shape, mt.element_type, mt.layout, l1)
+            return t
+
+        def retype_views(v):
+            for u in list(v.uses):
+                op = u.owner
+                if op.name in (
+                    "memref.reinterpret_cast",
+                    "memref.cast",
+                    "memref.subview",
+                    "memref.view",
+                ):
+                    for r in op.results:
+                        if not str(r.type).endswith("2 : i32>"):
+                            r.set_type(in_l1(r.type))
+                            retype_views(r)
+
+        for f in helpers.values():
+            f.attributes["air.core_helper"] = UnitAttr.get()
+            block = f.regions[0].blocks[0]
+            for a in block.arguments:
+                if isinstance(a.type, UnrankedMemRefType):
+                    a.set_type(in_l1(a.type))
+                    retype_views(a)
+            ft = FunctionType(TypeAttr(f.attributes["function_type"]).value)
+            f.attributes["function_type"] = TypeAttr.get(
+                FunctionType.get([a.type for a in block.arguments], list(ft.results))
+            )
+        for f in defined:
+            for op in _walk_ops(f):
+                if op.name != "func.call":
+                    continue
+                callee = str(op.attributes["callee"]).lstrip("@").strip('"')
+                if callee not in helpers:
+                    continue
+                for i, v in enumerate(list(op.operands)):
+                    if isinstance(v.type, UnrankedMemRefType) and not str(
+                        v.type
+                    ).endswith("2 : i32>"):
+                        with InsertionPoint(op):
+                            c = memref.MemorySpaceCastOp(in_l1(v.type), v)
+                        op.operands[i] = c.result
+        return str(m)
+
+
+def _rank_helper_args(m):
+    """In AIR module `m` (scheduled), the out-of-line functions' L1 buffer
+    parameters made memref<1xT>s, and each call passes the core's buffer
+    itself, as that view of its start: an unranked memref goes through a
+    descriptor the caller allocates on the stack where the call is (inside
+    its loop: the stack grows on each pass, and the callee's frame can
+    overwrite it); a core's calls pass a static memref as its pointer
+    alone. A parameter has only views, which its function's schedule made
+    (memref.reinterpret_cast: from the pointer, whatever the size)."""
+    from air.dialects import memref
+    from air.ir import FunctionType, InsertionPoint, Location, MemRefType
+    from air.ir import DenseI64ArrayAttr, OpResult, StringAttr, TypeAttr
+    from air.ir import UnrankedMemRefType
+
+    with m.context, Location.unknown():
+        helpers = {}
+        for f in m.body.operations:
+            if f.operation.name != "func.func" or "air.core_helper" not in f.attributes:
+                continue
+            name = StringAttr(f.attributes["sym_name"]).value
+            block = f.regions[0].blocks[0]
+            for a in block.arguments:
+                if not isinstance(a.type, UnrankedMemRefType):
+                    continue
+                for u in a.uses:
+                    if u.owner.name != "memref.reinterpret_cast":
+                        raise ValueError(
+                            f"{name}: a buffer parameter used other than through views"
+                        )
+                ut = UnrankedMemRefType(a.type)
+                a.set_type(MemRefType.get([1], ut.element_type, None, ut.memory_space))
+            ft = FunctionType(TypeAttr(f.attributes["function_type"]).value)
+            f.attributes["function_type"] = TypeAttr.get(
+                FunctionType.get([a.type for a in block.arguments], list(ft.results))
+            )
+            helpers[name] = [a.type for a in block.arguments]
+        if not helpers:
+            return
+
+        def root(v):
+            # the core's buffer behind the casts
+            while (
+                not isinstance(v.type, MemRefType) or str(v.type).find("2 : i32>") < 0
+            ):
+                try:
+                    op = OpResult(v).owner
+                except ValueError:
+                    return None
+                if op.name not in ("memref.cast", "memref.memory_space_cast"):
+                    return None
+                v = op.operands[0]
+            return v
+
+        for op in _walk_ops(m.operation):
+            if op.name != "func.call":
+                continue
+            callee = str(op.attributes["callee"]).lstrip("@").strip('"')
+            if callee not in helpers:
+                continue
+            for i, v in enumerate(list(op.operands)):
+                want = helpers[callee][i]
+                if v.type == want:
+                    continue
+                r = root(v)
+                if r is None:
+                    raise ValueError(
+                        f"{callee} is passed a buffer other than one of the core's own"
+                    )
+                with InsertionPoint(op):
+                    op.operands[i] = memref.ReinterpretCastOp(
+                        want,
+                        r,
+                        [],
+                        [],
+                        [],
+                        DenseI64ArrayAttr.get([0]),
+                        DenseI64ArrayAttr.get([1]),
+                        DenseI64ArrayAttr.get([1]),
+                    ).result
+                # the casts no longer used
+                while v != r:
+                    try:
+                        c = OpResult(v).owner
+                    except ValueError:
+                        break
+                    if len(list(v.uses)) or c.name not in (
+                        "memref.cast",
+                        "memref.memory_space_cast",
+                    ):
+                        break
+                    v = c.operands[0]
+                    c.erase()
+
+
+def _walk_ops(op):
+    """The ops nested in `op` (air python), in order."""
+    out = []
+    for r in op.regions:
+        for b in r.blocks:
+            for o in b.operations:
+                out.append(o.operation)
+                out += _walk_ops(o.operation)
+    return out
+
+
 def _allocate_locals(ttshared, args):
     """Have kernel function `ttshared` allocate its own L1 buffers (the
     arguments `args` gives as _Local) in its body, so that its schedule
@@ -1586,7 +1828,8 @@ def _allocate_locals(ttshared, args):
     use becomes a `memref.view` of the bytes."""
     from air.dialects import arith, memref
     from air.ir import Context, IndexType, InsertionPoint, IntegerAttr, Location
-    from air.ir import MemRefType, Module, StringAttr, Type, UnrankedMemRefType
+    from air.ir import FlatSymbolRefAttr, FunctionType, MemRefType, Module, StringAttr
+    from air.ir import Type, TypeAttr, UnrankedMemRefType
 
     own = [(i, a) for i, a in enumerate(args) if isinstance(a, _Local)]
     if not own:
@@ -1608,6 +1851,44 @@ def _allocate_locals(ttshared, args):
             for u in list(arg.uses):
                 op = u.owner
                 if op.name == "memref.reinterpret_cast":
+                    continue
+                if op.name == "func.call" and FlatSymbolRefAttr(
+                    op.attributes["callee"]
+                ).value.startswith("air.transfer."):
+                    # a transfer of the core's own buffer, which keeps it as
+                    # an operand (superkernel_jit._transfers_as_scalars): the
+                    # allocation as the call's unranked type
+                    # its address as an index: a use of the allocation that
+                    # the memory-space rewrites leave typed alike, so that it
+                    # is not erased as written only; the callee's parameter
+                    # retyped to it
+                    with InsertionPoint(op):
+                        addr = memref.ExtractAlignedPointerAsIndexOp(a.result)
+                    op.operands[u.operand_number] = addr.result
+                    callee = FlatSymbolRefAttr(op.attributes["callee"]).value
+                    fn = next(
+                        o
+                        for o in m.body.operations
+                        if o.operation.name == "func.func"
+                        and StringAttr(o.attributes["sym_name"]).value == callee
+                    )
+                    ft = FunctionType(TypeAttr(fn.attributes["function_type"]).value)
+                    ins = list(ft.inputs)
+                    ins[u.operand_number] = IndexType.get()
+                    fn.attributes["function_type"] = TypeAttr.get(
+                        FunctionType.get(ins, list(ft.results))
+                    )
+                    fn.regions[0].blocks[0].arguments[u.operand_number].set_type(
+                        IndexType.get()
+                    )
+                    continue
+                if op.name == "func.call":
+                    # a function the kernel calls out of line (noinline) takes
+                    # the buffer as its parameter's type (air-override-memref-
+                    # memory-space casts away the L1 space it gets later)
+                    with InsertionPoint(op):
+                        cast = memref.CastOp(arg.type, a.result)
+                    op.operands[u.operand_number] = cast.result
                     continue
                 if op.name != "builtin.unrealized_conversion_cast":
                     raise ValueError(f"an L1 buffer of the kernel used by {op.name}")
@@ -1653,6 +1934,96 @@ module attributes {transform.with_named_sequence} {
   }
 }
 """
+
+
+def _neighbour_buffers_in_l1(ttshared, args):
+    """Kernel function `ttshared` with the L1 tensors it is passed (on-chip
+    Tensors of memory space 2, which neighbouring cores share) seen as L1
+    memory: their views are of a memory-space cast of the argument, so that
+    the schedule may read and write them in place, and the argument is
+    marked `llvm.noalias` (no other argument is that buffer)."""
+    from air.dialects import memref
+    from air.ir import ArrayAttr, Context, DictAttr, InsertionPoint, IntegerAttr
+    from air.ir import IntegerType, Location, MemRefType, Module, UnitAttr
+    from air.ir import UnrankedMemRefType
+
+    l1 = [
+        i
+        for i, a in enumerate(args)
+        if isinstance(a, Tensor)
+        and a.onchip
+        and a.space == 2
+        and sum(b is a for b in args) == 1
+    ]
+    if not l1:
+        return ttshared
+    with Context() as ctx, Location.unknown():
+        ctx.allow_unregistered_dialects = True
+        m = Module.parse(ttshared)
+        f = _entry(m)
+        block = f.regions[0].blocks[0]
+        space = IntegerAttr.get(IntegerType.get_signless(32), 2)
+        for i in l1:
+            arg = block.arguments[i]
+            uses = [u.owner for u in arg.uses]
+            if any(o.name != "memref.reinterpret_cast" for o in uses):
+                continue
+            t = UnrankedMemRefType(arg.type)
+            with InsertionPoint.at_block_begin(block):
+                cast = memref.MemorySpaceCastOp(
+                    UnrankedMemRefType.get(t.element_type, space), arg
+                )
+            for o in uses:
+                o.operands[0] = cast.result
+                r = MemRefType(o.results[0].type)
+                o.results[0].set_type(
+                    MemRefType.get(r.shape, r.element_type, r.layout, space)
+                )
+        n = len(block.arguments)
+        had = "arg_attrs" in f.attributes
+        old = (
+            list(ArrayAttr(f.attributes["arg_attrs"])) if had else [DictAttr.get()] * n
+        )
+        attrs = []
+        for i, d in enumerate(old):
+            d = {a.name: a.attr for a in DictAttr(d)}
+            if i in l1:
+                d["llvm.noalias"] = UnitAttr.get()
+            attrs.append(DictAttr.get(d))
+        f.attributes["arg_attrs"] = ArrayAttr.get(attrs)
+        return str(m)
+
+
+def _drop_l1_casts(top):
+    """The memory-space casts _neighbour_buffers_in_l1 put in kernels, once
+    the herds are passed the segment's L1 buffers: casts within L1, which
+    become plain casts to the views' unranked type."""
+    from air.dialects import memref
+    from air.ir import InsertionPoint, MemRefType, UnrankedMemRefType
+
+    casts = []
+
+    def visit(op):
+        if op.operation.name == "memref.memory_space_cast":
+            casts.append(op.operation)
+        for r in op.regions:
+            for b in r.blocks:
+                for o in b.operations:
+                    visit(o)
+
+    visit(top.operation)
+    for c in casts:
+        src, res = c.operands[0], c.results[0]
+        if not isinstance(src.type, MemRefType) or not isinstance(
+            res.type, UnrankedMemRefType
+        ):
+            continue
+        if src.type.memory_space != res.type.memory_space:
+            continue
+        with InsertionPoint(c):
+            plain = memref.CastOp(res.type, src)
+        res.replace_all_uses_with(plain.result)
+        c.erase()
 
 
 def _forward_copies(ttshared, args):

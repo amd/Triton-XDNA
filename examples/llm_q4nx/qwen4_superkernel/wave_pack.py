@@ -3,6 +3,9 @@
 """The host's side of `wave.decode`: a layer's weights and state in the
 layouts its buffers take."""
 
+import functools
+import os
+
 import numpy as np
 from ml_dtypes import bfloat16
 
@@ -102,9 +105,53 @@ def dense(w, l):
     return out
 
 
+@functools.lru_cache(maxsize=None)
+def _experts_cache_dir(path):
+    return _experts_cache_for(path)
+
+
+def _experts_cache(w):
+    return _experts_cache_dir(str(w.path))
+
+
+def _experts_cache_for(path):
+    """The directory of `w`'s packed experts: in the Triton cache, by the
+    weights file and the packing's sources."""
+    import hashlib
+
+    from triton.language.extra.npu.fused_prefill import default_cache_root
+
+    from hy_superkernel import q4k
+
+    st = os.stat(path)
+    h = hashlib.sha256(
+        f"{os.path.abspath(path)}:{st.st_size}:{st.st_mtime_ns}".encode()
+    )
+    for f in (__file__, q4k.__file__):
+        with open(f, "rb") as fh:
+            h.update(fh.read())
+    return os.path.join(
+        os.path.dirname(default_cache_root()), "qwen4_experts", h.hexdigest()[:16]
+    )
+
+
 def experts(w, l):
     """Layer l's experts [expert][G_EXP][4][block] (uint8): up / gate row
-    groups interleaved, then down (mlir-air's)."""
+    groups interleaved, then down (mlir-air's). Packed once a weights file,
+    then read back from the Triton cache (`_experts_cache`)."""
+    path = os.path.join(_experts_cache(w), f"layer{l}.npy")
+    if os.path.exists(path):
+        return np.load(path)
+    out = _pack_experts(w, l)
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp = f"{path}.{os.getpid()}.tmp"
+    with open(tmp, "wb") as f:
+        np.save(f, out)
+    os.replace(tmp, path)
+    return out
+
+
+def _pack_experts(w, l):
     ne, ncb = V.NE, D // 256
     raw = lambda p, n: _raw(w, l, f"mlp.{p}.weight", n)  # noqa: E731
     up = raw("up_exps_proj", (ne, 4, 4, ncb, UNIT)).transpose(0, 1, 3, 2, 4)
@@ -222,7 +269,7 @@ def _ple_static(eng):
     assert np.shares_memory(ch, rec)
     ch[:, :, 1] = nc.reshape(hc, pch, pc)
     ch[:, :, 2:6] = conv_w.T.reshape(4, hc, pch, pc).transpose(1, 2, 0, 3)
-    rec[:, :, H.REC - 1] = 1.0  # on (`hcore.ple_step`)
+    rec[:, :, H.REC - 1] = 1.0
     c = dict(kv=np.ascontiguousarray(np.concatenate([key_w, value_w])),
              nkq=nk.reshape(hc, D) * nq.reshape(hc, D) / np.sqrt(D), rec=rec, ch=ch)  # fmt: skip
     eng._ple_static = c

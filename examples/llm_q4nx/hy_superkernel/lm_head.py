@@ -1,8 +1,10 @@
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # SPDX-License-Identifier: MIT
-"""Hy-Memory's LM head as one superkernel, on the dataflow of mlir-air's
-shared LM head (llms/shared/decode/lm_head.py): the final RMS norm and the
-Q8_0 vocabulary projection.
+"""mlir-air's shared LM head (llms/shared/decode/lm_head.py) as one
+superkernel: the final RMS norm and the Q8_0 vocabulary projection. Hy-Memory's
+by default; another model's with its model dim D, its rounds (rounds(vocab))
+and its norm's epsilon (Qwen4, which has no final norm, passes rms(x) as the
+norm weight, as mlir-air's decoder does).
 
 8 columns x 4 rows of cores. Every core takes x and the norm weight by
 broadcast and normalises x (FastFlowLM's norm, as gemma4's rms_norm), then one 32-row block per
@@ -33,7 +35,14 @@ BB = 8704  # a Q8_0 block's bytes
 SC = 8 * RB  # its scales
 QN = 256 * RB  # its weights
 KB = G.D // 256  # k-blocks of a row block
-NRD = -(-G.W.VOCAB // (NCOL * NROW * RB))  # rounds
+
+
+def rounds(vocab):
+    """Rounds of NCOL x NROW row blocks for the first `vocab` rows."""
+    return -(-vocab // (NCOL * NROW * RB))
+
+
+NRD = rounds(G.W.VOCAB)  # rounds
 NCOL_ = tl.constexpr(NCOL)
 NROW_ = tl.constexpr(NROW)
 SC_ = tl.constexpr(SC)
@@ -73,11 +82,11 @@ def q8_step(xw, sc, qw, acc, t, cb, one):
 
 
 @triton.jit
-def lm_core(pos):
+def lm_core(pos, D: tl.constexpr, NRD: tl.constexpr, EPS: tl.constexpr):
     """A core of the LM head: x normed, then its row block of every round."""
     tx = air.herd_id(0)
     ty = air.herd_id(1)
-    xw = air.alloc([2 * D_], tl.bfloat16, memory_space=air.L1)
+    xw = air.alloc([2 * D], tl.bfloat16, memory_space=air.L1)
     s0 = air.alloc([SC_], tl.bfloat16, memory_space=air.L1)
     q0 = air.alloc([QN_], tl.int8, memory_space=air.L1)
     s1 = air.alloc([SC_], tl.bfloat16, memory_space=air.L1)
@@ -89,14 +98,14 @@ def lm_core(pos):
     r = tl.arange(0, 32)
     # 1.0 from a run-time int (pos >= 0): see q4k.ones
     one = ones((pos >= 0).to(tl.int32), 32)
-    air.ChannelGet("XB", xw, indices=[tx, ty], offsets=[0], sizes=[D_])
-    air.ChannelGet("XB", xw, indices=[tx, ty], offsets=[D_], sizes=[D_])
+    air.ChannelGet("XB", xw, indices=[tx, ty], offsets=[0], sizes=[D])
+    air.ChannelGet("XB", xw, indices=[tx, ty], offsets=[D], sizes=[D])
     # in place: each chunk of x is read before it is written
-    rms_norm(xw, xw, xw + D_, sq, D_, EPS_)
-    for _rd in range(NRD_):
+    rms_norm(xw, xw, xw + D, sq, D, EPS)
+    for _rd in range(NRD):
         tl.store(acc + r, tl.zeros([32], tl.float32))
         # two weight buffers, filled alternately
-        for k2 in range(KB_ // 2):
+        for k2 in range(D // 512):
             air.ChannelGet("WC", s0, indices=[tx, ty], sizes=[SC_])
             air.ChannelGet("WC", q0, indices=[tx, ty], sizes=[QN_])
             q8_step(xw, s0, q0, acc, t, 2 * k2, one)
@@ -108,7 +117,18 @@ def lm_core(pos):
 
 
 @triton.jit(do_not_specialize=["pos"])
-def lm_head(X, NW, WL, Y, pos, S: tl.constexpr):
+def lm_head(
+    X,
+    NW,
+    WL,
+    Y,
+    pos,
+    S: tl.constexpr,
+    D: tl.constexpr = D_,
+    NRD: tl.constexpr = NRD_,
+    EPS: tl.constexpr = EPS_,
+    RM: tl.constexpr = None,
+):
     """Y = the logits of the normed x (mlir-air's LM head's arguments):
 
     X, NW  x and the final norm's weight (bf16 [D])
@@ -117,7 +137,13 @@ def lm_head(X, NW, WL, Y, pos, S: tl.constexpr):
     Y      [column][round][core][32 rows] (bf16; unpack_logits)
     pos    any int >= 0 (a run-time 1.0, see q4k.ones)
     S      the cores' schedule
+    D, NRD, EPS  the model dim, rounds(vocab), the norm's epsilon (Hy's by
+           default)
+    RM     the cores' rounding mode (the herd's rounding_mode): mlir-air's
+           lm_head.cc sets none, so its cores floor ("downward"); Hy's by
+           default (none given)
     """
+    KB: tl.constexpr = D // 256
     air.backend(stack_size=8192)
     air.Channel(
         "XB", size=[1, 1], broadcast_shape=[NCOL_, NROW_], channel_type="npu_dma_packet"
@@ -127,10 +153,18 @@ def lm_head(X, NW, WL, Y, pos, S: tl.constexpr):
     air.Channel("YC", size=[NCOL_, NROW_])
     air.Channel("YO", size=[NCOL_])
     for wave in range(1):
-        air.herd(lm_core, (pos,), (NCOL_, NROW_), S, name="lm", at=(0, 2))
+        air.herd(
+            lm_core,
+            (pos, D, NRD, EPS),
+            (NCOL_, NROW_),
+            S,
+            name="lm",
+            at=(0, 2),
+            rounding_mode=RM,
+        )
         for c in tl.static_range(NCOL_):
             for h in tl.static_range(2):
-                for _r in range(NRD_ * KB_):
+                for _r in range(NRD * KB):
                     slot = air.alloc(
                         [2 * BB_], tl.int8, memory_space=air.L2, memtile_col=c
                     )
@@ -143,7 +177,7 @@ def lm_head(X, NW, WL, Y, pos, S: tl.constexpr):
                     air.ChannelPut(
                         "WC", slot, indices=[c, 2 * h + 1], offsets=[BB_], sizes=[BB_]
                     )
-            for _r in range(NRD_):
+            for _r in range(NRD):
                 yb = air.alloc(
                     [NROW_ * 32], tl.bfloat16, memory_space=air.L2, memtile_col=c
                 )
@@ -152,36 +186,37 @@ def lm_head(X, NW, WL, Y, pos, S: tl.constexpr):
                         "YC", yb, indices=[c, i], offsets=[i * 32], sizes=[32]
                     )
                 air.ChannelPut("YO", yb, indices=[c], offsets=[0], sizes=[NROW_ * 32])
-        air.ChannelPut("XB", X, offsets=[0], sizes=[D_])
-        air.ChannelPut("XB", NW, offsets=[0], sizes=[D_])
+        air.ChannelPut("XB", X, offsets=[0], sizes=[D])
+        air.ChannelPut("XB", NW, offsets=[0], sizes=[D])
         for c in tl.static_range(NCOL_):
             for h in tl.static_range(2):
                 air.ChannelPut(
                     "WL",
                     WL,
                     indices=[c, h],
-                    offsets=[(c * 2 + h) * NRD_ * KB_ * 2 * BB_],
-                    sizes=[NRD_ * KB_ * 2 * BB_],
+                    offsets=[(c * 2 + h) * NRD * KB * 2 * BB_],
+                    sizes=[NRD * KB * 2 * BB_],
                 )
             air.ChannelGet(
                 "YO",
                 Y,
                 indices=[c],
-                offsets=[c * NRD_ * NROW_ * 32],
-                sizes=[NRD_ * NROW_ * 32],
+                offsets=[c * NRD * NROW_ * 32],
+                sizes=[NRD * NROW_ * 32],
             )
 
 
-def pack_weights(raw, vocab=G.W.VOCAB):
+def pack_weights(raw, vocab=G.W.VOCAB, d=G.D):
     """Q8_0 row blocks of the first `vocab` rows -> [column][channel][round]
     [k-block][core][block] (llms/shared/decode/lm_head.py's)."""
-    raw = np.asarray(raw).view(np.uint8).reshape(-1, KB, BB)[: NRD * NCOL * NROW]
-    pad = np.zeros((NRD * NCOL * NROW - raw.shape[0], KB, BB), np.uint8)
-    rb = np.concatenate([raw, pad]).reshape(NRD, NCOL, 2, 2, KB, BB)
+    nrd, kb = rounds(vocab), d // 256
+    raw = np.asarray(raw).view(np.uint8).reshape(-1, kb, BB)[: nrd * NCOL * NROW]
+    pad = np.zeros((nrd * NCOL * NROW - raw.shape[0], kb, BB), np.uint8)
+    rb = np.concatenate([raw, pad]).reshape(nrd, NCOL, 2, 2, kb, BB)
     return np.ascontiguousarray(rb.transpose(1, 2, 0, 4, 3, 5))
 
 
 def unpack_logits(y, vocab=G.W.VOCAB):
     """[column][round][core][32] -> logits[vocab]."""
-    y = np.asarray(y).reshape(NCOL, NRD, NROW, RB)
+    y = np.asarray(y).reshape(NCOL, rounds(vocab), NROW, RB)
     return y.transpose(1, 0, 2, 3).reshape(-1)[:vocab]

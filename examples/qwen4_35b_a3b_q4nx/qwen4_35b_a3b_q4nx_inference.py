@@ -6,10 +6,14 @@
     python qwen4_35b_a3b_q4nx_inference.py --prefill-only
 
 A mixture-of-experts model with hyper-connections: 40 layers (30 Gated
-DeltaNet, 10 attention), 256 experts, 8 a token. The model's forward is
-mlir-air's (`llms/qwen4_35b_a3b_q4nx`); `--backend` chooses where its matrix
-products run (`../llm_q4nx/qwen4_prefill.py`, `PLACEMENT`). The rest of each
-layer runs on the host.
+DeltaNet, 10 attention), 256 experts, 8 a token. By default the prompt runs on
+the NPU's fused prefill (`../llm_q4nx/qwen4_npu`) and the decode on the NPU in
+one dispatch a token (`../llm_q4nx/qwen4_superkernel/npu_decode.py`; past the
+indexer's dense reach, mlir-air's decode schedule, `../llm_q4nx/
+qwen4_air_decode`). `--prefill-engine igpu --decode gpu` runs both on the
+iGPU (`../llm_q4nx/qwen4_igpu`). The other `--backend` placements run
+mlir-air's float32 forward on the host with its matrix products placed
+(`../llm_q4nx/qwen4_prefill.py`, `PLACEMENT`).
 
 mlir-air's driver for this model has no `generate()`, so the harness decodes
 it itself (`ModelSpec.driver_api` "superkernel"): a token at a time on the

@@ -2,21 +2,18 @@
 # SPDX-License-Identifier: MIT
 """Compile the fused decode's AIE kernels with Peano.
 
-The decode links four hand-written AIE kernels -- five on the PLE engine, which
-adds its own `ple.cc`. mlir-air's Makefile builds them and this used to shell
+The decode links one hand-written AIE kernel, `proj_qmm.cc` -- two on the PLE
+engine, which adds its own `ple.cc`; the rest of the decode (attention, GLU,
+norms, rope) is vector ops in the AIR program. mlir-air's Makefile builds them and this used to shell
 out to it; doing the compiler invocations here instead means `FusedDecodeOp`
 needs mlir-air's *sources* rather than its build system, and everything else
 the compile needs -- Peano and the aie_api headers -- already comes from wheels
 this repo pins.
 
-It is also most of what `make compile-decode` was waiting for: measured at
-~12 s for all four, against ~15 min for the delegated target, nearly all of
-which was building templates we then relower ourselves.
-
 Outputs are cached on a hash of the source, the flags and the compiler, so a
 rebuild is free unless something that matters changed.
 
-    python decode_kernels.py            # build (or reuse) all four
+    python decode_kernels.py            # build (or reuse) them
     python decode_kernels.py --force    # ignore the cache
 """
 
@@ -33,16 +30,14 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import airsrc  # noqa: E402
 import registry  # noqa: E402
 
-# Optimization level is load-bearing and NOT a tuning knob: mlir-air's
-# Makefile compiles the kernels at -O2, and a wrong level is not a build error
-# (the device hangs or returns wrong tokens). The RMS norms, the rope, the GLU
-# and the attention are vector ops in the AIR program.
+# Optimization level is load-bearing and NOT a tuning knob: mlir-air's Makefile
+# compiles these at -O2. A wrong level is not a build error: the device hangs or
+# returns wrong tokens.
 KERNELS = ("proj_qmm",)
 
-#: Kernels an engine adds to `KERNELS`, compiled out of its OWN `kernels/` at
-#: the same level. The PLE fork's `ple.cc` is the only one: it takes
-#: `proj_qmm` from its parent's directory and adds this. See
-#: `fused_decode_ple/Makefile`.
+#: Kernels an engine adds to those, compiled out of its OWN `kernels/` at the
+#: same level. The PLE fork's `ple.cc` is the only one: it takes `proj_qmm` from
+#: its parent's directory and adds this. See `fused_decode_ple/Makefile`.
 ENGINE_KERNELS = {
     "fused_decode": (),
     "ple": ("ple",),
@@ -61,9 +56,8 @@ BASE_FLAGS = (
     "-DAIE_API_EMULATE_BFLOAT16_MMUL_WITH_BFP16",
 )
 
-#: One cache file per model: the kernels differ by -DMODEL_TYPE, and two
-#: models sharing a cache file would each see the other's entries as its own
-#: and skip a rebuild it needs.
+#: One cache file per model: the kernels differ by -DMODEL_TYPE, and two models sharing a cache file would each see the
+#: other's entries as its own and skip a rebuild it needs.
 CACHE_FILE_FMT = ".decode_kernels.{model_type}.json"
 
 
@@ -188,8 +182,8 @@ def kernel_dir(spec, src_dir=None):
     Per model, because the objects carry the model in their defines while
     keeping fixed names: one shared directory and two models would silently
     hand each other the wrong `proj_qmm.o`. Under the model's own ENGINE
-    directory, because the same is true one level up -- the PLE fork links a
-    second object the shared engine has no place for.
+    directory, because the same is true one level up -- the PLE fork links an
+    object the shared engine has no place for.
     """
     src_dir = src_dir or airsrc.fused_decode_dir(spec.engine)
     return os.path.join(src_dir, f"kernels_{spec.model_type.lower()}")
@@ -210,8 +204,8 @@ def build(spec=None, src_dir=None, out_dir=None, force=False, verbose=True):
         raise SystemExit(f"no kernels/ under {src_dir}")
     os.makedirs(out_dir, exist_ok=True)
 
-    # MODEL_TYPE is model-specific and a wrong one is not a build error: it
-    # compiles and decodes to garbage.
+    # Model-specific, and a wrong one is not a build error: the wrong
+    # MODEL_TYPE compiles and decodes to garbage.
     defines = [f"-DMODEL_TYPE={spec.model_type}"]
     if round_nearest(spec):
         defines.append("-DDECODE_ROUND_NEAREST")
@@ -232,14 +226,11 @@ def build(spec=None, src_dir=None, out_dir=None, force=False, verbose=True):
     def _src(directory, name):
         return os.path.join(directory, "kernels", f"{name}.cc")
 
-    jobs = (
-        [(_src(src_dir, n), f"{n}.o", "-O2", ("-c",)) for n in KERNELS]
+    jobs = [(_src(src_dir, n), f"{n}.o", "-O2", ("-c",)) for n in KERNELS] + [
         # The engine's own, from its own directory, at the same level.
-        + [
-            (_src(eng_dir, n), f"{n}.o", "-O2", ("-c",))
-            for n in ENGINE_KERNELS[spec.engine]
-        ]
-    )
+        (_src(eng_dir, n), f"{n}.o", "-O2", ("-c",))
+        for n in ENGINE_KERNELS[spec.engine]
+    ]
 
     outputs, rebuilt = [], 0
     t0 = time.time()
