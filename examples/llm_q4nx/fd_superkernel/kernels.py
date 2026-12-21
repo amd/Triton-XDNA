@@ -2,7 +2,8 @@
 # SPDX-License-Identifier: MIT
 """The models' own core functions: SiLU's GLU, the q/k/v bias or per-head
 qk-norm and half-split RoPE, q padded with zero heads, and attention as
-mlir-air's attn_qk.cc and attn_kv.cc compute it. The rest (Q4 products,
+mlir-air's decode attention computes it (fused_decode/decode_attn_ops.py,
+bit-identical to the attn_qk.cc and attn_kv.cc kernels it replaced). The rest (Q4 products,
 norms, GELU's GLU) are the Gemma4 superkernel's.
 """
 
@@ -178,7 +179,7 @@ def glu_silu(y, x, N: tl.constexpr):
         tl.store(y + c * 32 + k, _silu(gb.to(tl.float32)) * u)
 
 
-# attn_qk.cc exp_hw's log2(e) as a bf16 pair
+# decode_attn_ops.exp_hw's log2(e) as a bf16 pair
 A2E_HI = tl.constexpr(_c(1.4453125))
 A2E_LO = tl.constexpr(_c(-0.002617459))
 # the scores' clamp in update(), and the score a masked key gets
@@ -191,7 +192,7 @@ MASKED = tl.constexpr(-3.3895313892515355e38)
 
 @triton.jit
 def exp_hw(x):
-    """attn_qk.cc exp_hw for f32 x holding bf16 values: exp2_fit of
+    """decode_attn_ops.exp_hw for f32 x holding bf16 values: exp2_fit of
     x log2(e) (a bf16 pair, its two exact products rounded once); bf16.
     Exactly 1 at x = 0, so a block that leaves the running max where it was
     keeps the earlier keys' weight."""
@@ -233,7 +234,7 @@ def qk_block(
     NCH: tl.constexpr,
     SCALE: tl.constexpr,
 ):
-    """attn_qk.cc _attn_qk (2x4x1) + update() for one group of 4 heads on
+    """decode_attn_ops.qk_blk (2x4x1: attn_qk.cc's _attn_qk + update()) for one group of 4 heads on
     one 16-key block: q.k in BFP16 products summed in f32 over the head dim,
     rounded to bf16, times the bf16 scale rounded to bf16; keys outside
     [LO, L) masked. p and c to pc as qk_block writes them."""
@@ -318,7 +319,7 @@ def mul_bf_f32(cb, y):
 
 @triton.jit
 def kv_block(vb, pc, yb, l, ct, zb, NCH: tl.constexpr):
-    """attn_kv.cc calculate_l + attn_fv (2x4x1) for one group of 4 heads:
+    """decode_attn_ops.kv_blk (2x4x1: attn_kv.cc's calculate_l + attn_fv) for one group of 4 heads:
     l = sum + l c (the sum a BFP16 product of p with ones, l c aie_api's f32
     multiply), y = (p.v from zero) + y c. l [4][8], a head's l in each of its
     row's 8 lanes. Every block multiplies by c, as the cores do, though
@@ -360,7 +361,7 @@ def kv_fin(o, yb, l, ct, NCH: tl.constexpr):
         tl.store(o + ch * 32 + r32, v.to(tl.bfloat16))
 
 
-# -- Qwen2.5's 1x8x1 attention (HAS_QKV_BIAS): attn_qk.cc update_split, and
+# -- Qwen2.5's 1x8x1 attention (HAS_QKV_BIAS): the former attn_qk.cc update_split, and
 # attn_fv's accumulator seeded with the rescaled sums ---------------------------
 
 
@@ -480,7 +481,7 @@ def qk_softmax_split(mst, pc, tmp, sb, lb, mb, SCALE: tl.constexpr):
 
 @triton.jit
 def kv_block_1x8(vb, pc, yb, l, ct, zb, NCH: tl.constexpr):
-    """kv_block as attn_kv.cc's 1x8x1 attn_fv forms y: the mmul's
+    """kv_block as the former attn_kv.cc's 1x8x1 attn_fv formed y: the mmul's
     accumulator seeded with y c, then p . v added in it."""
     r4 = tl.arange(0, 4)
     r8 = tl.arange(0, 8)

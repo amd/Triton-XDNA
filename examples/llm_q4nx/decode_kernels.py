@@ -33,30 +33,20 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import airsrc  # noqa: E402
 import registry  # noqa: E402
 
-# Optimization level is load-bearing and NOT a tuning knob. From mlir-air's
-# Makefile, which found both the hard way:
-#
-#   attn_qk/attn_kv MUST be -O1  -- -O2 deadlocks the attention do-while loop
-#   the others      MUST be -O2
-#
-# A wrong level is not a build error: the device hangs or returns wrong
-# tokens. The RMS norms and the rope are vector ops in the AIR program.
-NONATTN_KERNELS = ("proj_qmm",)
-ATTN_KERNELS = ("attn_qk", "attn_kv")
+# Optimization level is load-bearing and NOT a tuning knob: mlir-air's
+# Makefile compiles the kernels at -O2, and a wrong level is not a build error
+# (the device hangs or returns wrong tokens). The RMS norms, the rope, the GLU
+# and the attention are vector ops in the AIR program.
+KERNELS = ("proj_qmm",)
 
-#: Kernels an engine adds to those three, compiled out of its OWN `kernels/` at
-#: the -O2 group's level. The PLE fork's `ple.cc` is the only one: it takes the
-#: other four from its parent's directory, at its parent's optimization levels,
-#: and adds this. See `fused_decode_ple/Makefile`.
+#: Kernels an engine adds to `KERNELS`, compiled out of its OWN `kernels/` at
+#: the same level. The PLE fork's `ple.cc` is the only one: it takes
+#: `proj_qmm` from its parent's directory and adds this. See
+#: `fused_decode_ple/Makefile`.
 ENGINE_KERNELS = {
     "fused_decode": (),
     "ple": ("ple",),
 }
-
-# attn_qk/attn_kv are emitted as LLVM IR, not objects: they are merge-linked
-# into the core rather than object-linked (mlir-aie #3399), which is what
-# `link_with_mode = "merge"` in the AIR module selects.
-ATTN_SUFFIX = ".ll"
 
 BASE_FLAGS = (
     "-std=c++20",
@@ -150,21 +140,6 @@ def round_nearest(spec):
     return model is not None and "'ROUNDING': 'to_nearest_even'" in model
 
 
-def kv_parts(spec, config):
-    """How many parts the PLE builder splits attention into for the build
-    `config` (a `DecodeConfig`), or None for the shared engine.
-
-    The kernels are compiled for that count (`-DATTN_KV_PARTS`), and it depends
-    on the build, not only on the model: a short context or a run-time context
-    length is never split. `fused_decode_ple/Makefile` asks the builder per
-    target with the target's own environment, and so does this.
-    """
-    if spec.engine != "ple":
-        return None
-    n = _builder_const(spec, "KV_PARTS", {**spec.decode_env, **config.env()})
-    return int(n) if n else None
-
-
 def _command(clang, src_dir, src, out, opt, extra=(), defines=()):
     """One Peano invocation. `src_dir` is the SHARED engine's directory.
 
@@ -207,35 +182,30 @@ def _fingerprint(clang, src, cmd):
     return h.hexdigest()[:16]
 
 
-def kernel_dir(spec, src_dir=None, parts=None):
+def kernel_dir(spec, src_dir=None):
     """Where this model's kernel objects are built.
 
     Per model, because the objects carry the model in their defines while
     keeping fixed names: one shared directory and two models would silently
     hand each other the wrong `proj_qmm.o`. Under the model's own ENGINE
     directory, because the same is true one level up -- the PLE fork links a
-    seventh object the shared engine has no place for. Per KV part count too,
-    for the same reason, when attention is split.
+    second object the shared engine has no place for.
     """
     src_dir = src_dir or airsrc.fused_decode_dir(spec.engine)
-    name = f"kernels_{spec.model_type.lower()}"
-    if parts and parts > 1:
-        name += f"_kv{parts}"
-    return os.path.join(src_dir, name)
+    return os.path.join(src_dir, f"kernels_{spec.model_type.lower()}")
 
 
-def build(spec=None, src_dir=None, out_dir=None, force=False, verbose=True, parts=None):
+def build(spec=None, src_dir=None, out_dir=None, force=False, verbose=True):
     """Compile every kernel `spec`'s engine links. Returns their paths.
 
     `src_dir` is the SHARED engine's directory whichever engine is in play: it
-    holds the four kernels and the headers both engines compile against. Only
-    the extras in `ENGINE_KERNELS` come from elsewhere. `parts` is the build's
-    `kv_parts`, if any.
+    holds `KERNELS` and the headers both engines compile against. Only the
+    extras in `ENGINE_KERNELS` come from elsewhere.
     """
     spec = spec or registry.spec()
     src_dir = src_dir or airsrc.fused_decode_dir()
     eng_dir = airsrc.fused_decode_dir(spec.engine)
-    out_dir = out_dir or kernel_dir(spec, eng_dir, parts)
+    out_dir = out_dir or kernel_dir(spec, eng_dir)
     if not os.path.isdir(os.path.join(src_dir, "kernels")):
         raise SystemExit(f"no kernels/ under {src_dir}")
     os.makedirs(out_dir, exist_ok=True)
@@ -245,9 +215,6 @@ def build(spec=None, src_dir=None, out_dir=None, force=False, verbose=True, part
     defines = [f"-DMODEL_TYPE={spec.model_type}"]
     if round_nearest(spec):
         defines.append("-DDECODE_ROUND_NEAREST")
-    # The kernels' default is one part.
-    if parts and parts > 1:
-        defines.append(f"-DATTN_KV_PARTS={parts}")
 
     clang = _peano_clang()
     cache_path = os.path.join(
@@ -266,17 +233,8 @@ def build(spec=None, src_dir=None, out_dir=None, force=False, verbose=True, part
         return os.path.join(directory, "kernels", f"{name}.cc")
 
     jobs = (
-        [(_src(src_dir, n), f"{n}.o", "-O2", ("-c",)) for n in NONATTN_KERNELS]
-        + [
-            (
-                _src(src_dir, n),
-                f"{n}{ATTN_SUFFIX}",
-                "-O1",
-                ("-DDECODE_INLINE_ATTN", "-S", "-emit-llvm"),
-            )
-            for n in ATTN_KERNELS
-        ]
-        # The engine's own, from its own directory, at the -O2 group's level.
+        [(_src(src_dir, n), f"{n}.o", "-O2", ("-c",)) for n in KERNELS]
+        # The engine's own, from its own directory, at the same level.
         + [
             (_src(eng_dir, n), f"{n}.o", "-O2", ("-c",))
             for n in ENGINE_KERNELS[spec.engine]
