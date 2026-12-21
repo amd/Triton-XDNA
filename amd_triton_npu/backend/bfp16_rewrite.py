@@ -724,9 +724,9 @@ def _rewrite_store(f, arg, rc, layout, mid):
 # - converts the remaining `truncf f32 -> f16` and `extf f16 -> f32` element by
 #   element.
 #
-# f32 -> f16 rounds to nearest even; values past the f16 range become inf, those
-# below its normal range 0, NaN becomes inf. f16 -> bf16 rounds to nearest even.
-# f16 -> f32 is exact for normal values. f16 subnormals read as 0.
+# f32 -> f16 rounds to nearest even; values past the f16 range become inf, NaN
+# a quiet NaN. f16 -> f32 is exact. f16 -> bf16 rounds to nearest even, f16
+# subnormals to 0.
 
 
 def _elem(t):
@@ -801,26 +801,48 @@ def _f16_bits_to_bf16_bits(o, h):
 
 
 def _f16_bits_to_f32_bits(o, h):
-    """f32 bits (i32) of f16 bits `h` (i32, low 16): exact for normal values,
-    f16 subnormals to 0, inf and NaN kept."""
+    """f32 bits (i32) of f16 bits `h` (i32, low 16): exact, inf and NaN
+    kept."""
     em = o.and_(h, 0x7FFF)
     exp = o.shru(em, 10)
     r = o.add(o.shl(em, 13), 112 << 23)
     r = o.and_(r, o.sub(o.c(0), o.min(exp, 1)))
     r = o.add(r, o.and_(o.c(112 << 23), o.sub(o.c(0), o.max(o.sub(exp, 30), 0))))
+    # A subnormal m * 2^-24 (exponent 0, m > 0) is 1.x * 2^(p - 24), p the
+    # position of m's top bit.
+    m = o.and_(h, 0x3FF)
+    p = o.c(0)
+    for k in range(1, 10):
+        p = o.add(p, o.min(o.shru(m, k), 1))
+    sub = o.or_(o.shl(o.add(p, 103), 23), o.and_(o.shl(m, o.sub(o.c(23), p)), 0x7FFFFF))
+    is_sub = o.max(o.sub(o.min(m, 1), o.min(exp, 1)), 0)
+    r = o.or_(r, o.and_(sub, o.sub(o.c(0), is_sub)))
     return o.or_(r, o.shl(o.and_(h, 0x8000), 16))
 
 
 def _f32_bits_to_f16_bits(o, f):
     """f16 bits (i32, low 16) of f32 bits `f` (i32): nearest even, out of
-    range to inf, below the normal range to 0."""
+    range to inf, NaN to a quiet NaN of its sign."""
     sign = o.and_(o.shru(f, 16), 0x8000)
     mag = o.and_(f, 0x7FFFFFFF)
     # rebias 127 -> 15 (- 112 << 23), round 23 mantissa bits to 10
     h = o.add(o.add(o.sub(mag, 112 << 23), 0xFFF), o.and_(o.shru(mag, 13), 1))
     h = o.min(o.max(o.shrs(h, 13), 0), 0x7C00)
-    # below the normal range (exponent field 0 after rounding): 0
-    h = o.and_(h, o.sub(o.c(0), o.min(o.shru(h, 10), 1)))
+    # Below the normal range (f32 exponent e <= 112): a subnormal, the
+    # significand M (24 bits) times 2^(e - 150) in units of 2^-24, M >> r
+    # rounded to nearest even with r = 126 - e (at most 31: 0 by then; at
+    # least 1 so that no shift is out of range where the result is unused).
+    e = o.shru(mag, 23)
+    big = o.or_(o.and_(mag, 0x7FFFFF), 1 << 23)
+    r = o.max(o.min(o.sub(o.c(126), e), 31), 1)
+    half = o.shl(o.c(1), o.sub(r, 1))
+    sub = o.shru(o.add(o.add(big, o.sub(half, 1)), o.and_(o.shru(big, r), 1)), r)
+    is_sub = o.sub(o.c(0), o.min(o.max(o.sub(o.c(113), e), 0), 1))
+    h = o.or_(o.and_(h, o.sub(o.c(-1), is_sub)), o.and_(sub, is_sub))
+    # A NaN (exponent all ones, a mantissa) has become inf above: make it a
+    # quiet NaN.
+    is_nan = o.min(o.max(o.sub(mag, 0x7F800000), 0), 1)
+    h = o.or_(h, o.and_(o.c(0x200), o.sub(o.c(0), is_nan)))
     return o.or_(h, sign)
 
 

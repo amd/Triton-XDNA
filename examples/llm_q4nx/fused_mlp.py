@@ -330,8 +330,8 @@ def _geglu_f32in(
 
     Qwen's `_swiglu_f32in` with `kernels._geglu_kernel`'s activation. That
     activation is exact, not an approximation. mlir-air's decode runs gelu_tanh
-    in `glu.cc`, so a fast-GELU here would make this prefill and that decode
-    disagree about the model.
+    in its GLU (fused_decode's lut_glu), so a fast-GELU here would make this
+    prefill and that decode disagree about the model.
 
     Written with tanh and not with the `x * sigmoid(2z)` it is equal to,
     because AIE2P has exactly two vector transcendentals -- `exp2` and `tanh`,
