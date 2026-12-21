@@ -10,6 +10,8 @@ as a launch would:
   over the 5 left, each marked so that a single core is not folded away;
 - iterations that would touch memory another one stores to are left alone,
   in-place rows are not;
+- programs running different numbers of rows run their last row again
+  rather than one past it, unless rows are in place;
 - a masked row's -inf padding fills only the part the load does not write;
 - a single row is put on a core; a kernel that does not work on rows is not;
 - the row schedule makes the foralls herds, vectorized, max and exp in bf16;
@@ -105,6 +107,30 @@ def main():
         driver.distribute_rows(src, (1, 1, 1), shifted, 8) is None,
         "output one row ahead of the input: rows overlap, left alone",
     )
+
+    print("37 rows over 4 programs (10, 9, 9 and 9 rows), 4 cores each:")
+    src4, _ = softmax_ir(triton, torch, 37, 1000, 4)
+    out4 = driver.distribute_rows(src4, (4, 1, 1), apart, 4)
+    check(out4 is not None, "spread")
+    text4 = out4.decode() if out4 else ""
+    foralls4 = re.findall(r"scf\.forall \(%\w+\) in \((\d+)\)", text4)
+    check(foralls4 == ["4", "2"], f"4 cores of 2 rows, then 2 for the rest: {foralls4}")
+    check(
+        text4.count("arith.minsi") == 1,
+        "the rows left stop at each program's last one",
+    )
+    check(
+        driver.distribute_rows(src4, (4, 1, 1), same, 4) is None,
+        "in place: a row run again would read its own result, left alone",
+    )
+
+    print("10 rows over 3 programs (4, 3 and 3 rows), 4 cores each:")
+    src3, _ = softmax_ir(triton, torch, 10, 64, 3)
+    out3 = driver.distribute_rows(src3, (3, 1, 1), apart, 4)
+    text3 = out3.decode() if out3 else ""
+    foralls3 = re.findall(r"scf\.forall \(%\w+\) in \((\d+)\)", text3)
+    check(foralls3 == ["4"], f"one forall of 4 cores, a row each: {foralls3}")
+    check("arith.minsi" in text3, "stopping at each program's last row")
 
     print("one row:")
     one, _ = softmax_ir(triton, torch, 1, 64, 1)

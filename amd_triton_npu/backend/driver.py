@@ -3125,10 +3125,11 @@ def _loop_accesses(loop, func):
     return accesses
 
 
-def _independent(loop, func, grid, bases):
+def _independent(loop, func, grid, bases, rerun=False):
     """Whether the iterations of `loop` (in each program of `grid`) touch
-    disjoint memory where one of them stores. `bases` gives each pointer
-    argument's host address and element size ({position: (address,
+    disjoint memory where one of them stores; with `rerun`, also whether
+    each may run again (it loads nothing it stores to). `bases` gives each
+    pointer argument's host address and element size ({position: (address,
     bytes)}): arguments can alias. Raises _Decline when it cannot tell."""
     accesses = _loop_accesses(loop, func)
     if not any(store for *_, store in accesses):
@@ -3155,7 +3156,10 @@ def _independent(loop, func, grid, bases):
         open_ = []  # spans that may still overlap the next one
         for lo, hi, it, store in spans:
             open_ = [t for t in open_ if t[1] >= lo]
-            if any(t[2] != it and (t[3] or store) for t in open_):
+            if any(
+                (t[2] != it and (t[3] or store)) or (rerun and t[3] != store)
+                for t in open_
+            ):
                 _log("loop iterations that access the same memory")
                 return False
             open_.append((lo, hi, it, store))
@@ -3295,25 +3299,35 @@ def distribute_rows(asm_src, grid, bases, cores):
                 if step <= 0:
                     raise _Decline("a loop step that is not positive")
                 trips.add(max(0, -(-(ub - lb) // step)))
-            if len(trips) != 1:
-                raise _Decline("programs running different numbers of iterations")
-            trips = trips.pop()
+            fewest, trips = min(trips), max(trips)
+            if fewest < 1:
+                raise _Decline("a program running no iteration")
+            # Programs running fewer iterations than others run their last
+            # one again instead, which must then give the same result.
+            uneven = fewest != trips
             # (a single iteration has nothing to be independent of)
-            if trips < 1 or (trips > 1 and not _independent(loop, func, grid, bases)):
+            if (trips > 1 or uneven) and not _independent(
+                loop, func, grid, bases, rerun=uneven
+            ):
                 return None
+            n_cores = min(cores, trips)
+            # the iterations every program runs, spread evenly
+            whole = fewest // n_cores
+            rest = trips - whole * n_cores
+            if rest > n_cores:
+                raise _Decline("programs running too different numbers of iterations")
         except (_Decline, _Unknown) as e:
             _log(e)
             return None
         from air.dialects import arith, scf
 
-        n_cores = min(cores, trips)
-        whole, rest = divmod(trips, n_cores)
         it = IntegerType(loop.regions[0].blocks[0].arguments[0].type)
-        lb, step = loop.operands[0], loop.operands[2]
+        lb, ub, step = loop.operands[0], loop.operands[1], loop.operands[2]
 
-        def spread(target, count, first):
+        def spread(target, count, first, last=None):
             """Run `target`'s iterations first + k * count + c for c the core
-            and k from 0 to its trip count, on `count` cores."""
+            and k from 0 to its trip count, on `count` cores; with `last`
+            (the program's last iteration), none past it."""
             ip = InsertionPoint(target)
             forall = scf.ForallOp(
                 [0], [count], [1], mapping=Attribute.parse(_CORES_MAPPING), ip=ip
@@ -3329,6 +3343,8 @@ def distribute_rows(asm_src, grid, bases, cores):
                 c = lambda x: arith.ConstantOp(it, IntegerAttr.get(it, x)).result
                 k = arith.MulIOp(iv, c(count)).result
                 i = arith.AddIOp(arith.AddIOp(k, core).result, c(first)).result
+                if last is not None:
+                    i = arith.MinSIOp(i, last).result
                 orig = arith.AddIOp(lb, arith.MulIOp(i, step).result).result
             uses = [u for u in iv.uses if u.owner.operation != k.owner.operation]
             for u in uses:
@@ -3348,9 +3364,19 @@ def distribute_rows(asm_src, grid, bases, cores):
             # Moved below the main loop: the remaining iterations, one each.
             tail.move_after(loop)
             bound(tail, 1)
-            spread(tail, rest, whole * n_cores)
-        bound(loop, whole)
-        spread(loop, n_cores, 0)
+            last = None
+            if uneven:
+                with InsertionPoint(tail):
+                    # (ub - lb - 1) / step: the program's last iteration
+                    one = arith.ConstantOp(it, IntegerAttr.get(it, 1)).result
+                    span = arith.SubIOp(arith.SubIOp(ub, lb).result, one).result
+                    last = arith.DivSIOp(span, step).result
+            spread(tail, rest, whole * n_cores, last)
+        if whole:
+            bound(loop, whole)
+            spread(loop, n_cores, 0)
+        else:
+            loop.erase()
         _fill_the_rest(func.operation)
         air.passmanager.PassManager.parse(
             "builtin.module(canonicalize,cse)", context=ctx
