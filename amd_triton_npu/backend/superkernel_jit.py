@@ -331,6 +331,11 @@ def _transfers_as_scalars(f, funcs, name):
             arg=arg.arg_number,
         )
         i32 = IntegerType.get_signless(32)
+        # a buffer of the core's own stays an operand, after the scalars:
+        # otherwise its allocation, which only the kernel's stores would use,
+        # is erased as dead before the call becomes the channel op
+        if "air.dma_own" in decl.attributes and _attr(decl, "air.dma_own"):
+            rest = rest + [buf]
         with InsertionPoint(o):
             Operation.create(
                 "tt.call",
@@ -355,7 +360,8 @@ def _transfers_as_scalars(f, funcs, name):
 
 def _leaf_module(module, symbol, name):
     """The TTIR of the kernel `symbol` of `module` as a module of its own: a
-    public function `name` with the functions it calls inlined, run through
+    public function `name` with the functions it calls inlined (but the
+    noinline ones, kept for the core to call), run through
     the backend's TTIR passes like a kernel compiled alone; and the axes of
     the herd ids it reads, which become arguments after its own."""
     import re
@@ -437,18 +443,25 @@ def _leaf_module(module, symbol, name):
             # the inliner leaves alone; public, or triton-shared drops the
             # arguments of the call. (It appends the grid's ints to them.)
             ft = FunctionType(TypeAttr(funcs[s].attributes["function_type"]).value)
-            params = ", ".join(f"%a{i}: i32" for i in range(len(ft.inputs)))
+            types = [str(t) for t in ft.inputs]
+            params = ", ".join(f"%a{i}: {t}" for i, t in enumerate(types))
+            # the ints folded into the result; a core's own buffer (a
+            # pointer, last) is only kept alive by the call
+            ints = [i for i, t in enumerate(types) if t == "i32"]
             body = ["%r0 = arith.constant 0 : i32"]
-            for i in range(len(ft.inputs)):
-                body.append(f"%r{i + 1} = arith.xori %r{i}, %a{i} : i32")
-            body.append(f"tt.return %r{len(ft.inputs)} : i32")
+            for j, i in enumerate(ints):
+                body.append(f"%r{j + 1} = arith.xori %r{j}, %a{i} : i32")
+            body.append(f"tt.return %r{len(ints)} : i32")
             texts.append(
                 f'tt.func public @"{s}"({params}) -> i32 attributes '
                 "{noinline = true} {\n  " + "\n  ".join(body) + "\n}"
             )
             continue
         t = funcs[s].operation.get_asm(print_generic_op_form=True)
-        t = t.replace("noinline = true", "noinline = false")
+        # a noinline function stays out of line: the core calls its one copy
+        # (superkernel._mark_helpers); the others are inlined
+        if "air.inline" in funcs[s].attributes:
+            t = t.replace("noinline = true", "noinline = false")
         if s == symbol:
             t = t.replace(f'sym_name = "{s}"', f'sym_name = "{name}"')
             t = t.replace('sym_visibility = "private"', 'sym_visibility = "public"')
@@ -667,6 +680,11 @@ def read(ttir, air_project_path, fp_fusion=False):
                 raise ValueError(
                     f"herd {p['name']} is given {h['cores']} and {p['cores']} cores"
                 )
+            if p["rounding_mode"] != h["rounding_mode"]:
+                raise ValueError(
+                    f"herd {p['name']} is given rounding modes "
+                    f"{h['rounding_mode']} and {p['rounding_mode']}"
+                )
             if p["at"] is not None and h["at"] not in (None, p["at"]):
                 raise ValueError(
                     f"herd {p['name']} is placed at {h['at']} and {p['at']}"
@@ -719,7 +737,15 @@ def read(ttir, air_project_path, fp_fusion=False):
                         raise ValueError(f"{p['name']}: {kname} takes {v!r}")
                     vals.append(v)
                 sk.call(
-                    kname, leaf, vals, at, p["name"], schedule, p["cores"], transfers
+                    kname,
+                    leaf,
+                    vals,
+                    at,
+                    p["name"],
+                    schedule,
+                    p["cores"],
+                    transfers,
+                    rounding_mode=p["rounding_mode"],
                 )
         return sk, kinds
 
@@ -1049,6 +1075,7 @@ def _settings(f):
         "cores": (_attr(f, "air.cores_x"), _attr(f, "air.cores_y")),
         "at": at,
         "schedule": _attr(f, "air.schedule"),
+        "rounding_mode": _attr(f, "air.rounding_mode"),
     }
 
 

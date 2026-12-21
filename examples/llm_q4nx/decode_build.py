@@ -45,15 +45,10 @@ import registry  # noqa: E402
 
 # The kernels aircc links into the module. Built by decode_kernels.py with
 # Peano (`make compile-decode` builds them before the templates); this step
-# consumes them, and builds only the variants for a split attention.
-KERNEL_OBJECTS = (
-    "proj_qmm.o",
-    "glu.o",
-    "attn_qk.ll",
-    "attn_kv.ll",
-)
+# consumes them.
+KERNEL_OBJECTS = tuple(f"{n}.o" for n in decode_kernels.KERNELS)
 
-#: What each engine links beyond those four. Mirrors
+#: What each engine links beyond those. Mirrors
 #: `decode_kernels.ENGINE_KERNELS` in object form: the PLE fork's own `ple.o`,
 #: which the shared engine has no herd for.
 ENGINE_OBJECTS = {
@@ -162,12 +157,7 @@ def lower_template(L, out_dir=None, output_format="xclbin", model=None):
         )
     cfg = model.decode_config(L, dynseq=1 if output_format == "elf" else None)
 
-    # A build that splits attention links kernels compiled for its part count;
-    # those are built here, from the cache when nothing changed.
-    parts = decode_kernels.kv_parts(model, cfg)
-    if parts and parts > 1:
-        decode_kernels.build(model, parts=parts)
-    kdir = decode_kernels.kernel_dir(model, fd_dir, parts)
+    kdir = decode_kernels.kernel_dir(model, fd_dir)
     objs = [
         os.path.join(kdir, o) for o in KERNEL_OBJECTS + ENGINE_OBJECTS[model.engine]
     ]

@@ -182,10 +182,72 @@ index 2359a27..97ea2dd 100644
    patterns.add<JoinConverter>(patterns.getContext());
    patterns.add<FpToFpConverter>(patterns.getContext());
 diff --git a/lib/Conversion/TritonToUnstructured/TritonToUnstructuredPass.cpp b/lib/Conversion/TritonToUnstructured/TritonToUnstructuredPass.cpp
-index 7941b4b..4c28596 100644
+index 7941b4b..af7e702 100644
 --- a/lib/Conversion/TritonToUnstructured/TritonToUnstructuredPass.cpp
 +++ b/lib/Conversion/TritonToUnstructured/TritonToUnstructuredPass.cpp
-@@ -533,11 +533,6 @@ public:
+@@ -144,6 +144,7 @@
+ #include "mlir/IR/BuiltinTypes.h"
+ #include "mlir/IR/Diagnostics.h"
+ #include "mlir/IR/MLIRContext.h"
++#include "mlir/IR/Matchers.h"
+ #include "mlir/IR/Operation.h"
+ #include "mlir/IR/TypeRange.h"
+ #include "mlir/IR/Types.h"
+@@ -460,6 +461,16 @@ public:
+                   return success();
+                 })
+                 .Case<scf::YieldOp>([](auto) { return success(); })
++                .Case<triton::CallOp>([&](triton::CallOp call) {
++                  // A pointer argument passed on as it is to a function the
++                  // function calls: the callee's argument is a base pointer
++                  // of its own. A pointer with an offset is not.
++                  if (ptrArgs.contains(val)) {
++                    return success();
++                  }
++                  call->emitError("unexpected op in ptr sequence");
++                  return failure();
++                })
+                 .Case<triton::BitcastOp>([&](triton::BitcastOp op) {
+                   auto res = op.getResult();
+                   auto resType = res.getType();
+@@ -495,6 +506,25 @@ public:
+                   unsigned srcBytes = dataLayout.getTypeSize(srcPointee);
+                   unsigned dstBytes = dataLayout.getTypeSize(dstPointee);
+ 
++                  // A pointer argument reinterpreted as another pointee
++                  // type, at no offset, is a base pointer of its own, as the
++                  // argument is: the bitcast stays, and its uses are traced
++                  // from it.
++                  if (srcBytes != dstBytes && ptrArgs.contains(src) &&
++                      matchPattern(offsetInfo.offset, m_Zero())) {
++                    OpBuilder b(op);
++                    Value zero = arith::ConstantOp::create(
++                        b, op.getLoc(),
++                        b.getIntegerAttr(
++                            IntegerType::get(op.getContext(),
++                                             offsetInfo.bitWidth),
++                            0));
++                    ptrArgs.insert(res);
++                    offsetMap.insert(
++                        {res, {res, resType, offsetInfo.bitWidth, zero}});
++                    workList.push(res);
++                    return success();
++                  }
+                   if (srcBytes != dstBytes) {
+                     op->emitError(
+                         "bitcast between pointer types with different strides "
+@@ -505,8 +535,8 @@ public:
+                   }
+ 
+                   // Safe to reuse offset info — both pointer types have the
+-                  // same effective byte stride, so accumulated offsets remain
+-                  // valid after the bitcast.
++                  // same effective byte stride, or the offset is zero, so
++                  // accumulated offsets remain valid after the bitcast.
+ 
+                   // Get the destination pointer type for the base pointer
+                   // bitcast. For tensors, extract the element type (e.g.,
+@@ -533,11 +563,6 @@ public:
  
                    return success();
                  })
@@ -224,3 +286,135 @@ index 904e6a1..485cb7a 100644
 -endif()
 \ No newline at end of file
 +endif()
+diff --git a/test/Conversion/TritonToUnstructured/bitcast_base_structured.mlir b/test/Conversion/TritonToUnstructured/bitcast_base_structured.mlir
+new file mode 100644
+index 0000000..d7c35f7
+--- /dev/null
++++ b/test/Conversion/TritonToUnstructured/bitcast_base_structured.mlir
+@@ -0,0 +1,36 @@
++// RUN: triton-shared-opt --triton-to-structured --triton-to-unstructured %s | FileCheck %s
++
++// Test: a pointer argument bitcast to two pointee types of other sizes (the
++// kernel's int8 buffer read as float32 and as int16), each read in tensors the
++// structured pass makes block pointers of. A bitcast at no offset is a base
++// pointer of its own, as the argument: the block pointers keep it as their
++// base. (Before, the size-changing bitcast was taken into offset tracking and
++// the rewrite of the block pointers' offsets indexed past their dynamic
++// offsets: an assertion.)
++
++module {
++  tt.func public @two_views(%arg0: !tt.ptr<i8>, %arg1: !tt.ptr<f32>, %arg2: !tt.ptr<i16>) {
++    %0 = tt.bitcast %arg0 : !tt.ptr<i8> -> !tt.ptr<f32>
++    %1 = tt.bitcast %arg0 : !tt.ptr<i8> -> !tt.ptr<i16>
++    %r = tt.make_range {end = 32 : i32, start = 0 : i32} : tensor<32xi32>
++    %2 = tt.splat %0 : !tt.ptr<f32> -> tensor<32x!tt.ptr<f32>>
++    %3 = tt.addptr %2, %r : tensor<32x!tt.ptr<f32>>, tensor<32xi32>
++    %4 = tt.load %3 : tensor<32x!tt.ptr<f32>>
++    %5 = tt.splat %1 : !tt.ptr<i16> -> tensor<32x!tt.ptr<i16>>
++    %6 = tt.addptr %5, %r : tensor<32x!tt.ptr<i16>>, tensor<32xi32>
++    %7 = tt.load %6 : tensor<32x!tt.ptr<i16>>
++    %8 = tt.splat %arg1 : !tt.ptr<f32> -> tensor<32x!tt.ptr<f32>>
++    %9 = tt.addptr %8, %r : tensor<32x!tt.ptr<f32>>, tensor<32xi32>
++    tt.store %9, %4 : tensor<32x!tt.ptr<f32>>
++    %10 = tt.splat %arg2 : !tt.ptr<i16> -> tensor<32x!tt.ptr<i16>>
++    %11 = tt.addptr %10, %r : tensor<32x!tt.ptr<i16>>, tensor<32xi32>
++    tt.store %11, %7 : tensor<32x!tt.ptr<i16>>
++    tt.return
++  }
++}
++
++// CHECK-LABEL: tt.func public @two_views
++// CHECK-DAG: [[F:%.+]] = tt.bitcast %arg0 : !tt.ptr<i8> -> !tt.ptr<f32>
++// CHECK-DAG: [[H:%.+]] = tt.bitcast %arg0 : !tt.ptr<i8> -> !tt.ptr<i16>
++// CHECK-DAG: tts.make_tptr [[F]]
++// CHECK-DAG: tts.make_tptr [[H]]
+diff --git a/test/Conversion/TritonToUnstructured/bitcast_ptr_unstructured.mlir b/test/Conversion/TritonToUnstructured/bitcast_ptr_unstructured.mlir
+index 21b55a0..5237797 100644
+--- a/test/Conversion/TritonToUnstructured/bitcast_ptr_unstructured.mlir
++++ b/test/Conversion/TritonToUnstructured/bitcast_ptr_unstructured.mlir
+@@ -122,3 +122,32 @@ module {
+ // CHECK:   [[BC:%.+]] = tt.bitcast %arg0 : !tt.ptr<i1> -> !tt.ptr<i8>
+ // CHECK:   tts.gather [[BC]][{{.+}}] : (<i8>, tensor<128xi32>) -> tensor<128xi8>
+ // CHECK:   tts.scatter
++
++// -----
++
++// Test: bitcast(i8->i16) of the base pointer itself, then addptr -> load.
++// The bitcast's pointee sizes differ, but no offset has accumulated yet:
++// the i16 offsets after it count i16 elements from the reinterpreted base.
++
++module {
++  tt.func public @bitcast_base_i8_i16(%arg0: !tt.ptr<i8>, %arg1: !tt.ptr<i16>, %arg2: i32) {
++    %0 = tt.make_range {end = 32 : i32, start = 0 : i32} : tensor<32xi32>
++    %1 = tt.bitcast %arg0 : !tt.ptr<i8> -> !tt.ptr<i16>
++    %2 = tt.addptr %1, %arg2 : !tt.ptr<i16>, i32
++    %3 = tt.load %2 : !tt.ptr<i16>
++    %4 = tt.splat %2 : !tt.ptr<i16> -> tensor<32x!tt.ptr<i16>>
++    %5 = tt.addptr %4, %0 : tensor<32x!tt.ptr<i16>>, tensor<32xi32>
++    %6 = tt.load %5 : tensor<32x!tt.ptr<i16>>
++    %7 = tt.splat %3 : i16 -> tensor<32xi16>
++    %8 = arith.addi %6, %7 : tensor<32xi16>
++    %9 = tt.splat %arg1 : !tt.ptr<i16> -> tensor<32x!tt.ptr<i16>>
++    %10 = tt.addptr %9, %0 : tensor<32x!tt.ptr<i16>>, tensor<32xi32>
++    tt.store %10, %8 : tensor<32x!tt.ptr<i16>>
++    tt.return
++  }
++}
++
++// CHECK-LABEL: tt.func public @bitcast_base_i8_i16
++// CHECK: [[BASE3:%.+]] = tt.bitcast %arg0 : !tt.ptr<i8> -> !tt.ptr<i16>
++// CHECK: tts.gather [[BASE3]][%arg2] : (<i16>, i32) -> i16
++// CHECK: tts.gather [[BASE3]][{{.+}}] : (<i16>, tensor<32xi32>) -> tensor<32xi16>
+diff --git a/test/Conversion/TritonToUnstructured/call_ptr_arg.mlir b/test/Conversion/TritonToUnstructured/call_ptr_arg.mlir
+new file mode 100644
+index 0000000..4936e87
+--- /dev/null
++++ b/test/Conversion/TritonToUnstructured/call_ptr_arg.mlir
+@@ -0,0 +1,47 @@
++// RUN: triton-shared-opt --triton-to-unstructured --split-input-file --verify-diagnostics %s | FileCheck %s
++
++// Test: a pointer argument passed on as it is to a function the function
++// calls. The callee's argument is a base pointer of its own, so the call
++// keeps the pointer, and the caller's own scalar accesses through it are
++// still converted (before, the call stopped the pass for the whole module).
++
++module {
++  tt.func private @helper(%arg0: !tt.ptr<f32>) attributes {noinline = true} {
++    %0 = tt.load %arg0 : !tt.ptr<f32>
++    %1 = arith.addf %0, %0 : f32
++    tt.store %arg0, %1 : !tt.ptr<f32>
++    tt.return
++  }
++  tt.func public @caller(%arg0: !tt.ptr<f32>, %arg1: i32) {
++    %0 = tt.addptr %arg0, %arg1 : !tt.ptr<f32>, i32
++    %1 = tt.load %0 : !tt.ptr<f32>
++    tt.call @helper(%arg0) : (!tt.ptr<f32>) -> ()
++    tt.store %arg0, %1 : !tt.ptr<f32>
++    tt.return
++  }
++}
++
++// CHECK-LABEL: tt.func private @helper
++// CHECK:         [[H:%.+]] = tts.gather %arg0[
++// CHECK:         tts.scatter {{%.+}} into %arg0[
++// CHECK-LABEL: tt.func public @caller
++// CHECK:         [[V:%.+]] = tts.gather %arg0[%arg1]
++// CHECK:         tt.call @helper(%arg0) : (!tt.ptr<f32>) -> ()
++// CHECK:         tts.scatter [[V]] into %arg0[
++
++// -----
++
++// Test: a pointer with an offset passed to a call is still rejected: the
++// callee would take it for a base pointer.
++
++module {
++  tt.func private @helper(%arg0: !tt.ptr<f32>) attributes {noinline = true} {
++    tt.return
++  }
++  tt.func public @caller_offset(%arg0: !tt.ptr<f32>, %arg1: i32) {
++    %0 = tt.addptr %arg0, %arg1 : !tt.ptr<f32>, i32
++    // expected-error @+1 {{unexpected op in ptr sequence}}
++    tt.call @helper(%0) : (!tt.ptr<f32>) -> ()
++    tt.return
++  }
++}

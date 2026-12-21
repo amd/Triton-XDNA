@@ -18,10 +18,6 @@ for being reasonable: reconstructing them produces a module that builds
 cleanly and then decodes to garbage, because the AIE kernels are compiled
 against constants the builder also derives. So they are copied, and a new model
 is added by reading its Makefile, not by reasoning about it.
-
-`GLU_SLICE_EXPECTED` is deliberately absent: it is *derived* from the builder
-under the model's own environment rather than recorded here, exactly as
-mlir-air's Makefile derives it (see `decode_kernels.glu_slice_expected`).
 """
 
 from dataclasses import dataclass, field
@@ -766,6 +762,7 @@ QWEN4_35B_A3B = ModelSpec(
     tokenizer_fallback="FastFlowLM/Qwen4-35B-A3B-NPU2",
     driver_api="superkernel",
     superkernel_decoder="qwen4_superkernel.decoder:SuperkernelDecoder",
+    supports_igpu=True,
 )
 
 SPECS = {

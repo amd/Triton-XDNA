@@ -122,6 +122,56 @@ module attributes {transform.with_named_sequence} {
     } : !transform.any_op
     %hx = transform.structured.match ops{["air.herd"]} in %f3 : (!transform.any_op) -> !transform.any_op
     %hx1 = transform.foreach_match in %hx @match_transcendental -> @action_cast_to_bf16, @match_cmpf -> @action_cast_cmpf_to_bf16 : (!transform.any_op) -> !transform.any_op
+    // The functions the core calls out of line (air.core_helper): core code
+    // on its own buffers, as the herd's body but for DMAs (their copies are
+    // the core's); matched again after each step (some consume the handle)
+    %cf = transform.structured.match ops{["func.func"]} attributes {air.core_helper} in %f3 : (!transform.any_op) -> !transform.any_op
+    transform.foreach %cf : !transform.any_op {
+    ^bb0(%hf0: !transform.any_op):
+      %hr0 = transform.air.override_memref_memory_space %hf0 <{memory_space = 2 : i32}> : (!transform.any_op) -> !transform.any_op
+    }
+    %cfa = transform.structured.match ops{["func.func"]} attributes {air.core_helper} in %f3 : (!transform.any_op) -> !transform.any_op
+    transform.foreach %cfa : !transform.any_op {
+    ^bb0(%hf1: !transform.any_op):
+      %hr1 = transform.air.convert_memref_copy_to_linalg_copy %hf1 : (!transform.any_op) -> !transform.any_op
+    }
+    %cfb = transform.structured.match ops{["func.func"]} attributes {air.core_helper} in %f3 : (!transform.any_op) -> !transform.any_op
+    %cfq = transform.foreach_match in %cfb @match_rank2 -> @tile_rows, @match_rank1 -> @tile_32 : (!transform.any_op) -> !transform.any_op
+    %cfc = transform.structured.match ops{["func.func"]} attributes {air.core_helper} in %f3 : (!transform.any_op) -> !transform.any_op
+    transform.apply_patterns to %cfc {
+      transform.apply_patterns.linalg.tiling_canonicalization
+      transform.apply_patterns.scf.for_loop_canonicalization
+      transform.apply_patterns.canonicalization
+    } : !transform.any_op
+    transform.foreach %cfc : !transform.any_op {
+    ^bb0(%hf2: !transform.any_op):
+      %cfv = transform.structured.match ops{["linalg.generic", "linalg.fill", "linalg.copy"]} in %hf2 : (!transform.any_op) -> !transform.any_op
+      transform.foreach %cfv : !transform.any_op {
+      ^bb0(%v: !transform.any_op):
+        transform.include @vectorize_one failures(suppress) (%v) : (!transform.any_op) -> ()
+      }
+    }
+    %cfd = transform.structured.match ops{["func.func"]} attributes {air.core_helper} in %f3 : (!transform.any_op) -> !transform.any_op
+    transform.foreach %cfd : !transform.any_op {
+    ^bb0(%hf3: !transform.any_op):
+      transform.include @post_vectorize_reduce_cleanup failures(propagate) (%hf3) : (!transform.any_op) -> ()
+    }
+    %cfe = transform.structured.match ops{["func.func"]} attributes {air.core_helper} in %f3 : (!transform.any_op) -> !transform.any_op
+    transform.apply_patterns to %cfe {
+      transform.apply_patterns.vector.multi_reduction_flattening lowering_strategy = "innerreduction"
+      transform.apply_patterns.vector.multi_reduction_unrolling lowering_strategy = "innerreduction"
+    } : !transform.any_op
+    %cfg = transform.structured.match ops{["func.func"]} attributes {air.core_helper} in %f3 : (!transform.any_op) -> !transform.any_op
+    %cfx = transform.foreach_match in %cfg @match_transcendental -> @action_cast_to_bf16, @match_cmpf -> @action_cast_cmpf_to_bf16 : (!transform.any_op) -> !transform.any_op
+    // the copies through buffers of the function's own forwarded in
+    // registers: a function a herd calls allocates nothing
+    %cfh = transform.structured.match ops{["func.func"]} attributes {air.core_helper} in %f3 : (!transform.any_op) -> !transform.any_op
+    transform.foreach %cfh : !transform.any_op {
+    ^bb0(%hf4: !transform.any_op):
+      %hr4 = transform.air.eliminate_redundant_vector_transfers %hf4 : (!transform.any_op) -> !transform.any_op
+    }
+    %cfk = transform.structured.match ops{["func.func"]} attributes {air.core_helper} in %f3 : (!transform.any_op) -> !transform.any_op
+    transform.apply_patterns to %cfk { transform.apply_patterns.canonicalization } : !transform.any_op
     transform.yield
   }
 }
