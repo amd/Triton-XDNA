@@ -59,6 +59,9 @@ MODELS = {
     # Mixture of experts; its decode is the superkernel only, run by the
     # harness itself (driver_api "superkernel").
     "hy_memory_30b_a3b_q4nx": "hy-memory-30b-a3b",
+    # Mixture of experts with hyper-connections and Gated DeltaNet layers; no
+    # mlir-air decode, and its placements are `--backend` rows.
+    "qwen4_35b_a3b_q4nx": "qwen4-35b-a3b",
 }
 
 # The dense models `--prefill-engine triton-fused` runs (fp_superkernel), by
@@ -313,6 +316,10 @@ def plan(ex, spec, fused):
                 ("hy-prefill", ["test_hy_prefill.py", "--prompt-len", "300"]),
             )
         ]
+    if ex == "qwen4_35b_a3b_q4nx":
+        # The default is the all-NPU placement (`--backend npu`); this is the
+        # iGPU-resident forward, gated on the same continuation.
+        cases.append(Case("gpu", entry + ["--backend", "gpu"] + gen, d, SHOW_IGPU))
     if both:
         # The Triton prefill and this repo's superkernel decode, gated on the
         # same continuation. Triton builds the decode: no mlir-air build.
