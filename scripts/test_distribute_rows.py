@@ -538,6 +538,16 @@ func.func @f(%n: index) -> f32 {
         alias + " p1 = p0;" in elf and "run.set_arg(1, *p1);" in elf,
         "ELF launcher: an argument passed twice is one buffer",
     )
+    sig3 = {0: "*fp32", 1: "*fp32", 2: "*fp32", 3: "i32"}
+    for gen in (driver._generate_launcher, driver._generate_elf_launcher):
+        some = gen({}, sig3, "k", written={2})
+        every = gen({}, sig3, "k", written=None)
+        check(
+            "overlap without being the same memory" not in some
+            and every.count("overlap without being the same memory") == 3,
+            f"{gen.__name__}: two arguments both copied back that overlap "
+            "without being the same memory are refused; one read is not",
+        )
 
     if failures:
         print(f"{len(failures)} check(s) failed")

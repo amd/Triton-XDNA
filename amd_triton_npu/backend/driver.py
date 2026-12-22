@@ -5208,6 +5208,26 @@ def _ttshared_to_air(
         return air_module
 
 
+def _overlap_check(ptrs, out_args):
+    """C++ that throws when two pointer arguments in `ptrs`, both copied
+    back (`out_args`), lie in memory that overlaps without being the same:
+    each has a buffer of its own, and copying one back would bring its
+    stale copy of the other's elements over the other's results. (One not
+    copied back is read from its own buffer, as it was at the launch.)"""
+    checks = []
+    for a, b in itertools.combinations(ptrs, 2):
+        if a not in out_args or b not in out_args:
+            continue
+        checks.append(
+            f"if ((const char*)arg{a} < (const char*)arg{b} + size{b} && "
+            f"(const char*)arg{b} < (const char*)arg{a} + size{a} && "
+            f"!((const void*)arg{a} == (const void*)arg{b} && size{a} == size{b})) "
+            f'throw std::runtime_error("arguments {a} and {b} overlap without '
+            f'being the same memory, which the NPU launcher cannot stage");'
+        )
+    return " ".join(checks)
+
+
 def _alias_chain(ptrs, i, assign):
     """C++ that makes pointer argument `i` share the buffer of the first
     earlier argument in `ptrs` it is the same memory as (same address and
@@ -5376,6 +5396,7 @@ static void _launch(std::string &err, int gridX, int gridY, int gridZ, {', '.joi
     auto bo_instr = xrt::bo(device, instr_v.size() * sizeof(int),
                             XCL_BO_FLAGS_CACHEABLE, kernel.group_id(1));
 
+    {_overlap_check(ptrs, out_args)}
     {' '.join(f'xrt::bo bo_{i}; ' + _alias_chain(ptrs, i, lambda j, i=i: f'bo_{i} = bo_{j};') + f'bo_{i} = xrt::bo(device, size{i}, XRT_BO_FLAGS_HOST_ONLY, kernel.group_id({i+3}));' for i in ptrs)}
 
     if (verbosity >= 1)
@@ -5813,6 +5834,7 @@ static void _launch(std::string &err, int gridX, int gridY, int gridZ, {', '.joi
   }}
   if (gridX*gridY*gridZ > 0) {{
     try {{
+    {_overlap_check([j for j, _ in ptr_args], out_args)}
 
     int verbosity = {1 if npu_config.debug else 0};
     std::unique_lock<std::mutex> lock(session_mutex());
