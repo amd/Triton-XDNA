@@ -156,8 +156,18 @@ def softmax(x):
     return y
 
 
-# (rows, columns): the tutorial's unit test, and some of its benchmark's.
-CASES = [(1823, 781), (4096, 256), (4096, 1024), (4096, 12672), (37, 1000)]
+# (rows, columns): the tutorial's unit test, and some of its benchmark's,
+# and rows too long for a core streamed a vector at a time (5008 is 16 x 313),
+# one of them alone.
+CASES = [
+    (1823, 781),
+    (4096, 256),
+    (4096, 1024),
+    (4096, 12672),
+    (37, 1000),
+    (4, 5008),
+    (1, 12672),
+]
 # (rows, columns, offset, constant): rows far from 0, where a max not exact
 # would make exp overflow or underflow, and rows of one value.
 OFFSETS = [

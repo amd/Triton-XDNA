@@ -3523,11 +3523,19 @@ def _view_on(root, chain, shift, ip):
                 assert static_offs[0] != DYNAMIC
                 static_offs[0] += shift
             vt = MemRefType(v.type)
+            _, base = vt.get_strides_and_offset()
+            at = (
+                "?"
+                if base == DYNAMIC or static_offs[0] == DYNAMIC
+                else base + static_offs[0]
+            )
             v = memref.SubViewOp(
                 MemRefType.get(
                     static_sizes,
                     vt.element_type,
-                    Attribute.parse("strided<[1], offset: ?>"),
+                    Attribute.parse(
+                        "strided<[1]>" if at == 0 else f"strided<[1], offset: {at}>"
+                    ),
                     vt.memory_space,
                 ),
                 v,
@@ -3643,8 +3651,32 @@ def _share_loop_buffers(block):
     each for itself, the k-th of a type in one loop and in another, made one
     buffer allocated before them: the chunks of a streamed row's passes go
     through the same core memory, and so can share a channel (aircc
-    --fuse-sequential-loops)."""
-    shared = {}  # (type, k) -> the alloc kept
+    --fuse-sequential-loops). Only buffers written the same way are made
+    one: a buffer the core fills is not ordered against a transfer into it
+    (locks order the core's reads of what transfers bring), so a chunk of
+    padding filled by the core must not share a buffer that the next pass's
+    first chunk is brought into."""
+
+    def written_by(a):
+        """How `a` is written: by transfers, by the core, or both."""
+        how = set()
+        stack = [a.results[0]]
+        while stack:
+            v = stack.pop()
+            for u in v.uses:
+                o = u.owner.operation
+                if o.name in ("memref.subview", "memref.cast"):
+                    stack.append(o.results[0])
+                elif o.name == "memref.copy" and u.operand_number == 1:
+                    how.add("transfer")
+                elif o.name == "vector.transfer_write" or (
+                    o.name.startswith("linalg.")
+                    and u.operand_number == len(o.operands) - 1
+                ):
+                    how.add("core")
+        return tuple(sorted(how))
+
+    shared = {}  # (type, k, how written) -> the alloc kept
     for o in list(block.operations):
         loop = o.operation
         if loop.name != "scf.for":
@@ -3654,7 +3686,7 @@ def _share_loop_buffers(block):
             a = a.operation
             if a.name != "memref.alloc" or len(a.operands):
                 continue
-            t = str(a.results[0].type)
+            t = (str(a.results[0].type), written_by(a))
             k = seen[t] = seen.get(t, -1) + 1
             for u in list(a.results[0].uses):
                 if u.owner.operation.name == "memref.dealloc":
