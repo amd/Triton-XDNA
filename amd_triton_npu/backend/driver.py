@@ -3773,7 +3773,14 @@ def _loop_accesses(loop, func):
         elif o.name == "bufferization.materialize_in_destination":
             accesses.append((o, *_arg_view(o.operands[1], func), True))
         elif o.name in ("memref.load", "memref.store"):
-            raise _Decline(f"a {o.name} in the loop")
+            # (a buffer each iteration allocates for itself is its own)
+            buf = _owner(_views(o.operands[0 if o.name == "memref.load" else 1])[0])
+            inside = buf is not None and buf.name == "memref.alloc"
+            p = buf.parent if inside else None
+            while p is not None and p != loop:
+                p = p.parent
+            if p is None:
+                raise _Decline(f"a {o.name} in the loop")
     return accesses
 
 
@@ -3828,10 +3835,10 @@ def _stored_shifted(scope, func, grid, bases):
     """Whether an iteration of the work in `scope` (a loop over rows, or the
     kernel's body) stores over memory it loads without storing exactly where
     it loads (`bases` as for `_independent`). True when it cannot tell."""
-    accesses = _loop_accesses(scope, func)
-    grid_env, programs = grid_programs(func, grid)
     iv = scope.regions[0].blocks[0].arguments[0] if scope.name == "scf.for" else None
     try:
+        accesses = _loop_accesses(scope, func)
+        grid_env, programs = grid_programs(func, grid)
         for program in programs:
             spans = {}  # iteration: [(first byte, last byte, stores)]
             for op, views, arg, store in accesses:
