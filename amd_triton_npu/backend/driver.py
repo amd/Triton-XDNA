@@ -6526,53 +6526,54 @@ def compile_module(
                     specialized[k] = arg
                 elif type(arg) is int and _used_scalar(asm_src, k):
                     specialized[k] = arg
+        grid = (gridX, gridY, gridZ)
         if specialized or computed:
-            grid = (gridX, gridY, gridZ)
             spec_key = (asm_src, tuple(sorted(specialized.items())), grid)
             if spec_key not in _specialized_cache:
                 spec = specialize_kernel(asm_src, specialized, grid)
                 check_word_rows(spec)
                 _specialized_cache[spec_key] = spec
             asm_src = _specialized_cache[spec_key]
-            # Boundary tiles (a shape that is not a multiple of the block) go
-            # to the padding path. The grid may become the grid of tile
-            # coordinates.
-            if launch_sizes is None:
-                bkey = (asm_src, grid)
-                if bkey not in _boundary_cache:
-                    _boundary_cache[bkey] = normalize_boundary(
-                        asm_src, grid, pack_k=_PACK_K
-                    )
-                if _boundary_cache[bkey] is not None:
-                    asm_src, (gridX, gridY, gridZ), sizes, tiles, k_tail = (
-                        _boundary_cache[bkey]
-                    )
-                    if sizes is not None:
-                        launch_sizes = ",".join(str(x) for x in sizes + [1])
-                        launch_tiles = ",".join(str(x) for x in tiles)
-            # A program's loop over independent iterations goes to its warps,
-            # the cores of a herd: num_warps of them, a row of the array when
-            # it is not given, never more.
-            if (
-                launch_sizes is None
-                and signature is not None
-                and not npu_config.transform_tiling_script
-            ):
-                bases, spans = {}, {}
-                for k, i in enumerate(params):
-                    if hasattr(args[i], "data_ptr"):
-                        bases[k] = (args[i].data_ptr(), args[i].dtype.itemsize)
-                        spans[k] = _storage_span(args[i])
-                columns = array_resources(detect_npu_version())[2]
-                warps = kernel_metadata[0]
-                cores = min(warps, columns) if warps > 0 else columns
-                rkey = (asm_src, grid, cores, _alias_layout(bases, spans))
-                if rkey not in _rows_cache:
-                    if len(_rows_cache) >= _ROWS_CACHE_SIZE:
-                        _rows_cache.pop(next(iter(_rows_cache)))
-                    _rows_cache[rkey] = distribute_rows(asm_src, grid, bases, cores)
-                if _rows_cache[rkey] is not None:
-                    asm_src = _rows_cache[rkey]
+        # Boundary tiles (a shape that is not a multiple of the block) go
+        # to the padding path. The grid may become the grid of tile
+        # coordinates. (Also for a kernel whose scalars are all constexpr,
+        # with nothing to specialize.)
+        if launch_sizes is None:
+            bkey = (asm_src, grid)
+            if bkey not in _boundary_cache:
+                _boundary_cache[bkey] = normalize_boundary(
+                    asm_src, grid, pack_k=_PACK_K
+                )
+            if _boundary_cache[bkey] is not None:
+                asm_src, (gridX, gridY, gridZ), sizes, tiles, k_tail = _boundary_cache[
+                    bkey
+                ]
+                if sizes is not None:
+                    launch_sizes = ",".join(str(x) for x in sizes + [1])
+                    launch_tiles = ",".join(str(x) for x in tiles)
+        # A program's loop over independent iterations goes to its warps,
+        # the cores of a herd: num_warps of them, a row of the array when
+        # it is not given, never more.
+        if (
+            launch_sizes is None
+            and signature is not None
+            and not npu_config.transform_tiling_script
+        ):
+            bases, spans = {}, {}
+            for k, i in enumerate(params):
+                if hasattr(args[i], "data_ptr"):
+                    bases[k] = (args[i].data_ptr(), args[i].dtype.itemsize)
+                    spans[k] = _storage_span(args[i])
+            columns = array_resources(detect_npu_version())[2]
+            warps = kernel_metadata[0]
+            cores = min(warps, columns) if warps > 0 else columns
+            rkey = (asm_src, grid, cores, _alias_layout(bases, spans))
+            if rkey not in _rows_cache:
+                if len(_rows_cache) >= _ROWS_CACHE_SIZE:
+                    _rows_cache.pop(next(iter(_rows_cache)))
+                _rows_cache[rkey] = distribute_rows(asm_src, grid, bases, cores)
+            if _rows_cache[rkey] is not None:
+                asm_src = _rows_cache[rkey]
 
         # Auto-generate a matmul tiling schedule when the IR is a plain matmul
         # and no user script is supplied. f32 matmul additionally turns on
