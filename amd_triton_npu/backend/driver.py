@@ -4966,6 +4966,13 @@ def distribute_rows(asm_src, grid, bases, cores):
         block = func.regions[0].blocks[0]
         loops = [o.operation for o in block.operations if o.operation.name == "scf.for"]
         if not loops:
+            if _works_on_tiles(func.operation) and not _works_on_rows(func.operation):
+                # tiles reduced with no loop (a loop of one iteration,
+                # folded away): the program on a core, its tiles whole
+                if not _whole_tiles(m, func, grid, ctx):
+                    return None
+                func = _kernel_func(m)
+                return _on_cores(m, func, ctx, grid, bases, cores)
             if not _works_on_rows(func.operation):
                 return None
             if _stored_shifted(func.operation, func, grid, bases):

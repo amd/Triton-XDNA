@@ -27,7 +27,8 @@ as a launch would:
   value of their own;
 - tutorial 05's dwdb (a loop accumulating 2-D tiles, then reduced): the
   tile schedule streams the tiles in chunks of rows, the partial tile's rows
-  on their own; a part of the columns (the last program's) is left alone.
+  on their own; one tile, with no loop left, also goes to the cores; a part
+  of the columns (the last program's) is left alone.
 
 Needs no NPU (the target is npu2). Exits 77 when the NPU backend is not
 installed.
@@ -289,6 +290,12 @@ def check_dwdb(triton, torch, driver):
             check("vector<16xf32>" in t, "vectorized")
         except Exception as e:
             check(False, f"{type(e).__name__}: {str(e)[:300]}")
+
+    for G in (32, 5):
+        print(f"{G} rows of 1024: one tile, its loop folded away:")
+        mg, _ = tiles(G, 1024)
+        info_g = driver._detect_tiles(mg) if mg is not None else None
+        check(info_g is not None, f"on a core, a tile schedule: {info_g}")
 
     print("37 rows of 1000: the last program's 104 columns:")
     m2, _ = tiles(37, 1000)
