@@ -4364,10 +4364,12 @@ def compile_module(
         # other ("function takes exactly N arguments"). And so is the stack
         # size, which changes the ELF but not the IR. And so are the matrix's
         # actual sizes and the tile sizes: shapes that differ only in their
-        # boundary tiles normalize to the same IR and grid.
+        # boundary tiles normalize to the same IR and grid. And so is the
+        # target, since two targets can share an output format.
+        npu_version = detect_npu_version(link_profile)
         input_key = hashlib.md5(
             asm_src + f"_{gridX}_{gridY}_{gridZ}_{kernel_name}"
-            f"_{autotune_time}_{output_format}_{link_profile}"
+            f"_{autotune_time}_{output_format}_{link_profile}_{npu_version}"
             f"_{effective_bf16}_{user_script or ''}"
             f"_{hashlib.md5(launcher_src.encode()).hexdigest()}"
             f"_{npu_config.core_stack_size}"
@@ -4407,7 +4409,6 @@ def compile_module(
         with open(Path(os.path.join(air_proj_path, "asm_air_output.mlir")), "w") as f:
             f.write(str(air_output))
 
-        npu_version = detect_npu_version(link_profile)
         key_data = (
             str(air_output)
             # This cache holds the compiled launcher, and the AIR IR above does
