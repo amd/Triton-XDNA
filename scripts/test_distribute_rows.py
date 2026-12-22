@@ -39,9 +39,10 @@ def check(ok, what):
         failures.append(what)
 
 
-def softmax_ir(triton, torch, n_rows, n_cols, programs):
+def softmax_ir(triton, torch, n_rows, n_cols, programs, stride=None):
     """Tutorial 02's kernel in triton-shared's IR, specialized for a launch
-    of `programs` programs over an n_rows x n_cols input."""
+    of `programs` programs over an n_rows x n_cols input (rows `stride`
+    elements apart, n_cols by default)."""
     sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "examples"))
     sys.path.insert(
         0, os.path.join(os.path.dirname(__file__), "..", "examples", "tutorials")
@@ -66,7 +67,8 @@ def softmax_ir(triton, torch, n_rows, n_cols, programs):
     )
     src = k.asm["ttsharedir"]
     src = src if isinstance(src, bytes) else src.encode()
-    values = {2: n_cols, 3: n_cols, 4: n_rows, 5: n_cols}
+    stride = stride or n_cols
+    values = {2: stride, 3: stride, 4: n_rows, 5: n_cols}
     return driver.specialize_kernel(src, values, (programs, 1, 1)), tut
 
 
@@ -257,21 +259,92 @@ def main():
         except Exception as e:
             check(False, f"{type(e).__name__}: {str(e)[:300]}")
 
+    print("a long row stored over its own load, 16 elements on:")
+    shifted_src, _ = softmax_ir(triton, torch, 4, 12672, 4, stride=12688)
+    x0 = 1 << 32
+    shifted = {0: (x0 + 64, 4), 1: (x0, 4)}
+    sh_out = driver.distribute_rows(shifted_src, (4, 1, 1), shifted, 8)
+    check(
+        sh_out is not None and driver._SHIFTED_IN_PLACE in sh_out.decode(),
+        "spread, and marked",
+    )
+    if sh_out is not None:
+        sm = Module.parse(sh_out.decode(), context=ctx)
+        air.passmanager.PassManager.parse(
+            "builtin.module(air-resolve-tensor-opoperand-conflicts,"
+            "air-override-memref-memory-space{scope=func memory-space=1})",
+            context=ctx,
+        ).run(sm.operation)
+        check(driver._detect_rows(sm) is None, "not streamed")
+    same_out = driver.distribute_rows(
+        shifted_src, (4, 1, 1), {0: (x0, 4), 1: (x0, 4)}, 8
+    )
+    check(
+        same_out is not None and driver._SHIFTED_IN_PLACE not in same_out.decode(),
+        "stored exactly over its load: not marked",
+    )
+
+    print("the row analysis' cache key:")
+    sp = {0: (100, 200), 1: (1000, 1100)}
+    a = driver._alias_layout({0: (100, 4), 1: (1000, 4)}, sp)
+    b = driver._alias_layout(
+        {0: (5000, 4), 1: (300, 4)}, {0: (5000, 5100), 1: (300, 400)}
+    )
+    check(a == b, "two arguments in memory of their own: one key wherever they lie")
+    c = driver._alias_layout({0: (100, 4), 1: (164, 4)}, {0: (100, 300), 1: (100, 300)})
+    d = driver._alias_layout({0: (100, 4), 1: (100, 4)}, {0: (100, 300), 1: (100, 300)})
+    check(c != d and c != a, "sharing memory: keyed by their offset")
+    check(driver._ROWS_CACHE_SIZE > 0, "the cache is bounded")
+
+    print("idle loops:")
+    with air.ir.Context() as ictx, air.ir.Location.unknown():
+        im = Module.parse("""
+func.func @f(%n: index) -> f32 {
+  %c0 = arith.constant 0 : index
+  %c1 = arith.constant 1 : index
+  %z = arith.constant 0.0 : f32
+  %r = scf.for %i = %c0 to %n step %c1 iter_args(%a = %z) -> (f32) {
+    %b = arith.addf %a, %a : f32
+    scf.yield %b : f32
+  }
+  scf.for %i = %c0 to %n step %c1 {
+    %buf = memref.alloc() : memref<4xf32>
+    memref.store %z, %buf[%c0] : memref<4xf32>
+  }
+  return %r : f32
+}""")
+        driver._erase_idle_loops(im.operation)
+        loops = str(im).count("scf.for")
+        check(loops == 1, f"the one whose result is returned is kept: {loops} loop(s)")
+
     print("launchers copy back what a kernel may store to:")
     sig = {0: "*fp32", 1: "*fp32", 2: "i32"}
-    for gen in (driver._generate_launcher, driver._generate_elf_launcher):
+    for gen, bo in (
+        (driver._generate_launcher, "bo_{}."),
+        (driver._generate_elf_launcher, "p{}->"),
+    ):
         some = gen({}, sig, "k", written={0})
         every = gen({}, sig, "k", written=None)
+        back = bo + "sync(XCL_BO_SYNC_BO_FROM_DEVICE)"
         check(
-            "bo_0.sync(XCL_BO_SYNC_BO_FROM_DEVICE)" in some
-            and "bo_1.sync(XCL_BO_SYNC_BO_FROM_DEVICE)" not in some,
+            back.format(0) in some and back.format(1) not in some,
             f"{gen.__name__}: the first argument, the one stored to",
         )
         check(
-            "bo_0.sync(XCL_BO_SYNC_BO_FROM_DEVICE)" in every
-            and "bo_1.sync(XCL_BO_SYNC_BO_FROM_DEVICE)" in every,
+            back.format(0) in every and back.format(1) in every,
             f"{gen.__name__}: all of them when that is not known",
         )
+    xcl = driver._generate_launcher({}, sig, "k", written=None)
+    elf = driver._generate_elf_launcher({}, sig, "k", written=None)
+    alias = "if ((const void*)arg1 == (const void*)arg0 && size1 == size0)"
+    check(
+        alias + " bo_1 = bo_0;" in xcl,
+        "xclbin launcher: an argument passed twice is one buffer",
+    )
+    check(
+        alias + " p1 = p0;" in elf and "run.set_arg(1, *p1);" in elf,
+        "ELF launcher: an argument passed twice is one buffer",
+    )
 
     if failures:
         print(f"{len(failures)} check(s) failed")

@@ -1867,7 +1867,10 @@ def _detect_rows(module):
         return info
     # A row too long for a core's memory goes through it in chunks: the part
     # its load reads (the rest is the load's padding) and the rest each
-    # divided into chunks of whole vectors.
+    # divided into chunks of whole vectors. Not a row stored over its own
+    # load shifted: a chunk stored would overwrite input a later one reads.
+    if _SHIFTED_IN_PLACE in module.operation.attributes:
+        return None
     valid = _loaded_length(foralls, length)
     lanes = _row_lanes(types, npu_version=info["npu_version"])
     if valid is None or valid % lanes or (length - valid) % lanes:
@@ -3288,6 +3291,55 @@ def _independent(loop, func, grid, bases, rerun=False):
     return True
 
 
+#: marks a module whose row is stored over its own load, shifted: a row
+#: streamed through a core a chunk at a time would overwrite input its later
+#: chunks still read, so such a row is not streamed
+_SHIFTED_IN_PLACE = "npu.rows_stored_shifted"
+
+
+def _stored_shifted(scope, func, grid, bases):
+    """Whether an iteration of the work in `scope` (a loop over rows, or the
+    kernel's body) stores over memory it loads without storing exactly where
+    it loads (`bases` as for `_independent`). True when it cannot tell."""
+    accesses = _loop_accesses(scope, func)
+    grid_env, programs = grid_programs(func, grid)
+    iv = scope.regions[0].blocks[0].arguments[0] if scope.name == "scf.for" else None
+    try:
+        for program in programs:
+            spans = {}  # iteration: [(first byte, last byte, stores)]
+            for op, views, arg, store in accesses:
+                if arg not in bases:
+                    return True
+                base, size = bases[arg]
+
+                def visit(ev, views=views, base=base, size=size, store=store):
+                    first, last = _span(ev, views)
+                    it = ev(iv) if iv is not None else 0
+                    spans.setdefault(it, []).append(
+                        (base + first * size, base + (last + 1) * size - 1, store)
+                    )
+                    return False
+
+                each_point(
+                    op, func.operation, grid_env, [program], [EVAL_BUDGET], visit
+                )
+            for group in spans.values():
+                for lo, hi, store in group:
+                    if not store:
+                        continue
+                    for lo2, hi2, store2 in group:
+                        if (
+                            not store2
+                            and lo <= hi2
+                            and lo2 <= hi
+                            and (lo, hi) != (lo2, hi2)
+                        ):
+                            return True
+    except (_Decline, _Unknown):
+        return True
+    return False
+
+
 def _works_on_rows(op):
     """Whether the linalg ops in `op` work on rows: elementwise ops, fills
     and reductions of 1-D tensors and buffers, with at least one reduction
@@ -3449,7 +3501,7 @@ def _effects_inside(loop):
     for o in _walk(loop):
         if o.name == "memref.copy":
             written = [o.operands[1]]
-        elif o.name in ("memref.store", "vector.transfer_write"):
+        elif o.name in ("memref.store", "vector.transfer_write", "vector.store"):
             written = [o.operands[1]]
         elif o.name.startswith("linalg."):
             written = [x for x in o.operands if isinstance(x.type, MemRefType)][-1:]
@@ -3504,12 +3556,17 @@ def _stream_rows(module, length):
 
 
 def _erase_idle_loops(op):
-    """Erase the loops in `op` that write nothing but buffers of their own."""
+    """Erase the loops in `op` that write nothing but buffers of their own
+    and whose results nothing uses."""
     for region in op.regions:
         for block in region.blocks:
             for o in list(block.operations):
                 o = o.operation
-                if o.name == "scf.for" and _effects_inside(o):
+                if (
+                    o.name == "scf.for"
+                    and not any(any(True for _ in r.uses) for r in o.results)
+                    and _effects_inside(o)
+                ):
                     o.erase()
                 else:
                     _erase_idle_loops(o)
@@ -3758,6 +3815,8 @@ def distribute_rows(asm_src, grid, bases, cores):
         if not loops:
             if not _works_on_rows(func.operation):
                 return None
+            if _stored_shifted(func.operation, func, grid, bases):
+                m.operation.attributes[_SHIFTED_IN_PLACE] = UnitAttr.get(ctx)
             return _on_a_core(m, func, ctx)
         if len(loops) != 1 or len(loops[0].results) or not _works_on_rows(loops[0]):
             return None
@@ -3791,6 +3850,8 @@ def distribute_rows(asm_src, grid, bases, cores):
         except (_Decline, _Unknown) as e:
             _log(e)
             return None
+        if _stored_shifted(loop, func, grid, bases):
+            m.operation.attributes[_SHIFTED_IN_PLACE] = UnitAttr.get(ctx)
         from air.dialects import arith, scf
 
         it = IntegerType(loop.regions[0].blocks[0].arguments[0].type)
@@ -3861,6 +3922,49 @@ _specialized_cache = {}
 #: distribute_rows's result by (specialized module text, grid, cores, where
 #: the arguments lie)
 _rows_cache = {}
+#: the most layouts _rows_cache keeps; the oldest goes first
+_ROWS_CACHE_SIZE = 64
+
+
+def _storage_span(arg):
+    """The bytes [start, end) of the memory `arg` (a tensor) lies in, or None
+    when it does not tell."""
+    try:
+        st = arg.untyped_storage()
+        return st.data_ptr(), st.data_ptr() + st.nbytes()
+    except (AttributeError, RuntimeError, TypeError):
+        return None
+
+
+def _alias_layout(bases, spans):
+    """Where the arguments (`bases` as for `_independent`, `spans` their
+    memory as `_storage_span` gives it) lie relative to each other, as far as
+    `distribute_rows` can tell them apart: arguments in memory no other one
+    overlaps are each at offset 0, the others by their offset from the first
+    of the memory they share. Exact offsets when a span is not known."""
+    if any(spans.get(k) is None for k in bases):
+        first = min((b for b, _ in bases.values()), default=0)
+        return tuple((k, 0, b - first, e) for k, (b, e) in sorted(bases.items()))
+    # group arguments whose memory overlaps
+    group = {k: k for k in bases}
+
+    def find(k):
+        while group[k] != k:
+            k = group[k]
+        return k
+
+    ks = sorted(bases)
+    for a, b in itertools.combinations(ks, 2):
+        (s0, e0), (s1, e1) = spans[a], spans[b]
+        if s0 < e1 and s1 < e0:
+            group[find(b)] = find(a)
+    first = {}
+    for k in ks:
+        g = find(k)
+        first[g] = min(first.get(g, bases[k][0]), bases[k][0])
+    return tuple((k, find(k), bases[k][0] - first[find(k)], bases[k][1]) for k in ks)
+
+
 #: normalize_boundary's result by (specialized module text, grid)
 _boundary_cache = {}
 
@@ -3956,16 +4060,29 @@ def _ttshared_to_air(
         return air_module
 
 
+def _alias_chain(ptrs, i, assign):
+    """C++ that makes pointer argument `i` share the buffer of the first
+    earlier argument in `ptrs` it is the same memory as (same address and
+    size): `assign(j)` is the statement doing so for argument j; the chain
+    ends in an `else` for the argument's own buffer, or is empty. An
+    argument passed twice is then one buffer, so the kernel sees its own
+    stores through either, and a copy back cannot bring the other's stale
+    copy over them."""
+    earlier = [j for j in ptrs if j < i]
+    return "".join(
+        f"if ((const void*)arg{i} == (const void*)arg{j} && size{i} == size{j}) "
+        f"{assign(j)} else "
+        for j in earlier
+    )
+
+
 def _generate_launcher(constants, signature, kernel_name, written=None):
     """Generate the C++ launcher for an xclbin. ``written`` are the positional
     indices of the pointer arguments the kernel may store to
     (``codegen.written_pointer_args``), copied back after the run; None for
     all of them."""
-    out_args = [
-        i
-        for i, ty in signature.items()
-        if i not in constants and ty[0] == "*" and (written is None or i in written)
-    ]
+    ptrs = [i for i, ty in signature.items() if i not in constants and ty[0] == "*"]
+    out_args = [i for i in ptrs if written is None or i in written]
     arg_decls = ", ".join(f"{ty_to_cpp(ty)} arg{i}" for i, ty in signature.items())
     args_format = "".join([format_of(extracted_type(ty)) for ty in signature.values()])
     format = "iiiOOOO" + args_format
@@ -4111,7 +4228,7 @@ static void _launch(std::string &err, int gridX, int gridY, int gridZ, {', '.joi
     auto bo_instr = xrt::bo(device, instr_v.size() * sizeof(int),
                             XCL_BO_FLAGS_CACHEABLE, kernel.group_id(1));
 
-    {' '.join(f'auto bo_{i} = xrt::bo(device, size{i}, XRT_BO_FLAGS_HOST_ONLY, kernel.group_id({i+3}));' for i, ty in signature.items() if i not in constants and ty[0] == "*")}
+    {' '.join(f'xrt::bo bo_{i}; ' + _alias_chain(ptrs, i, lambda j, i=i: f'bo_{i} = bo_{j};') + f'bo_{i} = xrt::bo(device, size{i}, XRT_BO_FLAGS_HOST_ONLY, kernel.group_id({i+3}));' for i in ptrs)}
 
     if (verbosity >= 1)
         std::cout << "Writing data into buffer objects." << std::endl;
@@ -4265,7 +4382,7 @@ def _generate_elf_launcher(
 
     # Build set_arg lines for kernel invocation
     set_arg_lines = "\n    ".join(
-        f"run.set_arg({idx}, b.bo_{i});" for idx, (i, ty) in enumerate(ptr_args)
+        f"run.set_arg({idx}, *p{i});" for idx, (i, ty) in enumerate(ptr_args)
     )
 
     return f"""
@@ -4595,13 +4712,14 @@ static void _launch(std::string &err, int gridX, int gridY, int gridZ, {', '.joi
     // reallocates rather than silently overflowing -- except for an argument
     // staged in the buffer itself (slot_buffer), whose data regrowing would free.
     {' '.join(f'if (b.cap{i} < size{i}) {{{{ if (b.cap{i} >= 0 && (const void*)arg{i} == b.bo_{i}.map<void *>()) throw std::runtime_error("argument {i} was staged in a slot buffer smaller than it"); b.bo_{i} = xrt::ext::bo{{s.device, (size_t)size{i}}}; b.cap{i} = size{i}; }}}}' for i, ty in ptr_args)}
+    {' '.join(f'xrt::bo* p{i} = &b.bo_{i}; ' + _alias_chain([j for j, _ in ptr_args], i, lambda j, i=i: f'p{i} = p{j};') + ';' for i, ty in ptr_args)}
     lock.unlock();
 
     if (verbosity >= 1)
         std::cout << "Writing data into buffer objects." << std::endl;
-    {' '.join(f'void *buf{i} = b.bo_{i}.map<void *>();' + ('' if i in write_only else f' if (buf{i} != arg{i}) tritonNpuStagingCopy(buf{i}, arg{i}, size{i});') for i, ty in ptr_args)}
+    {' '.join(f'void *buf{i} = p{i}->map<void *>();' + ('' if i in write_only else f' if (buf{i} != arg{i}) tritonNpuStagingCopy(buf{i}, arg{i}, size{i});') for i, ty in ptr_args)}
 
-    {' '.join(f'b.bo_{i}.sync(XCL_BO_SYNC_BO_TO_DEVICE);' for i, ty in ptr_args if i not in write_only)}
+    {' '.join(f'p{i}->sync(XCL_BO_SYNC_BO_TO_DEVICE);' for i, ty in ptr_args if i not in write_only)}
     std::unique_lock<std::mutex> run_lock(run_mutex());
 
     if (verbosity >= 1)
@@ -4617,7 +4735,7 @@ static void _launch(std::string &err, int gridX, int gridY, int gridZ, {', '.joi
 
     if (verbosity >= 1)
         std::cout << "Copying results." << std::endl;
-    {' '.join(f'b.bo_{i}.sync(XCL_BO_SYNC_BO_FROM_DEVICE);' for i in out_args)}
+    {' '.join(f'p{i}->sync(XCL_BO_SYNC_BO_FROM_DEVICE);' for i in out_args)}
     run_lock.unlock();
     {' '.join(f'if (buf{i} != arg{i}) tritonNpuStagingCopy(arg{i}, buf{i}, size{i});' for i in out_args)}
 
@@ -5289,22 +5407,18 @@ def compile_module(
                 and signature is not None
                 and not npu_config.transform_tiling_script
             ):
-                bases = {}
+                bases, spans = {}, {}
                 for k, i in enumerate(params):
                     if hasattr(args[i], "data_ptr"):
-                        bases[k] = (args[i].data_ptr(), args[i].element_size())
+                        bases[k] = (args[i].data_ptr(), args[i].dtype.itemsize)
+                        spans[k] = _storage_span(args[i])
                 columns = array_resources(detect_npu_version())[2]
                 warps = kernel_metadata[0]
                 cores = min(warps, columns) if warps > 0 else columns
-                # Keyed by where the arguments lie relative to each other.
-                first = min((b for b, _ in bases.values()), default=0)
-                rkey = (
-                    asm_src,
-                    grid,
-                    cores,
-                    tuple((k, b - first, e) for k, (b, e) in sorted(bases.items())),
-                )
+                rkey = (asm_src, grid, cores, _alias_layout(bases, spans))
                 if rkey not in _rows_cache:
+                    if len(_rows_cache) >= _ROWS_CACHE_SIZE:
+                        _rows_cache.pop(next(iter(_rows_cache)))
                     _rows_cache[rkey] = distribute_rows(asm_src, grid, bases, cores)
                 if _rows_cache[rkey] is not None:
                     asm_src = _rows_cache[rkey]
