@@ -144,6 +144,11 @@ def check_detection(driver):
         driver._matmul_transform_params(f16, "npu2") is not None,
         "f16 operands have a schedule",
     )
+    try:
+        driver._matmul_transform_params(driver._detect_matmul(module()), "npu3")
+        check(False, "npu3: refused")
+    except NotImplementedError:
+        check(True, "npu3: refused")
 
 
 def check_generation(mt):

@@ -127,6 +127,10 @@ AIR_TRANSFORM_TILING_SCRIPT=transform_aie2.mlir python matmul_bf16_m64_n64_k64.p
 
 **Note:** The `transform_aie2.mlir` transform dialect IR is specifically designed for the AIE2 architecture. For AIE2P architecture, use `transform_aie2p.mlir` instead.
 
+**npu3 (AIE4):** a kernel made of one elementwise op compiles for npu3
+(`AMD_TRITON_NPU_TARGET=npu3`) to an ELF, with scalar core code. Matmul and
+the examples' transform scripts do not support npu3.
+
 ### Launch runtime: XRT (default) or HSA
 
 By default kernels are dispatched through XRT (xclbin on npu1, ELF on npu2). An alternative HSA via ROCR runtime dispatches Triton-generated kernels through the AIE agent path (`hsa_amd_aie_kernel_dispatch_packet_t`). Select the runtime by passing it to the driver — `NPUDriver("hsa")` or `NPUDriver("xrt")` — or via the `AMD_TRITON_NPU_RUNTIME` environment variable (honored by a bare `NPUDriver()`):
@@ -414,9 +418,9 @@ the artifacts rather than a pass/fail result.
 | `AIR_TRANSFORM_TILING_SCRIPT` | Path to the MLIR transform dialect tiling script |
 | `XRT_DEV_DIR` | XRT SDK location, if not at `C:\Program Files\AMD\xrt` |
 | `AMD_TRITON_NPU_XRT_DIR` | Same, taking precedence over `XRT_DEV_DIR`; also settable as `npu_config.xrt_dir` |
-| `AMD_TRITON_NPU_TARGET` | Force `npu1` or `npu2` instead of detecting the installed device |
+| `AMD_TRITON_NPU_TARGET` | Force `npu1`, `npu2` or `npu3` instead of detecting the installed device |
 | `AMD_TRITON_NPU_COMPILE_ONLY` | `1` to compile without dispatching — build on a machine with no NPU |
-| `AMD_TRITON_NPU_OUTPUT_FORMAT` | Force `elf` or `xclbin`; defaults to `elf` on npu2, `xclbin` on npu1 |
+| `AMD_TRITON_NPU_OUTPUT_FORMAT` | Force `elf` or `xclbin`; defaults to `xclbin` on npu1, `elf` otherwise |
 | `AMD_TRITON_NPU_BF16_EMULATION` | `1` to truncate f32 to bf16 before multiply, accumulating in f32 |
 | `AMD_TRITON_NPU_AIR_PROJECT_PATH` | Where intermediate IR and artifacts are written (default `.\air_project`) |
 | `AMD_TRITON_NPU_DEBUG` | `1` for verbose compiler and launcher output |

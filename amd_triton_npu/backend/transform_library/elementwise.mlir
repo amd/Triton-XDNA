@@ -28,10 +28,10 @@ transform.named_sequence @fuse_elementwise_and_canonicalize(
 // wider than the target's column count for large blocks (placement fails). A
 // fixed thread count avoids both.
 //
-// The count is hardcoded to 4 for the npu1 4-column array. AIE2P (npu2)
-// elementwise scripts include @flatten_tile_forall_aie2p below instead, which
-// tiles into 8 threads to fill the 8-column Strix array.
-transform.named_sequence @flatten_tile_forall(
+// The thread count must divide the power-of-two blocks Triton tiles into:
+// uneven parts are not padded into core memory. Each target has its own
+// variant below.
+transform.named_sequence @flatten_to_l2(
     %module: !transform.any_op {transform.readonly}) {
   %op = transform.structured.match ops{["linalg.generic"]} in %module
       : (!transform.any_op) -> !transform.any_op
@@ -41,17 +41,23 @@ transform.named_sequence @flatten_tile_forall(
       %op_flattened
       <{memory_space = 1, bufferize_destination_only, emit_dealloc}>
       : !transform.any_op
-  %op_1 = transform.structured.match ops{["linalg.generic"]} in %module
+  transform.yield
+}
+
+// npu1 (AIE2): one thread per column of the 4-column array.
+transform.named_sequence @flatten_tile_forall(
+    %module: !transform.any_op {transform.readonly}) {
+  transform.include @flatten_to_l2 failures(propagate) (%module)
+      : (!transform.any_op) -> ()
+  %op = transform.structured.match ops{["linalg.generic"]} in %module
       : (!transform.any_op) -> !transform.any_op
-  %tiled_op_1, %forall_op_1 =
-      // 4 = npu1 column count (hardcoded; AIE2P uses the _aie2p variant below).
-      transform.structured.tile_using_forall %op_1 num_threads [4]
+  %tiled_op, %forall_op =
+      transform.structured.tile_using_forall %op num_threads [4]
       : (!transform.any_op) -> (!transform.any_op, !transform.any_op)
   transform.yield
 }
 
-// AIE2P (npu2) variant of @flatten_tile_forall: 8 threads for the 8-column
-// Strix array instead of npu1's 4. Identical otherwise.
+// npu2 (AIE2P): one thread per column of the 8-column array.
 //
 // DEPENDS ON mlir-air PR #1696 (Xilinx/mlir-air): "Preserve launch base offset
 // when splitting L2 memref". The 8-way split this triggers exposed a bug in
@@ -62,19 +68,26 @@ transform.named_sequence @flatten_tile_forall(
 // large block split across the herd) is correct regardless.
 transform.named_sequence @flatten_tile_forall_aie2p(
     %module: !transform.any_op {transform.readonly}) {
+  transform.include @flatten_to_l2 failures(propagate) (%module)
+      : (!transform.any_op) -> ()
   %op = transform.structured.match ops{["linalg.generic"]} in %module
       : (!transform.any_op) -> !transform.any_op
-  %op_flattened = transform.structured.flatten_elementwise %op
+  %tiled_op, %forall_op =
+      transform.structured.tile_using_forall %op num_threads [8]
+      : (!transform.any_op) -> (!transform.any_op, !transform.any_op)
+  transform.yield
+}
+
+// npu3 (AIE4): its column count does not divide a power-of-two block, so two
+// threads.
+transform.named_sequence @flatten_tile_forall_aie4(
+    %module: !transform.any_op {transform.readonly}) {
+  transform.include @flatten_to_l2 failures(propagate) (%module)
+      : (!transform.any_op) -> ()
+  %op = transform.structured.match ops{["linalg.generic"]} in %module
       : (!transform.any_op) -> !transform.any_op
-  %op_res_shared, %new_op = transform.structured.bufferize_to_allocation
-      %op_flattened
-      <{memory_space = 1, bufferize_destination_only, emit_dealloc}>
-      : !transform.any_op
-  %op_1 = transform.structured.match ops{["linalg.generic"]} in %module
-      : (!transform.any_op) -> !transform.any_op
-  %tiled_op_1, %forall_op_1 =
-      // 8 = npu2/AIE2P column count (Strix). See dependency note above.
-      transform.structured.tile_using_forall %op_1 num_threads [8]
+  %tiled_op, %forall_op =
+      transform.structured.tile_using_forall %op num_threads [2]
       : (!transform.any_op) -> (!transform.any_op, !transform.any_op)
   transform.yield
 }
