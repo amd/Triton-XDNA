@@ -22,7 +22,9 @@ as a launch would:
 - the launchers copy back every argument a kernel may store to;
 - tutorial 05's forward: its scalar stores staged through a buffer, its
   repeated loads of a row one load unless a store between may touch the row,
-  and the loads every program makes alike gathered into one transfer;
+  and the loads every program makes alike gathered into one transfer, unless
+  a store ahead of one may touch its source; gathered loads with a padding
+  value of their own;
 - tutorial 05's dwdb (a loop accumulating 2-D tiles, then reduced): the
   tile schedule streams the tiles in chunks of rows, the partial tile's rows
   on their own; a part of the columns (the last program's) is left alone.
@@ -179,6 +181,50 @@ def check_layer_norm(triton, torch, driver):
     check(
         len(rows2) == 2,
         f"the load after the store is not the earlier one's buffer: {len(rows2)}",
+    )
+
+    print("the mean stored over the weight (aliased), before the weight's load:")
+    over_w = dict(apart)
+    over_w[4] = apart[2]
+    out3 = driver.distribute_rows(src, (4, 1, 1), over_w, 4)
+    text3 = out3.decode() if out3 else ""
+    check(
+        out3 is not None and "memref<2048xf32>" not in text3,
+        "the weight's load is not moved ahead of the store: not gathered",
+    )
+
+    print("shared loads with a padding value of their own (other=1):")
+
+    @triton.jit
+    def center_scale(X, W, B, Y, N, BLOCK: triton.language.constexpr):
+        row = triton.language.program_id(0)
+        cols = triton.language.arange(0, BLOCK)
+        mask = cols < N
+        x = triton.language.load(X + row * N + cols, mask=mask, other=0.0)
+        w = triton.language.load(W + cols, mask=mask, other=1.0)
+        b = triton.language.load(B + cols, mask=mask, other=1.0)
+        mean = triton.language.sum(x, axis=0) / N
+        triton.language.store(Y + row * N + cols, (x - mean) * w + b, mask=mask)
+
+    x = torch.zeros(4, 1000)
+    w = torch.zeros(1000)
+    k = center_scale.warmup(x, w, w, x, 1000, BLOCK=1024, grid=(4,))
+    asm = k.asm["ttsharedir"]
+    asm = asm if isinstance(asm, bytes) else asm.encode()
+    spec = driver.specialize_kernel(asm, {4: 1000}, (4, 1, 1))
+    four = {i: ((i + 1) << 32, 4) for i in range(4)}
+    out4 = driver.distribute_rows(spec, (4, 1, 1), four, 4)
+    try:
+        import air.ir
+        from air.ir import Module
+
+        Module.parse(out4.decode(), context=air.ir.Context())
+        parsed = True
+    except Exception as e:  # noqa: BLE001
+        parsed = f"{type(e).__name__}: {str(e)[:200]}"
+    check(
+        out4 is not None and parsed is True and "memref<2048xf32>" in out4.decode(),
+        f"w and b gathered, every padding fill after the buffer it fills: {parsed}",
     )
 
 

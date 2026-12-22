@@ -3959,10 +3959,11 @@ def _same_load(a, b):
     )
 
 
-def _stores_miss(src, first, last, func, grid, bases):
+def _stores_miss(src, first, last, func, grid, bases, at=None):
     """Whether no store to a kernel argument from `first` up to `last` (ops
     of one block) touches the memory `src`, a view of an argument, covers in
-    the same program. `bases` as for `_independent`."""
+    the same program (where it is at `at`, at `first` by default). `bases`
+    as for `_independent`."""
     ops = [o.operation for o in _block_of(first).operations]
     i = next(k for k, o in enumerate(ops) if o == first)
     j = next(k for k, o in enumerate(ops) if o == last)
@@ -4003,7 +4004,7 @@ def _stores_miss(src, first, last, func, grid, bases):
 
     try:
         for program in programs:
-            loaded = spans(first, src, program)
+            loaded = spans(at or first, src, program)
             for x, dst in stores:
                 for lo, hi in spans(x, dst, program):
                     if any(lo <= h and l <= hi for l, h in loaded):
@@ -4643,6 +4644,32 @@ def _rebase(old, new):
             o.operands[u.operand_number] = new
 
 
+#: marks a load's copy that no store before it in its program overlaps, so
+#: that it may move ahead of them (see _gather_shared_loads)
+_GATHERABLE = "npu.gatherable"
+
+
+def _mark_gatherable(block, func, grid, bases):
+    """Mark (_GATHERABLE) the copies of the loads in `block`, the work of one
+    program (or loop iteration), that no store to an argument before them in
+    `block` overlaps, on the launch's host addresses (`bases` as for
+    `_independent`)."""
+    ops = [
+        o.operation for o in block.operations if o.operation.name != "arith.constant"
+    ]
+    if not ops:
+        return
+    for o in ops:
+        if o.name != "memref.alloc" or MemRefType(o.results[0].type).rank != 1:
+            continue
+        load = _load_of(o)
+        if load is None:
+            continue
+        copy = load[0]
+        if _stores_miss(copy.operands[0], ops[0], copy, func, grid, bases, at=copy):
+            copy.attributes[_GATHERABLE] = UnitAttr.get()
+
+
 def _gather_shared_loads(func):
     """In each forall of cores in `func` whose body loads more rows than a
     core takes streams (two), the rows every program and core loads alike (a
@@ -4650,7 +4677,8 @@ def _gather_shared_loads(func):
     outside the forall, which one transfer brings to the core, each load's
     buffer a part of it. mlir-air's layer_norm example packs weight and bias
     into one buffer on the host for the same reason: a core's routing caps
-    the streams it takes from the host's memory."""
+    the streams it takes from the host's memory. Only loads _mark_gatherable
+    marked move: a store ahead of one in its program may overlap its source."""
     from air.dialects import memref
 
     for forall in [
@@ -4670,7 +4698,10 @@ def _gather_shared_loads(func):
             if load is not None:
                 loads.append((o, load))
         shared = [
-            (a, ld) for a, ld in loads if _invariant_view(ld[0].operands[0], forall)
+            (a, ld)
+            for a, ld in loads
+            if _GATHERABLE in ld[0].attributes
+            and _invariant_view(ld[0].operands[0], forall)
         ]
         if len(loads) <= 2 or len(shared) < 2:
             continue
@@ -4685,10 +4716,12 @@ def _gather_shared_loads(func):
             continue
         sizes = [MemRefType(a.results[0].type).shape[0] for a, _ in shared]
         total = sum(sizes)
+        # (before every shared buffer, whose views and padding fills, ahead
+        # of its copy, become views of this one)
         first = min(
-            (ld[0] for _, ld in shared),
-            key=lambda c: next(
-                k for k, x in enumerate(block.operations) if x.operation == c
+            (a for a, _ in shared),
+            key=lambda a: next(
+                k for k, x in enumerate(block.operations) if x.operation == a
             ),
         )
         with Location.unknown():
@@ -4727,6 +4760,13 @@ def _gather_shared_loads(func):
             for (a, _, _), view in zip(parts, views):
                 _rebase(a.results[0], view)
                 a.erase()
+
+
+def _unmark_gatherable(func):
+    """Drop the marks _mark_gatherable left."""
+    for o in _walk(func.operation):
+        if _GATHERABLE in o.attributes:
+            del o.attributes[_GATHERABLE]
 
 
 def _subview(buf, start, n):
@@ -4780,6 +4820,7 @@ def _on_cores(m, func, ctx, grid, bases, cores):
     if n_programs % count and not _program_reruns(func, grid, bases):
         count = max(c for c in range(1, count + 1) if n_programs % c == 0)
     block = func.regions[0].blocks[0]
+    _mark_gatherable(block, func, grid, bases)
     ops = [
         o.operation
         for o in block.operations
@@ -4819,6 +4860,7 @@ def _on_cores(m, func, ctx, grid, bases, cores):
         )
     _fill_the_rest(forall.operation)
     _gather_shared_loads(func)
+    _unmark_gatherable(func)
     air.passmanager.PassManager.parse(
         "builtin.module(canonicalize,cse)", context=ctx
     ).run(m.operation)
@@ -5014,6 +5056,7 @@ def distribute_rows(asm_src, grid, bases, cores):
             with InsertionPoint(target):
                 target.operands[1] = arith.ConstantOp(it, IntegerAttr.get(it, n)).result
 
+        _mark_gatherable(loop.regions[0].blocks[0], func, grid, bases)
         if rest:
             tail = loop.clone(InsertionPoint(loop))
             # Moved below the main loop: the remaining iterations, one each.
@@ -5034,6 +5077,7 @@ def distribute_rows(asm_src, grid, bases, cores):
             loop.erase()
         _fill_the_rest(func.operation)
         _gather_shared_loads(func)
+        _unmark_gatherable(func)
         air.passmanager.PassManager.parse(
             "builtin.module(canonicalize,cse)", context=ctx
         ).run(m.operation)
