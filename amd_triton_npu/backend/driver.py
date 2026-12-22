@@ -52,6 +52,7 @@ from air.ir import (
 from .config import npu_config, _VALID_RUNTIMES
 from .codegen import (
     EVAL_BUDGET,
+    GRID_ARGS,
     _PIPELINE,
     _Eval,
     _Unknown,
@@ -1884,6 +1885,8 @@ def _detect_rows(module):
 
 #: marks a module whose loops share channels (aircc --fuse-sequential-loops)
 _SEQUENTIAL_LOOPS = "npu.fuse_sequential_loops"
+
+
 #: the longest row (in bytes) a core holds whole; a longer one is streamed
 _ROW_IN_L1 = 16384
 #: the largest chunk (in bytes) of a streamed row
@@ -4205,11 +4208,19 @@ def _hoist_out(v, region_op):
     o.move_before(region_op)
 
 
-def _on_a_core(m, func, ctx):
-    """`m` with the body of `func` (but its constants) in a forall of one
-    core."""
-    from air.dialects import scf
+def _on_cores(m, func, ctx, grid, bases, cores):
+    """`m` with the body of `func` (but its constants), one program, in a
+    forall of cores: of as many programs of a one-dimensional `grid` as there
+    are cores (at most `cores`), launched together (programs may run at
+    once). When they do not divide the grid, the cores past its last program
+    run that one again, which it must allow: it loads nothing it stores to.
+    The module notes the programs per launch (_PROGRAMS_PER_LAUNCH)."""
+    from air.dialects import arith, scf
 
+    n_programs = grid[0] if grid[1] == grid[2] == 1 else 1
+    count = max(1, min(cores, n_programs, _cores_streams_allow(func)))
+    if n_programs % count and not _program_reruns(func, grid, bases):
+        count = max(c for c in range(1, count + 1) if n_programs % c == 0)
     block = func.regions[0].blocks[0]
     ops = [
         o.operation
@@ -4218,7 +4229,7 @@ def _on_a_core(m, func, ctx):
     ]
     forall = scf.ForallOp(
         [0],
-        [1],
+        [count],
         [1],
         mapping=Attribute.parse(_CORES_MAPPING),
         ip=InsertionPoint(ops[0]),
@@ -4228,12 +4239,113 @@ def _on_a_core(m, func, ctx):
         scf.InParallelOp()
     for o in ops:
         o.move_before(list(body.operations)[-1])
+    if count > 1:
+        # program id: launch * count + core, at most the last program
+        pid = args_of(func)[-GRID_ARGS // 2]
+        it = IntegerType(pid.type)
+        with InsertionPoint.at_block_begin(body), Location.unknown():
+            c = lambda x: arith.ConstantOp(
+                it, IntegerAttr.get(it, x)
+            ).result  # noqa: E731
+            core = arith.IndexCastOp(it, body.arguments[0]).result
+            first = arith.MulIOp(pid, c(count)).result
+            program = arith.AddIOp(first, core).result
+            if n_programs % count:
+                program = arith.MinSIOp(program, c(n_programs - 1)).result
+        for u in list(pid.uses):
+            o = u.owner.operation
+            if o != first.owner.operation:
+                o.operands[u.operand_number] = program
+        m.operation.attributes[_PROGRAMS_PER_LAUNCH] = IntegerAttr.get(
+            IntegerType.get_signless(64), count
+        )
     _fill_the_rest(forall.operation)
     _gather_shared_loads(func)
     air.passmanager.PassManager.parse(
         "builtin.module(canonicalize,cse)", context=ctx
     ).run(m.operation)
     return str(m).encode("utf-8")
+
+
+#: of the DMA channels each shim tile has into the host's memory (two) and
+#: out of it (two), how many programs spread over cores may take: one. The
+#: placer keeps a herd's shim transfers near it; on npu2 it placed 12 of the
+#: 16 output channels for four cores of a layer norm, not 15 for five.
+_SHIM_CHANNELS = 1
+
+
+def _cores_streams_allow(func):
+    """How many cores, each running the body of `func`, the shim tiles can
+    feed: each core takes a channel per copy between it and an argument, in
+    and out (_SHIM_CHANNELS per shim tile); copies into a buffer every core
+    shares are counted as a core's."""
+    columns = array_resources(detect_npu_version())[2]
+    budget = _SHIM_CHANNELS * columns
+    per_core = [0, 0]  # into the cores, out of them
+    for o in _walk(func.operation):
+        if o.name != "memref.copy":
+            continue
+        for k in (0, 1):
+            root = _owner(_views(o.operands[k])[0])
+            if root is not None and root.name == "memref.reinterpret_cast":
+                per_core[k] += 1
+    return max(1, min(budget // max(n, 1) for n in per_core))
+
+
+#: marks a module whose launches each run this many programs, on as many cores
+_PROGRAMS_PER_LAUNCH = "npu.programs_per_launch"
+
+
+def _program_reruns(func, grid, bases):
+    """Whether a program of `func` over `grid` may run again with the same
+    result: it loads nothing it stores to. `bases` as for `_independent`."""
+    grid_env, programs = grid_programs(func, grid)
+    loads, stores = [], []
+    for o in _walk(func.operation):
+        if o.name == "memref.copy":
+            for k, lst in ((0, loads), (1, stores)):
+                try:
+                    lst.append((o, *_arg_view(o.operands[k], func)))
+                except _Decline:
+                    pass
+        elif o.name == "bufferization.materialize_in_destination":
+            try:
+                stores.append((o, *_arg_view(o.operands[1], func)))
+            except _Decline:
+                return False
+        elif o.name in ("memref.store", "affine.store", "memref.load", "affine.load"):
+            mem = o.operands[1] if o.name.endswith("store") else o.operands[0]
+            root = _owner(_views(mem)[0])
+            if root is None or root.name != "memref.alloc":
+                return False  # (one element of an argument: not traced)
+    try:
+        for program in programs:
+            spans = {}
+            for kind, lst in (("load", loads), ("store", stores)):
+                out = spans.setdefault(kind, [])
+                for op, views, arg in lst:
+                    if arg not in bases:
+                        return False
+                    base, size = bases[arg]
+
+                    def visit(ev, views=views, base=base, size=size, out=out):
+                        lo, hi = _span(ev, views)
+                        out.append((base + lo * size, base + (hi + 1) * size - 1))
+                        return False
+
+                    each_point(
+                        op, func.operation, grid_env, [program], [EVAL_BUDGET], visit
+                    )
+            if any(
+                lo <= h and l <= hi
+                for lo, hi in spans["load"]
+                for l, h in spans["store"]
+            ):
+                return False
+    except (_Decline, _Unknown) as e:
+        _log(e)
+        return False
+    return True
 
 
 def distribute_rows(asm_src, grid, bases, cores):
@@ -4258,7 +4370,7 @@ def distribute_rows(asm_src, grid, bases, cores):
                 return None
             if _stored_shifted(func.operation, func, grid, bases):
                 m.operation.attributes[_SHIFTED_IN_PLACE] = UnitAttr.get(ctx)
-            return _on_a_core(m, func, ctx)
+            return _on_cores(m, func, ctx, grid, bases, cores)
         if len(loops) != 1 or len(loops[0].results) or not _works_on_rows(loops[0]):
             return None
         loop = loops[0]
@@ -5944,9 +6056,12 @@ def compile_module(
         air_proj_path = npu_config.air_project_path
         os.makedirs(air_proj_path, exist_ok=True)
         Path(os.path.join(air_proj_path, "asm_src.mlir")).write_bytes(asm_src)
+        # (a launch of programs spread over cores runs several programs)
+        per = re.search(rf"{_PROGRAMS_PER_LAUNCH} = (\d+)", asm_src.decode("utf-8"))
+        air_gridX = -(-gridX // int(per.group(1))) if per else gridX
         air_output = _ttshared_to_air(
             asm_src,
-            gridX,
+            air_gridX,
             gridY,
             gridZ,
             actual_sizes=launch_sizes,

@@ -141,6 +141,32 @@ def check_layer_norm(triton, torch, driver):
         f"which one transfer brings in: {len(shared)} buffers, {len(gathered)} copies",
     )
 
+    # (each core copies y, the mean and rstd out: three of the eight shim
+    # channels out of the array it may take, so two cores)
+    check(
+        "scf.forall (%" in text
+        and " in (2)" in text
+        and "npu.programs_per_launch = 2" in text,
+        "the 4 programs on 2 cores at a time, as many as the shim channels feed",
+    )
+
+    print("37 rows (19 launches of 2):")
+    src37 = layer_norm_ir(triton, torch, 37, 1000)
+    out37 = driver.distribute_rows(src37, (37, 1, 1), apart, 4)
+    text37 = out37.decode() if out37 else ""
+    check(
+        "npu.programs_per_launch = 2" in text37 and "arith.minsi" in text37,
+        "the cores past the last program run it again",
+    )
+    in_place = dict(apart)
+    in_place[1] = apart[0]  # y over x
+    out37b = driver.distribute_rows(src37, (37, 1, 1), in_place, 4)
+    text37b = out37b.decode() if out37b else ""
+    check(
+        "arith.minsi" not in text37b and "npu.programs_per_launch" not in text37b,
+        "in place a program may not run again: one core per launch (37 is prime)",
+    )
+
     print("the mean stored over x (aliased):")
     over = dict(apart)
     over[4] = apart[0]
