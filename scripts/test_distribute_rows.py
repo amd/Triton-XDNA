@@ -22,7 +22,10 @@ as a launch would:
 - the launchers copy back every argument a kernel may store to;
 - tutorial 05's forward: its scalar stores staged through a buffer, its
   repeated loads of a row one load unless a store between may touch the row,
-  and the loads every program makes alike gathered into one transfer.
+  and the loads every program makes alike gathered into one transfer;
+- tutorial 05's dwdb (a loop accumulating 2-D tiles, then reduced): the
+  tile schedule streams the tiles in chunks of rows, the partial tile's rows
+  on their own; a part of the columns (the last program's) is left alone.
 
 Needs no NPU (the target is npu2). Exits 77 when the NPU backend is not
 installed.
@@ -176,6 +179,76 @@ def check_layer_norm(triton, torch, driver):
     check(
         len(rows2) == 2,
         f"the load after the store is not the earlier one's buffer: {len(rows2)}",
+    )
+
+
+def dwdb_ir(triton, torch, G, N):
+    """Tutorial 05's dwdb kernel in triton-shared's IR, specialized for a
+    launch over a G x N f32 partial sum, 128 columns a program."""
+    import importlib
+
+    tut = importlib.import_module("05-layer-norm")
+    from triton.backends.amd_triton_npu import driver
+
+    dw = torch.zeros(G, N)
+    fdw = torch.zeros(N)
+    grid = (triton.cdiv(N, 128), 1, 1)
+    k = tut._layer_norm_bwd_dwdb.warmup(
+        dw, dw, fdw, fdw, G, N, BLOCK_SIZE_M=32, BLOCK_SIZE_N=128, num_ctas=1, grid=grid
+    )
+    src = k.asm["ttsharedir"]
+    src = src if isinstance(src, bytes) else src.encode()
+    return driver.specialize_kernel(src, {4: G, 5: N}, grid), grid
+
+
+def check_dwdb(triton, torch, driver):
+    import air.ir
+    import air.passmanager
+    from air.ir import Module
+
+    apart = {i: ((i + 1) << 32, 4) for i in range(4)}
+
+    def tiles(G, N):
+        src, grid = dwdb_ir(triton, torch, G, N)
+        out = driver.distribute_rows(src, grid, apart, 4)
+        if out is None:
+            return None, None
+        ctx = air.ir.Context()
+        m = Module.parse(out.decode(), context=ctx)
+        air.passmanager.PassManager.parse(
+            "builtin.module(air-resolve-tensor-opoperand-conflicts,"
+            "air-override-memref-memory-space{scope=func memory-space=1})",
+            context=ctx,
+        ).run(m.operation)
+        return m, ctx
+
+    print("tutorial 05's dwdb, 37 rows of 1024 (tiles of 32 x 128):")
+    m, ctx = tiles(37, 1024)
+    info = driver._detect_tiles(m) if m is not None else None
+    check(info is not None and info["types"] == ["f32"], f"detected: {info}")
+    if info:
+        try:
+            driver._schedule_tiles(m, ctx, **info)
+            t = str(m)
+            herds = len(re.findall(r'"?air\.herd"?[ (]', t))
+            check(herds == 1, f"one herd: {herds}")
+            # each input: the 5 rows both tiles have, then the first tile's
+            # other 27 rows in 3 chunks of 9
+            allocs = re.findall(r'"memref\.alloc"\(\).* -> memref<(\w+), 2>', t)
+            check(
+                sorted(allocs) == ["5x128xf32"] * 4 + ["9x128xf32"] * 2,
+                "core buffers for the rows both tiles have (two of each input) "
+                f"and the chunks of 9 rows of the first tile's rest: {sorted(allocs)}",
+            )
+            check("vector<16xf32>" in t, "vectorized")
+        except Exception as e:
+            check(False, f"{type(e).__name__}: {str(e)[:300]}")
+
+    print("37 rows of 1000: the last program's 104 columns:")
+    m2, _ = tiles(37, 1000)
+    check(
+        m2 is None or driver._detect_tiles(m2) is None,
+        "a part of the columns is left alone",
     )
 
 
@@ -429,6 +502,7 @@ func.func @f(%n: index) -> f32 {
         check(loops == 1, f"the one whose result is returned is kept: {loops} loop(s)")
 
     check_layer_norm(triton, torch, driver)
+    check_dwdb(triton, torch, driver)
 
     print("launchers copy back what a kernel may store to:")
     sig = {0: "*fp32", 1: "*fp32", 2: "i32"}

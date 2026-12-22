@@ -2137,6 +2137,469 @@ module attributes {{transform.with_named_sequence}} {{
 """
 
 
+def _detect_tiles(module):
+    """The schedule parameters of a kernel `distribute_rows` put on cores
+    whose body accumulates 2-D tiles in a loop and reduces them along one dim
+    (see _works_on_tiles): {"types": the float element types, "npu_version"};
+    None otherwise."""
+    foralls = [
+        o
+        for o in _walk(module.operation)
+        if o.name == "scf.forall"
+        and "mapping" in o.attributes
+        and str(o.attributes["mapping"]) == _CORES_MAPPING
+    ]
+    if not foralls or not all(_works_on_tiles(f) for f in foralls):
+        return None
+    # A tile is partial along its rows only: a part of its columns (the last
+    # program's, when the columns are not a multiple of the tile) would need
+    # the padding path.
+    for f in foralls:
+        for o in _walk(f):
+            if o.name == "memref.subview" and any(
+                not isinstance(s, int) for s in _mixed(o, *SIZES)[1:]
+            ):
+                return None
+    types = set()
+    for f in foralls:
+        for o in _walk(f):
+            if not o.name.startswith("linalg.") or o.name in _LINALG_BODY_OPS:
+                continue
+            for x in o.operands:
+                if isinstance(x.type, ShapedType):
+                    types.add(str(ShapedType(x.type).element_type))
+    floats = types - {"i32", "i1"}
+    if not floats or not floats <= {"f32", "bf16", "f16"}:
+        return None
+    return {"types": sorted(floats), "npu_version": detect_npu_version()}
+
+
+#: the vector width of the tile schedule
+_TILE_LANES = 16
+
+
+def _schedule_tiles(module, ctx, types, npu_version):
+    """The schedule of a kernel accumulating tiles in a loop (_detect_tiles):
+    the body fused; each loop-carried tile updated in place (the fused op
+    writes into the tile it reads, see _write_carried_in_place); bufferized;
+    every op tiled to one row of vector width (2-D) or vector width (1-D),
+    vectorized; the forall made the herd. The driver then places the herd's
+    buffers in L1."""
+
+    def run(body):
+        script = f"""
+module attributes {{transform.with_named_sequence}} {{
+  transform.named_sequence @__transform_main(
+      %arg1: !transform.any_op {{transform.readonly}}) {{{body}
+    transform.yield
+  }}
+}}
+"""
+        run_transform(
+            Module.parse(_inject_transform_library(script), context=ctx), module
+        )
+
+    _read_tiles_from_source(module)
+    run("""
+    transform.include @canonicalize_with_fold_dims failures(propagate)
+        (%arg1) : (!transform.any_op) -> ()
+    %func = transform.structured.match ops{["func.func"]} in %arg1
+        : (!transform.any_op) -> !transform.any_op
+    %fused = transform.air.fuse_elementwise_linalg %func
+        : (!transform.any_op) -> !transform.any_op
+    transform.include @canonicalize_with_cse failures(propagate)
+        (%arg1) : (!transform.any_op) -> ()""")
+    _write_carried_in_place(module)
+    # The ops reading tiles from the host's memory take them a chunk of rows
+    # at a time, into the core's memory, and accumulate into their result.
+    # An op reading a partial tile (rows from the host, then padding) is
+    # first split where the padding starts, and the padding's fill fused
+    # into the part past it, which then reads the host's rows only.
+    run("""
+    %f0 = transform.structured.match ops{["func.func"]} in %arg1
+        : (!transform.any_op) -> !transform.any_op
+    transform.apply_patterns to %f0 {
+      transform.apply_patterns.linalg.erase_unnecessary_inputs
+    } : !transform.any_op""")
+    splits = ""
+    for k, (g, shape, loaded, _) in enumerate(_host_streams(module)):
+        if loaded < shape[0]:
+            g.attributes[f"{_TILE_STREAM}_{k}"] = UnitAttr.get(ctx)
+            splits += f"""
+    %s{k} = transform.structured.match ops{{["linalg.generic"]}}
+        attributes{{{_TILE_STREAM}_{k}}} in %arg1 : (!transform.any_op) -> !transform.any_op
+    %parts{k} = transform.structured.split %s{k} after {loaded} {{dimension = 0}}
+        : !transform.any_op"""
+    if splits:
+        run(splits + """
+    transform.include @canonicalize_with_cse failures(propagate)
+        (%arg1) : (!transform.any_op) -> ()""")
+        _fold_slices_of_inserts(module)
+        run("""
+    transform.include @canonicalize_with_cse failures(propagate)
+        (%arg1) : (!transform.any_op) -> ()
+    %f1 = transform.structured.match ops{["func.func"]} in %arg1
+        : (!transform.any_op) -> !transform.any_op
+    %fused1 = transform.apply_registered_pass "linalg-fuse-elementwise-ops" to %f1
+        : (!transform.any_op) -> !transform.any_op
+    transform.include @canonicalize_with_cse failures(propagate)
+        (%arg1) : (!transform.any_op) -> ()""")
+    streams = _host_streams(module)
+    body = ""
+    for k, (g, shape, loaded, host) in enumerate(streams):
+        if loaded != shape[0]:
+            continue  # (a partial tile left whole: not streamed)
+        nbytes = max(
+            (_bits(x.type) + 7) // 8
+            for x in g.operands
+            if isinstance(x.type, RankedTensorType)
+        )
+        # the fewest rows that divide the tile in at most _TILE_CHUNKS chunks
+        least = -(-shape[0] // _TILE_CHUNKS)
+        chunk = min(r for r in range(least, shape[0] + 1) if shape[0] % r == 0)
+        n = len(g.operands)
+        flags = ", ".join("1" if i in host else "0" for i in range(n))
+        values = ", ".join('"0.0"' for _ in range(n))
+        promote = "".join(f"""
+    %in{k}_{i} = transform.get_producer_of_operand %pd{k}[{i}]
+        : (!transform.any_op) -> (!transform.any_op)
+    %l1{k}_{i}, %new{k}_{i} = transform.structured.bufferize_to_allocation
+        %in{k}_{i} <{{memory_space = 2, bufferize_destination_only, emit_dealloc}}>
+        : !transform.any_op""" for i in host)
+        g.attributes[f"{_TILE_STREAM}_t{k}"] = UnitAttr.get(ctx)
+        body += f"""
+    %g{k} = transform.structured.match ops{{["linalg.generic"]}}
+        attributes{{{_TILE_STREAM}_t{k}}} in %arg1 : (!transform.any_op) -> !transform.any_op
+    %t{k}, %l{k} = transform.structured.tile_using_for %g{k} tile_sizes [{chunk}, 0]
+        : (!transform.any_op) -> (!transform.any_op, !transform.any_op)
+    %pd{k}, %p{k}, %c{k} = transform.structured.pad %t{k} <{{
+        padding_values=[{values}], padding_dimensions=[0],
+        nofold_flags=[{flags}], copy_back_op="none"}}>
+        : (!transform.any_op) -> (!transform.any_op, !transform.any_op, !transform.any_op)
+    %dps{k} = transform.structured.rewrite_in_destination_passing_style %p{k}
+        : (!transform.any_op) -> !transform.any_op{promote}"""
+    if body:
+        run(body + """
+    transform.include @canonicalize_with_cse failures(propagate)
+        (%arg1) : (!transform.any_op) -> ()""")
+    # (after the last CSE, which would merge them again)
+    _one_empty_per_op(module)
+    # (the parts of a split op write into the tile, not each a tile of its own)
+    run("""
+    %fe = transform.structured.match ops{["func.func"]} in %arg1
+        : (!transform.any_op) -> !transform.any_op
+    transform.bufferization.eliminate_empty_tensors %fe : !transform.any_op
+    transform.include @one_shot_bufferize failures(propagate)
+        (%arg1) : (!transform.any_op) -> ()
+    transform.include @post_bufferize_cleanup failures(propagate)
+        (%arg1) : (!transform.any_op) -> ()
+    %reduces = transform.structured.match ops{["linalg.reduce"]} in %arg1
+        : (!transform.any_op) -> !transform.any_op
+    %reduces_g = transform.structured.generalize %reduces
+        : (!transform.any_op) -> !transform.any_op""")
+    # (the script tiles 2-D and 1-D ops with tile sizes of their rank)
+    for g in [o for o in _walk(module.operation) if o.name == "linalg.generic"]:
+        ranks = [x.type.rank for x in g.operands if isinstance(x.type, ShapedType)]
+        g.attributes[_TILE_RANK[max(ranks, default=1)]] = UnitAttr.get(ctx)
+    lanes = _TILE_LANES
+    run(f"""
+    %g2 = transform.structured.match ops{{["linalg.generic"]}}
+        attributes{{{_TILE_RANK[2]}}} in %arg1 : (!transform.any_op) -> !transform.any_op
+    %t2, %l21, %l22 = transform.structured.tile_using_for %g2 tile_sizes [1, {lanes}]
+        : (!transform.any_op) -> (!transform.any_op, !transform.any_op, !transform.any_op)
+    %g1 = transform.structured.match ops{{["linalg.generic"]}}
+        attributes{{{_TILE_RANK[1]}}} in %arg1 : (!transform.any_op) -> !transform.any_op
+    %t1, %l11 = transform.structured.tile_using_for %g1 tile_sizes [{lanes}]
+        : (!transform.any_op) -> (!transform.any_op, !transform.any_op)
+    %foralls = transform.structured.match ops{{["scf.forall"]}} in %arg1
+        : (!transform.any_op) -> !transform.any_op
+    transform.foreach %foralls : !transform.any_op {{
+    ^bb0(%forall: !transform.any_op):
+      %parallel = transform.loop.forall_to_parallel %forall
+          : (!transform.any_op) -> !transform.any_op
+      %herd = transform.air.par_to_herd %parallel
+          : (!transform.any_op) -> !transform.any_op
+    }}
+    %vgens = transform.structured.match ops{{["linalg.generic"]}} in %arg1
+        : (!transform.any_op) -> !transform.any_op
+    transform.structured.vectorize %vgens : !transform.any_op
+    %vfunc = transform.structured.match ops{{["func.func"]}} in %arg1
+        : (!transform.any_op) -> !transform.any_op
+    transform.apply_patterns to %vfunc {{
+      transform.apply_patterns.vector.lower_masked_transfers
+      transform.apply_patterns.vector.transfer_permutation_patterns
+      transform.apply_patterns.canonicalization
+    }} : !transform.any_op
+    transform.include @post_vectorize_reduce_cleanup failures(propagate)
+        (%arg1) : (!transform.any_op) -> ()""")
+
+
+def _one_empty_per_op(module):
+    """Give each linalg op of `module` writing into a tensor.empty that other
+    ops write into too an empty of its own: bufferized, a shared one is one
+    buffer, which an op may then overwrite while the copy out of what the
+    one before it wrote there still reads it."""
+    for e in [o for o in _walk(module.operation) if o.name == "tensor.empty"]:
+        users = [
+            u for u in e.results[0].uses if u.owner.operation.name.startswith("linalg.")
+        ]
+        for u in users[1:]:
+            fresh = e.clone(InsertionPoint(u.owner.operation))
+            u.owner.operation.operands[u.operand_number] = fresh.results[0]
+
+
+def _read_tiles_from_source(module):
+    """A tile buffer of `module` only read as a tensor, filled by one copy
+    from the host: the tensor read from the copy's source instead, so that
+    the schedule brings it to the core a chunk at a time. A buffer filled
+    with a value and then copied into its first rows (a partial tile, the
+    rest padding) becomes that value's tile with the source inserted into
+    those rows."""
+    from air.dialects import bufferization, linalg, tensor
+
+    for a in [o for o in _walk(module.operation) if o.name == "memref.alloc"]:
+        buf = a.results[0]
+        t = MemRefType(buf.type)
+        if t.rank != 2 or not t.has_static_shape:
+            continue
+        tensors, fills, parts, copies, other = [], [], [], [], False
+        for u in buf.uses:
+            o = u.owner.operation
+            if o.name == "bufferization.to_tensor":
+                tensors.append(o)
+            elif o.name == "linalg.fill" and u.operand_number == 1:
+                fills.append(o)
+            elif o.name == "memref.copy" and u.operand_number == 1:
+                copies.append(o)
+            elif o.name == "memref.subview":
+                parts.append(o)
+            else:
+                other = True
+        if other or not tensors:
+            continue
+        if not fills and not parts and len(copies) == 1:
+            src = copies[0].operands[0]
+            if MemRefType(src.type).shape != t.shape:
+                continue
+            for x in tensors:
+                x.operands[0] = src
+                if "writable" in x.attributes:
+                    del x.attributes["writable"]  # (the host's input)
+            copies[0].erase()
+            a.erase()
+            continue
+        if len(fills) != 1 or len(parts) != 1 or copies:
+            continue
+        part = parts[0]
+        into = [u.owner.operation for u in part.results[0].uses]
+        if len(into) != 1 or into[0].name != "memref.copy":
+            continue
+        rows = _mixed(part, *SIZES)
+        if _mixed(part, *OFFSETS) != [0, 0] or not all(
+            isinstance(x, int) for x in rows
+        ):
+            continue
+        if rows[1] != t.shape[1] or not 0 < rows[0] < t.shape[0]:
+            continue
+        copy, fill = into[0], fills[0]
+        src = copy.operands[0]
+        with InsertionPoint(tensors[0]), Location.unknown():
+            loaded = bufferization.ToTensorOp(
+                RankedTensorType.get(rows, t.element_type), src, restrict=True
+            ).result
+            empty = tensor.EmptyOp(t.shape, t.element_type).result
+            padded = linalg.fill(fill.operands[0], outs=[empty])
+            whole = tensor.InsertSliceOp(
+                loaded,
+                padded,
+                [],
+                [],
+                [],
+                DenseI64ArrayAttr.get([0, 0]),
+                DenseI64ArrayAttr.get(rows),
+                DenseI64ArrayAttr.get([1, 1]),
+            ).result
+        for x in tensors:
+            x.results[0].replace_all_uses_with(whole)
+            x.erase()
+        copy.erase()
+        part.erase()
+        fill.erase()
+        a.erase()
+
+
+def _fold_slices_of_inserts(module):
+    """Each static extract_slice of `module` taken from a static insert_slice
+    reads, when its window lies within the inserted part, from the part, and
+    when it misses it, from what it was inserted into (a split op's parts of
+    a partial tile: the rows from the host, and the padding past them)."""
+    from air.dialects import tensor
+
+    def window(o):
+        offs, sizes = _mixed(o, *OFFSETS), _mixed(o, *SIZES)
+        if not all(isinstance(v, int) for v in offs + sizes):
+            return None
+        if _mixed(o, *STRIDES) != [1] * len(offs):
+            return None
+        return offs, sizes
+
+    for e in [o for o in _walk(module.operation) if o.name == "tensor.extract_slice"]:
+        ins = _owner(e.operands[0])
+        if ins is None or ins.name != "tensor.insert_slice":
+            continue
+        we, wi = window(e), window(ins)
+        if we is None or wi is None:
+            continue
+        (eo, es), (io, isz) = we, wi
+        inside = all(i <= a and a + n <= i + m for a, n, i, m in zip(eo, es, io, isz))
+        apart = any(a + n <= i or i + m <= a for a, n, i, m in zip(eo, es, io, isz))
+        if not inside and not apart:
+            continue
+        src = ins.operands[0] if inside else ins.operands[1]
+        offs = [a - i for a, i in zip(eo, io)] if inside else eo
+        with InsertionPoint(e), Location.unknown():
+            new = tensor.ExtractSliceOp(
+                e.results[0].type,
+                src,
+                [],
+                [],
+                [],
+                DenseI64ArrayAttr.get(offs),
+                DenseI64ArrayAttr.get(es),
+                DenseI64ArrayAttr.get([1] * len(es)),
+            ).result
+        e.results[0].replace_all_uses_with(new)
+        e.erase()
+    # A slice of a fill is a fill of the slice's shape, which fusion folds
+    # into the op reading it.
+    from air.dialects import linalg
+
+    for e in [o for o in _walk(module.operation) if o.name == "tensor.extract_slice"]:
+        fill = _owner(e.operands[0])
+        if fill is None or fill.name != "linalg.fill":
+            continue
+        t = RankedTensorType(e.results[0].type)
+        if not t.has_static_shape:
+            continue
+        with InsertionPoint(e), Location.unknown():
+            empty = tensor.EmptyOp(t.shape, t.element_type).result
+            new = linalg.fill(fill.operands[0], outs=[empty])
+        e.results[0].replace_all_uses_with(new)
+        e.erase()
+
+
+def _host_streams(module):
+    """The 2-D ops of `module` reading tiles from the host's memory: (op, its
+    tile's shape, the rows of them from there (the tile's height but for a
+    partial tile), the positions of those inputs)."""
+    streams = []
+    for g in [o for o in _walk(module.operation) if o.name == "linalg.generic"]:
+        if len(g.results) != 1 or RankedTensorType(g.results[0].type).rank != 2:
+            continue
+        shape = RankedTensorType(g.results[0].type).shape
+        host = [
+            (k, _host_rows(x))
+            for k, x in enumerate(list(g.operands)[:-1])
+            if _host_rows(x) is not None
+        ]
+        if not host:
+            continue
+        loaded = min(n for _, n in host)
+        if any(n not in (loaded, shape[0]) for _, n in host):
+            continue  # (partial tiles of different heights)
+        streams.append((g, shape, loaded, [k for k, _ in host]))
+    return streams
+
+
+def _host_rows(x):
+    """When tensor `x` is a tile read from the host's memory (see
+    _read_tiles_from_source), how many of its rows come from there (the rest
+    padding); None otherwise."""
+    o = _owner(x)
+    if o is not None and o.name == "tensor.extract_slice":
+        # (a part of a whole tile, as a split leaves it)
+        offs, sizes = _mixed(o, *OFFSETS), _mixed(o, *SIZES)
+        whole = _host_rows(o.operands[0])
+        if whole is None or not all(isinstance(v, int) for v in offs + sizes):
+            return None
+        if whole != RankedTensorType(o.operands[0].type).shape[0]:
+            return None
+        return sizes[0]
+    if o is not None and o.name == "tensor.insert_slice":
+        loaded = _host_rows(o.operands[0])
+        sizes = _mixed(o, *SIZES)
+        if (
+            loaded is None
+            or _mixed(o, *OFFSETS) != [0, 0]
+            or not isinstance(sizes[0], int)
+        ):
+            return None
+        fill = _owner(o.operands[1])
+        if fill is None or fill.name != "linalg.fill":
+            return None
+        return sizes[0]
+    if o is None or o.name != "bufferization.to_tensor":
+        return None
+    root = _owner(_views(o.operands[0])[0])
+    if root is None or root.name != "memref.reinterpret_cast":
+        return None
+    return RankedTensorType(x.type).shape[0]
+
+
+def _bits(t):
+    """The bit width of the element type of shaped type `t`."""
+    e = ShapedType(t).element_type
+    return e.width if hasattr(e, "width") else 32
+
+
+#: the most chunks a tile is streamed from the host in: each is a transfer,
+#: and a core's transfers share its 16 buffer descriptors
+_TILE_CHUNKS = 4
+#: marks the ops of a tile loop streamed from the host (_schedule_tiles)
+_TILE_STREAM = "npu.tile_stream"
+#: marks a generic by the rank of its tile (_schedule_tiles)
+_TILE_RANK = {1: "npu.tile_1d", 2: "npu.tile_2d"}
+
+
+def _write_carried_in_place(module):
+    """An elementwise op of `module` that writes a fresh tensor and reads one
+    of the same type that nothing reads after it (an accumulator: a loop's
+    carried tile it yields, or the last read of a value) writes its result
+    into that one instead: bufferized, it updates the tile in place."""
+
+    def elementwise(g):
+        maps = [str(m) for m in g.attributes["indexing_maps"]]
+        out_arg = list(g.regions[0].blocks[0].arguments)[-1]
+        return (
+            len(g.results) == 1
+            and len(set(maps)) == 1
+            and not any(True for _ in out_arg.uses)
+        )
+
+    for loop in [o for o in _walk(module.operation) if o.name == "scf.for"]:
+        body = loop.regions[0].blocks[0]
+        carried = list(body.arguments)[1:]
+        yld = list(body.operations)[-1].operation
+        for k, v in enumerate(yld.operands):
+            g = _owner(v)
+            if g is None or g.name != "linalg.generic" or not elementwise(g):
+                continue
+            ins = list(g.operands)[:-1]
+            if carried[k] in ins and carried[k].type == g.results[0].type:
+                g.operands[len(g.operands) - 1] = carried[k]
+    for g in [o for o in _walk(module.operation) if o.name == "linalg.generic"]:
+        if not elementwise(g):
+            continue
+        out = _owner(g.operands[len(g.operands) - 1])
+        if out is None or out.name != "tensor.empty":
+            continue
+        for x in list(g.operands)[:-1]:
+            uses = [u.owner.operation for u in x.uses]
+            if x.type == g.results[0].type and uses == [g] and _host_rows(x) is None:
+                g.operands[len(g.operands) - 1] = x
+                break
+
+
 def _elementwise_transform(types, npu_version):
     """The schedule of one elementwise generic with operands of element types
     `types` (inputs, then the output): the op flattened and split over the
@@ -3613,6 +4076,81 @@ def _works_on_rows(op):
     return reduces > 0
 
 
+def _whole_tiles(m, func, grid, ctx):
+    """Make the tiles the loop of `func` loads static: when its last
+    iteration loads part of one (the rows left over, a mask past them), that
+    iteration is peeled off, and the sizes that then take one value over
+    the programs of `grid` and the iterations folded. Whether no size is left
+    computed."""
+    from air.dialects import arith
+
+    def computed():
+        return any(
+            o.name == "memref.subview"
+            and any(isinstance(x, tuple) for x in _mixed(o, *SIZES))
+            for o in _walk(_kernel_func(m).operation)
+        )
+
+    pm = air.passmanager.PassManager.parse(_PIPELINE, context=ctx)
+    if fold_uniform(func, grid):
+        pm.run(m.operation)
+    if not computed():
+        return True
+    func = _kernel_func(m)
+    loops = [o for o in _walk(func.operation) if o.name == "scf.for"]
+    if len(loops) != 1:
+        return False
+    loop = loops[0]
+    ev = _Eval({}, [EVAL_BUDGET])
+    try:
+        lb, ub, step = (ev(loop.operands[i]) for i in range(3))
+    except _Unknown:
+        return False
+    trips = -(-(ub - lb) // step) if step > 0 else 0
+    if trips < 1:
+        return False
+    # the loop's last iteration in a loop of its own after it
+    last = lb + (trips - 1) * step
+    it = IntegerType(loop.regions[0].blocks[0].arguments[0].type)
+    tail = loop.clone(InsertionPoint(loop))
+    tail.move_after(loop)
+    with InsertionPoint(loop), Location.unknown():
+        at = arith.ConstantOp(it, IntegerAttr.get(it, last)).result
+    loop.operands[1] = at
+    tail.operands[0] = at
+    for i, r in enumerate(loop.results):
+        for u in list(r.uses):
+            if u.owner.operation != tail:
+                u.owner.operation.operands[u.operand_number] = tail.results[i]
+        tail.operands[3 + i] = r
+    pm.run(m.operation)
+    if fold_uniform(_kernel_func(m), grid):
+        pm.run(m.operation)
+    return not computed()
+
+
+def _works_on_tiles(op):
+    """Whether the linalg ops in `op` work on 2-D tiles: elementwise ops and
+    fills of them, with at least one reduction of a tile along one dim (to a
+    1-D tensor)."""
+    reduces = 0
+    for o in _walk(op):
+        if not o.name.startswith("linalg.") or o.name in _LINALG_BODY_OPS:
+            continue
+        if o.name not in ("linalg.generic", "linalg.reduce", "linalg.fill"):
+            return False
+        ranks = []
+        for x in o.operands:
+            try:
+                ranks.append(ShapedType(x.type).rank)
+            except ValueError:
+                pass  # a scalar
+        if any(r > 2 for r in ranks):
+            return False
+        reduces += o.name == "linalg.reduce" and ranks[:2] == [2, 1]
+    return reduces > 0
+
+
 def _fill_the_rest(op):
     """In `op`, make a fill of a buffer that a copy then writes the start of
     (a masked load's padding: fill, then copy the part in bounds) fill the
@@ -4371,6 +4909,17 @@ def distribute_rows(asm_src, grid, bases, cores):
             if _stored_shifted(func.operation, func, grid, bases):
                 m.operation.attributes[_SHIFTED_IN_PLACE] = UnitAttr.get(ctx)
             return _on_cores(m, func, ctx, grid, bases, cores)
+        if (
+            len(loops) == 1
+            and len(loops[0].results)
+            and _works_on_tiles(func.operation)
+        ):
+            # A loop accumulating tiles (its results), then reductions of them:
+            # the program goes on a core as it is, its loop's tiles whole.
+            if not _whole_tiles(m, func, grid, ctx):
+                return None
+            func = _kernel_func(m)
+            return _on_cores(m, func, ctx, grid, bases, cores)
         if len(loops) != 1 or len(loops[0].results) or not _works_on_rows(loops[0]):
             return None
         loop = loops[0]
@@ -4562,11 +5111,15 @@ def _ttshared_to_air(
         pm = air.passmanager.PassManager.parse(pipeline, context=air_context)
         pm.run(air_module.operation)
         # MLIR-AIR compilation step 2: tiling the launch body
-        elementwise_info = rows_info = None
+        elementwise_info = rows_info = tiles_info = None
         if matmul_info is None and not npu_config.transform_tiling_script:
             rows_info = _detect_rows(air_module)
-            elementwise_info = None if rows_info else _detect_elementwise(air_module)
-            if "f16" in (elementwise_info or rows_info or {}).get("types", []):
+            tiles_info = None if rows_info else _detect_tiles(air_module)
+            elementwise_info = (
+                None if rows_info or tiles_info else _detect_elementwise(air_module)
+            )
+            info = elementwise_info or rows_info or tiles_info or {}
+            if "f16" in info.get("types", []):
                 # The cores have no f16 arithmetic: compute in f32, between
                 # conversions emulate_f16 rewrites. f32's 24-bit significand
                 # is at least twice f16's 11 bits plus two, so +, -, *, /
@@ -4576,13 +5129,16 @@ def _ttshared_to_air(
                     "{source-types=f16 target-type=f32}))",
                     context=air_context,
                 ).run(air_module.operation)
-        transform_ir_string = _get_transform_ir_string(
-            matmul_info=matmul_info,
-            elementwise_info=elementwise_info,
-            rows_info=rows_info,
-        )
-        transform_ir = Module.parse(transform_ir_string, context=air_context)
-        run_transform(transform_ir, air_module)
+        if tiles_info:
+            _schedule_tiles(air_module, air_context, **tiles_info)
+        else:
+            transform_ir_string = _get_transform_ir_string(
+                matmul_info=matmul_info,
+                elementwise_info=elementwise_info,
+                rows_info=rows_info,
+            )
+            transform_ir = Module.parse(transform_ir_string, context=air_context)
+            run_transform(transform_ir, air_module)
         if rows_info:
             _exact_f32_max(air_module)
         if rows_info and "valid" in rows_info:
@@ -4593,9 +5149,9 @@ def _ttshared_to_air(
                 )
             else:
                 _log("a streamed row's buffers are left in the core's memory")
-        if rows_info:
-            # The herd's buffers, each core's row and what it computes from
-            # it, are the core's.
+        if rows_info or tiles_info:
+            # The herd's buffers, each core's row (or tiles) and what it
+            # computes from it, are the core's.
             air.passmanager.PassManager.parse(
                 "builtin.module(air-override-memref-memory-space"
                 "{scope=herd memory-space=2})",
