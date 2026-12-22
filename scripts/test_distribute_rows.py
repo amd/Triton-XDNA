@@ -19,7 +19,10 @@ as a launch would:
 - a row too long for a core is streamed: its chunks copied from the input
   or filled with the padding, the result's stored straight to the output,
   the passes sharing one buffer;
-- the launchers copy back every argument a kernel may store to.
+- the launchers copy back every argument a kernel may store to;
+- tutorial 05's forward: its scalar stores staged through a buffer, its
+  repeated loads of a row one load unless a store between may touch the row,
+  and the loads every program makes alike gathered into one transfer.
 
 Needs no NPU (the target is npu2). Exits 77 when the NPU backend is not
 installed.
@@ -71,6 +74,83 @@ def softmax_ir(triton, torch, n_rows, n_cols, programs, stride=None):
     stride = stride or n_cols
     values = {2: stride, 3: stride, 4: n_rows, 5: n_cols}
     return driver.specialize_kernel(src, values, (programs, 1, 1)), tut
+
+
+def layer_norm_ir(triton, torch, M, N):
+    """Tutorial 05's forward kernel in triton-shared's IR, specialized for a
+    launch of one program per row of an M x N f32 input."""
+    import importlib
+
+    sys.path.insert(
+        0, os.path.join(os.path.dirname(__file__), "..", "examples", "tutorials")
+    )
+    tut = importlib.import_module("05-layer-norm")
+    from triton.backends.amd_triton_npu import driver
+
+    x = torch.zeros(M, N)
+    w = torch.zeros(N)
+    stats = torch.zeros(M)
+    block = triton.next_power_of_2(N)
+    k = tut._layer_norm_fwd_fused.warmup(
+        x,
+        x,
+        w,
+        w,
+        stats,
+        stats,
+        N,
+        N,
+        1e-5,
+        BLOCK_SIZE=block,
+        num_warps=min(max(block // 256, 1), 8),
+        num_ctas=1,
+        grid=(M,),
+    )
+    src = k.asm["ttsharedir"]
+    src = src if isinstance(src, bytes) else src.encode()
+    return driver.specialize_kernel(src, {6: N, 7: N, 8: 1e-5}, (M, 1, 1))
+
+
+def check_layer_norm(triton, torch, driver):
+    print("tutorial 05's forward, 4 rows of 1000 (blocks of 1024):")
+    src = layer_norm_ir(triton, torch, 4, 1000)
+    # x, y, weight, bias, mean, rstd apart; 4-byte elements
+    apart = {i: ((i + 1) << 32, 4) for i in range(6)}
+    out = driver.distribute_rows(src, (4, 1, 1), apart, 4)
+    check(out is not None, "on a core")
+    text = out.decode() if out else ""
+    staged = re.findall(
+        r"memref\.copy %\w+, %\w+ : memref<1xf32> to memref<1xf32, strided", text
+    )
+    check(
+        len(staged) == 2 and "affine.store" not in text,
+        f"the mean and rstd stored into a buffer each, then copied out: {len(staged)}",
+    )
+    rows = re.findall(r"memref\.alloc\(\) : memref<1024xf32>", text)
+    check(len(rows) == 1, f"x's three loads of the row one buffer: {len(rows)}")
+    shared = re.findall(r"memref\.alloc\(\) : memref<2048xf32>", text)
+    forall = text.index("scf.forall")
+    gathered = re.findall(
+        r"memref\.copy %\w+, %\w+ : memref<1000xf32, strided<\[1\]>> to "
+        r"memref<1000xf32, strided<\[1\](, offset: 1024)?>>",
+        text[:forall],
+    )
+    check(
+        len(shared) == 2 and len(gathered) == 2,
+        "weight and bias copied into one shared buffer before the cores, "
+        f"which one transfer brings in: {len(shared)} buffers, {len(gathered)} copies",
+    )
+
+    print("the mean stored over x (aliased):")
+    over = dict(apart)
+    over[4] = apart[0]
+    out2 = driver.distribute_rows(src, (4, 1, 1), over, 4)
+    text2 = out2.decode() if out2 else ""
+    rows2 = re.findall(r"memref\.alloc\(\) : memref<1024xf32>", text2)
+    check(
+        len(rows2) == 2,
+        f"the load after the store is not the earlier one's buffer: {len(rows2)}",
+    )
 
 
 def main():
@@ -321,6 +401,8 @@ func.func @f(%n: index) -> f32 {
         driver._erase_idle_loops(im.operation)
         loops = str(im).count("scf.for")
         check(loops == 1, f"the one whose result is returned is kept: {loops} loop(s)")
+
+    check_layer_norm(triton, torch, driver)
 
     print("launchers copy back what a kernel may store to:")
     sig = {0: "*fp32", 1: "*fp32", 2: "i32"}

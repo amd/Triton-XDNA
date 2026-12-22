@@ -267,12 +267,15 @@ def check_partial_tile():
         n = bfp16_rewrite.emulate_f16(m)
         text = str(m)
     check("memref<64xf16, 2>" in text, "the tile stays f16")
-    check("scf.for" not in text, "no in-place conversion")
+    check("bf16" not in text, "no in-place conversion")
     check("vector<8x8xf16> to vector<8x8xf32>" not in text, "no f16 extf is left")
     check("arith.truncf" not in text, "no f16 truncf is left")
     check(
-        "vector.from_elements" in text and "vector.extract" in text,
-        "the vector extf converts each element",
+        "vector.bitcast" in text
+        and "scf.for" in text
+        and "memref.load" in text
+        and "memref.store" in text,
+        "the vector extf converts each element, in a loop over its bits",
     )
     check(n == 2, f"two conversions rewritten element by element ({n})")
 

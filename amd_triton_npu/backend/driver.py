@@ -1841,7 +1841,7 @@ def _detect_rows(module):
     types, lengths = set(), set()
     for forall in foralls:
         for o in _walk(forall):
-            if not o.name.startswith("linalg.") or o.name == "linalg.yield":
+            if not o.name.startswith("linalg.") or o.name in _LINALG_BODY_OPS:
                 continue
             if o.name not in ("linalg.generic", "linalg.reduce", "linalg.fill"):
                 return None
@@ -1855,7 +1855,11 @@ def _detect_rows(module):
                 types.add(str(st.element_type))
                 if st.rank == 1 and o.name != "linalg.fill":
                     lengths.add(st.shape[0])
-    if not types or not types <= {"f32", "bf16"} or len(lengths) != 1:
+    # (i32 and i1: a row's column indices and a mask on them)
+    if not types <= {"f32", "bf16", "f16", "i32", "i1"} or len(lengths) != 1:
+        return None
+    types -= {"i32", "i1"}
+    if not types:
         return None
     length = lengths.pop()
     info = {
@@ -3397,13 +3401,200 @@ def _stored_shifted(scope, func, grid, bases):
     return False
 
 
+#: ops of a linalg op's body, not ops on rows themselves
+_LINALG_BODY_OPS = ("linalg.yield", "linalg.index")
+
+
+def _stage_scalar_stores(func):
+    """In `func`, a scalar stored straight to a kernel argument (a row's
+    mean, say) stored into a buffer of one element instead, which is then
+    copied there: a core cannot store to the host's memory, only copy a
+    buffer of its own there."""
+    from air.dialects import arith, memref
+
+    for o in [
+        o for o in _walk(func.operation) if o.name in ("affine.store", "memref.store")
+    ]:
+        dst = o.operands[1]
+        if _owner(_views(dst)[0]) is None:
+            continue
+        if _owner(_views(dst)[0]).name != "memref.reinterpret_cast":
+            continue
+        t = MemRefType(dst.type)
+        if t.shape != [1]:
+            continue
+        with InsertionPoint(o), Location.unknown():
+            buf = memref.AllocOp(MemRefType.get([1], t.element_type), [], []).result
+            zero = arith.ConstantOp(IndexType.get(), 0).result
+            memref.StoreOp(o.operands[0], buf, [zero])
+            memref.CopyOp(buf, dst)
+        o.erase()
+
+
+def _load_of(alloc):
+    """When `alloc` is a load's buffer -- written by one copy into a view of
+    it and by fills of other views (the load's padding), both right in its
+    block, and otherwise only read -- that copy and those fills; else None."""
+    copy, fills = None, []
+    stack = [alloc.results[0]]
+    while stack:
+        for u in stack.pop().uses:
+            o = u.owner.operation
+            if o.name in ("memref.subview", "memref.cast"):
+                stack.append(o.results[0])
+            elif o.name == "memref.copy" and u.operand_number == 1:
+                if copy is not None:
+                    return None
+                copy = o
+            elif o.name == "linalg.fill" and u.operand_number == 1:
+                fills.append(o)
+            elif not (
+                o.name == "bufferization.to_tensor"
+                or (o.name == "memref.copy" and u.operand_number == 0)
+            ):
+                return None
+    if copy is None or any(w.parent != alloc.parent for w in [copy] + fills):
+        return None
+    return copy, fills
+
+
+def _same_load(a, b):
+    """Whether loads `a` and `b` (as _load_of gives them) write the same
+    elements: the same source to the same window, the same fills."""
+    (ca, fa), (cb, fb) = a, b
+    if ca.operands[0] != cb.operands[0]:
+        return False
+    if _window(ca.operands[1]) != _window(cb.operands[1]) or len(fa) != len(fb):
+        return False
+    key = lambda f: _window(f.operands[1])  # noqa: E731
+    return all(
+        key(x) == key(y) and key(x) is not None and x.operands[0] == y.operands[0]
+        for x, y in zip(sorted(fa, key=key), sorted(fb, key=key))
+    )
+
+
+def _stores_miss(src, first, last, func, grid, bases):
+    """Whether no store to a kernel argument from `first` up to `last` (ops
+    of one block) touches the memory `src`, a view of an argument, covers in
+    the same program. `bases` as for `_independent`."""
+    ops = [o.operation for o in _block_of(first).operations]
+    i = next(k for k, o in enumerate(ops) if o == first)
+    j = next(k for k, o in enumerate(ops) if o == last)
+    stores = []
+    for o in ops[i:j]:
+        for x in _walk(o):
+            if x.name == "memref.copy":
+                dst = x.operands[1]
+            elif x.name == "bufferization.materialize_in_destination":
+                dst = x.operands[1]
+            elif x.name in ("memref.store", "affine.store"):
+                dst = x.operands[1]
+            else:
+                continue
+            if _owner(_views(dst)[0]) is not None and (
+                _owner(_views(dst)[0]).name == "memref.alloc"
+            ):
+                continue  # a buffer of the kernel's own
+            stores.append((x, dst))
+    if not stores:
+        return True
+    grid_env, programs = grid_programs(func, grid)
+
+    def spans(op, v, program):
+        views, arg = _arg_view(v, func)
+        if arg not in bases:
+            raise _Decline("an argument without a host address")
+        base, size = bases[arg]
+        out = []
+
+        def visit(ev):
+            lo, hi = _span(ev, views)
+            out.append((base + lo * size, base + (hi + 1) * size - 1))
+            return False
+
+        each_point(op, func.operation, grid_env, [program], [EVAL_BUDGET], visit)
+        return out
+
+    try:
+        for program in programs:
+            loaded = spans(first, src, program)
+            for x, dst in stores:
+                for lo, hi in spans(x, dst, program):
+                    if any(lo <= h and l <= hi for l, h in loaded):
+                        return False
+    except (_Decline, _Unknown) as e:
+        _log(e)
+        return False
+    return True
+
+
+def _erase_dead_views(v):
+    """Erase the subviews and casts of `v`, and theirs, that nothing uses."""
+    for u in list(v.uses):
+        o = u.owner.operation
+        if o.name in ("memref.subview", "memref.cast"):
+            _erase_dead_views(o.results[0])
+            if not any(True for _ in o.results[0].uses):
+                o.erase()
+
+
+def _merge_repeated_loads(func, grid, bases):
+    """In `func`, a load of a row that an earlier load in the same block
+    already brought in (the same source, the same padding), with nothing
+    stored over that source in between, made the earlier one's buffer: one
+    buffer and one transfer, not one per load. The buffer is then read
+    only: an op that would update it in place copies it first."""
+    for block_op in [func.operation] + [
+        o for o in _walk(func.operation) if o.name in ("scf.for", "scf.forall")
+    ]:
+        block = block_op.regions[0].blocks[0]
+        loads = []  # (alloc, load)
+        for o in list(block.operations):
+            o = o.operation
+            if o.name != "memref.alloc" or MemRefType(o.results[0].type).rank != 1:
+                continue
+            load = _load_of(o)
+            if load is None:
+                continue
+            same = [
+                (a, ld)
+                for a, ld in loads
+                if a.results[0].type == o.results[0].type and _same_load(ld, load)
+            ]
+            if not same or not _stores_miss(
+                load[0].operands[0], same[0][1][0], load[0], func, grid, bases
+            ):
+                loads.append((o, load))
+                continue
+            keep = same[0][0]
+            for w in [load[0]] + load[1]:
+                w.erase()
+            _erase_dead_views(o.results[0])
+            o.results[0].replace_all_uses_with(keep.results[0])
+            o.erase()
+            # One tensor of the buffer for all its loads (a buffer may have
+            # only one restrict to_tensor), read only.
+            tensors = [
+                u.owner.operation
+                for u in keep.results[0].uses
+                if u.owner.operation.name == "bufferization.to_tensor"
+            ]
+            ops = [x.operation for x in block.operations]
+            tensors.sort(key=lambda t: next(k for k, x in enumerate(ops) if x == t))
+            for t in tensors[1:]:
+                t.results[0].replace_all_uses_with(tensors[0].results[0])
+                t.erase()
+            if "writable" in tensors[0].attributes:
+                del tensors[0].attributes["writable"]
+
+
 def _works_on_rows(op):
     """Whether the linalg ops in `op` work on rows: elementwise ops, fills
     and reductions of 1-D tensors and buffers, with at least one reduction
     of a row (to a 0-D tensor)."""
     reduces = 0
     for o in _walk(op):
-        if not o.name.startswith("linalg.") or o.name == "linalg.yield":
+        if not o.name.startswith("linalg.") or o.name in _LINALG_BODY_OPS:
             continue
         if o.name not in ("linalg.generic", "linalg.reduce", "linalg.fill"):
             return False
@@ -3859,6 +4050,161 @@ def _erase_unused(alloc):
     alloc.erase()
 
 
+def _invariant_view(v, forall):
+    """Whether `v` is a view of a kernel argument at static offsets made of
+    nothing defined in `forall` but the view ops themselves: the same for
+    every program and every core."""
+    o = _owner(v)
+    while o is not None and o.name in ("memref.subview", "memref.cast"):
+        if o.name == "memref.subview" and len(o.operands) != 1:
+            return False
+        o = _owner(o.operands[0])
+    return (
+        o is not None
+        and o.name == "memref.reinterpret_cast"
+        and len(o.operands) == 1
+        and _owner(o.operands[0]) is None
+    )
+
+
+def _rebase(old, new):
+    """Make the users of `old` (a buffer or view) use `new`, a view with the
+    same shape: subviews of it are rebuilt on `new`, as are theirs."""
+    from air.dialects import memref
+
+    for u in list(old.uses):
+        o = u.owner.operation
+        if o.name == "memref.subview":
+            rebuilt = _view_on(new, [o], 0, InsertionPoint(o))
+            _rebase(o.results[0], rebuilt)
+            o.erase()
+        else:
+            o.operands[u.operand_number] = new
+
+
+def _gather_shared_loads(func):
+    """In each forall of cores in `func` whose body loads more rows than a
+    core takes streams (two), the rows every program and core loads alike (a
+    layer norm's weight and bias) gathered: copied into one shared buffer
+    outside the forall, which one transfer brings to the core, each load's
+    buffer a part of it. mlir-air's layer_norm example packs weight and bias
+    into one buffer on the host for the same reason: a core's routing caps
+    the streams it takes from the host's memory."""
+    from air.dialects import memref
+
+    for forall in [
+        o
+        for o in _walk(func.operation)
+        if o.name == "scf.forall"
+        and "mapping" in o.attributes
+        and str(o.attributes["mapping"]) == _CORES_MAPPING
+    ]:
+        block = forall.regions[0].blocks[0]
+        loads = []
+        for o in block.operations:
+            o = o.operation
+            if o.name != "memref.alloc" or MemRefType(o.results[0].type).rank != 1:
+                continue
+            load = _load_of(o)
+            if load is not None:
+                loads.append((o, load))
+        shared = [
+            (a, ld) for a, ld in loads if _invariant_view(ld[0].operands[0], forall)
+        ]
+        if len(loads) <= 2 or len(shared) < 2:
+            continue
+        t0 = MemRefType(shared[0][0].results[0].type)
+        shared = [
+            (a, ld)
+            for a, ld in shared
+            if MemRefType(a.results[0].type).element_type == t0.element_type
+            and MemRefType(a.results[0].type).has_static_shape
+        ]
+        if len(shared) < 2:
+            continue
+        sizes = [MemRefType(a.results[0].type).shape[0] for a, _ in shared]
+        total = sum(sizes)
+        first = min(
+            (ld[0] for _, ld in shared),
+            key=lambda c: next(
+                k for k, x in enumerate(block.operations) if x.operation == c
+            ),
+        )
+        with Location.unknown():
+            with InsertionPoint(forall):
+                gathered = memref.AllocOp(
+                    MemRefType.get([total], t0.element_type), [], []
+                ).result
+            with InsertionPoint(first):
+                local = memref.AllocOp(
+                    MemRefType.get([total], t0.element_type), [], []
+                ).result
+                memref.CopyOp(gathered, local)
+                views = []
+                start = 0
+                for n in sizes:
+                    views.append(_subview(local, start, n))
+                    start += n
+            start = 0
+            parts = []
+            for (a, (copy, fills)), n in zip(shared, sizes):
+                # the load's source, from outside the forall, into its part
+                src = copy.operands[0]
+                _hoist_out(src, forall)
+                dst_chain = _views(copy.operands[1])[1]
+                with InsertionPoint(forall):
+                    part = _subview(gathered, start, n)
+                    dst = (
+                        _view_on(part, dst_chain, 0, InsertionPoint(forall))
+                        if dst_chain
+                        else part
+                    )
+                    memref.CopyOp(src, dst)
+                copy.erase()
+                parts.append((a, start, n))
+                start += n
+            for (a, _, _), view in zip(parts, views):
+                _rebase(a.results[0], view)
+                a.erase()
+
+
+def _subview(buf, start, n):
+    """The view of elements [start, start + n) of rank-1 `buf`."""
+    from air.dialects import memref
+
+    t = MemRefType(buf.type)
+    return memref.SubViewOp(
+        MemRefType.get(
+            [n],
+            t.element_type,
+            Attribute.parse(f"strided<[1], offset: {start}>"),
+            t.memory_space,
+        ),
+        buf,
+        [],
+        [],
+        [],
+        DenseI64ArrayAttr.get([start]),
+        DenseI64ArrayAttr.get([n]),
+        DenseI64ArrayAttr.get([1]),
+    ).result
+
+
+def _hoist_out(v, region_op):
+    """Move what defines `v` inside `region_op` out, before it."""
+    o = _owner(v)
+    if o is None:
+        return
+    p = o
+    while p is not None and p != region_op:
+        p = p.parent
+    if p is None:
+        return  # already outside
+    for x in o.operands:
+        _hoist_out(x, region_op)
+    o.move_before(region_op)
+
+
 def _on_a_core(m, func, ctx):
     """`m` with the body of `func` (but its constants) in a forall of one
     core."""
@@ -3883,6 +4229,7 @@ def _on_a_core(m, func, ctx):
     for o in ops:
         o.move_before(list(body.operations)[-1])
     _fill_the_rest(forall.operation)
+    _gather_shared_loads(func)
     air.passmanager.PassManager.parse(
         "builtin.module(canonicalize,cse)", context=ctx
     ).run(m.operation)
@@ -3899,6 +4246,11 @@ def distribute_rows(asm_src, grid, bases, cores):
         func = _kernel_func(m)
         if func is None:
             return None
+        _stage_scalar_stores(func)
+        air.passmanager.PassManager.parse("builtin.module(cse)", context=ctx).run(
+            m.operation
+        )
+        _merge_repeated_loads(func, grid, bases)
         block = func.regions[0].blocks[0]
         loops = [o.operation for o in block.operations if o.operation.name == "scf.for"]
         if not loops:
@@ -4000,10 +4352,27 @@ def distribute_rows(asm_src, grid, bases, cores):
         else:
             loop.erase()
         _fill_the_rest(func.operation)
+        _gather_shared_loads(func)
         air.passmanager.PassManager.parse(
             "builtin.module(canonicalize,cse)", context=ctx
         ).run(m.operation)
         return str(m).encode("utf-8")
+
+
+#: whether each scalar argument of a kernel is used, by (module text, position)
+_used_cache = {}
+
+
+def _used_scalar(asm_src, k):
+    """Whether the kernel function in `asm_src` uses its argument `k`."""
+    key = (asm_src, k)
+    if key not in _used_cache:
+        with Context():
+            m = Module.parse(asm_src.decode("utf-8"))
+            func = _kernel_func(m)
+            args = args_of(func) if func is not None else []
+            _used_cache[key] = k < len(args) and any(True for _ in args[k].uses)
+    return _used_cache[key]
 
 
 #: specialized module text by (module text, specialized values, grid)
@@ -4085,7 +4454,7 @@ def _ttshared_to_air(
         if matmul_info is None and not npu_config.transform_tiling_script:
             rows_info = _detect_rows(air_module)
             elementwise_info = None if rows_info else _detect_elementwise(air_module)
-            if elementwise_info and "f16" in elementwise_info["types"]:
+            if "f16" in (elementwise_info or rows_info or {}).get("types", []):
                 # The cores have no f16 arithmetic: compute in f32, between
                 # conversions emulate_f16 rewrites. f32's 24-bit significand
                 # is at least twice f16's 11 bits plus two, so +, -, *, /
@@ -5450,11 +5819,12 @@ def compile_module(
         asm_src = cu_function
         kernel_name = kernel_metadata[6]  # see pack_metadata in compiler.py
 
-        # Integer arguments that set host-memory offsets, sizes, strides or
-        # loop bounds are compiled in as constants, so that the AIE's
-        # transfers, runtime sequence and loops are static. The kernel
-        # function's parameters are the signature's non-constexpr arguments,
-        # in order.
+        # Scalar arguments are compiled in as constants: integers that set
+        # host-memory offsets, sizes, strides or loop bounds so that the
+        # AIE's transfers, runtime sequence and loops are static, and every
+        # other scalar (an epsilon, a scale) because the launchers pass the
+        # kernel only its buffers. The kernel function's parameters are the
+        # signature's non-constexpr arguments, in order.
         launch_sizes = actual_sizes
         launch_tiles = None
         k_tail = None
@@ -5462,9 +5832,11 @@ def compile_module(
         static, computed = kernel_static_params(asm_src)
         if signature is not None:
             params = [i for i, ty in signature.items() if ty != "constexpr"]
-            for k in static:
-                arg = args[params[k]] if k < len(params) else None
-                if type(arg) is int:
+            for k, i in enumerate(params):
+                arg = args[i]
+                if type(arg) is float or (type(arg) is int and k in static):
+                    specialized[k] = arg
+                elif type(arg) is int and _used_scalar(asm_src, k):
                     specialized[k] = arg
         if specialized or computed:
             grid = (gridX, gridY, gridZ)
