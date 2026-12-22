@@ -1903,7 +1903,9 @@ def _exact_f32_max(module):
     of 100000s would get 99840, and exp(160) overflows). An f32's bits as an
     i32, with the bits other than the sign flipped when it is negative,
     order as the floats do; the integer max of those is the float max's.
-    NaNs order above +inf, so a NaN wins, as in maximumf."""
+    NaNs are keyed by the kind of max: below everything for maxnumf, so
+    that a number wins over a NaN (and only NaNs give a NaN), above
+    everything for maximumf, so that a NaN wins."""
     from air.dialects import arith, vector
 
     i32 = IntegerType.get_signless(32, context=module.context)
@@ -1928,8 +1930,15 @@ def _exact_f32_max(module):
         mask = arith.SelectOp(neg, const(t, 0x7FFFFFFF), const(t, 0)).result
         return arith.XOrIOp(bits, mask).result
 
-    def key(v):
-        return flip(arith.BitcastOp(same_shape(v.type, i32), v).result)
+    def key(v, kind):
+        """`v`'s key for a max of `kind` ("maxnumf" or "maximumf")."""
+        bits = arith.BitcastOp(same_shape(v.type, i32), v).result
+        t = bits.type
+        mag = arith.AndIOp(bits, const(t, 0x7FFFFFFF)).result
+        nan = arith.CmpIOp(arith.CmpIPredicate.sgt, mag, const(t, 0x7F800000)).result
+        # (a NaN's key unkeys to a NaN: INT_MIN to all ones, INT_MAX to itself)
+        nan_key = -(1 << 31) if kind == "maxnumf" else (1 << 31) - 1
+        return arith.SelectOp(nan, const(t, nan_key), flip(bits)).result
 
     def unkey(k, f32_type):
         return arith.BitcastOp(f32_type, flip(k)).result
@@ -1942,23 +1951,27 @@ def _exact_f32_max(module):
         if o.name == "vector.reduction" and str(o.attributes["kind"]) in _MAX_KINDS:
             if not is_f32(o.operands[0].type):
                 continue
+            kind = str(o.attributes["kind"]).split("<")[1].rstrip(">")
             with InsertionPoint(o), Location.unknown(module.context):
                 r = vector.ReductionOp(
                     i32,
                     Attribute.parse("#vector.kind<maxsi>", module.context),
-                    key(o.operands[0]),
+                    key(o.operands[0], kind),
                 ).result
                 # (the accumulator apart: mlir-aie lowers an integer max
                 # reduction with one through a float compare)
                 if len(o.operands) > 1:
-                    r = arith.MaxSIOp(r, key(o.operands[1])).result
+                    r = arith.MaxSIOp(r, key(o.operands[1], kind)).result
                 o.results[0].replace_all_uses_with(unkey(r, o.results[0].type))
             o.erase()
         elif o.name in ("arith.maxnumf", "arith.maximumf"):
             if not is_f32(o.results[0].type):
                 continue
+            kind = o.name.split(".")[1]
             with InsertionPoint(o), Location.unknown(module.context):
-                m = arith.MaxSIOp(key(o.operands[0]), key(o.operands[1])).result
+                m = arith.MaxSIOp(
+                    key(o.operands[0], kind), key(o.operands[1], kind)
+                ).result
                 o.results[0].replace_all_uses_with(unkey(m, o.results[0].type))
             o.erase()
 

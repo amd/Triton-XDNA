@@ -381,6 +381,12 @@ def main():
                 len(maxes) == 2 and "maxnumf" not in t and "maximumf" not in t,
                 f"each herd's max exact, on the f32 bits as integers: {len(maxes)}",
             )
+            # (tl.max is maxnumf: a NaN, told by its bits above +inf's,
+            # keyed below every number, so that a number wins over it)
+            check(
+                "2139095040" in t and "-2147483648" in t,
+                "NaNs keyed for maxnumf: below every number",
+            )
         except Exception as e:
             check(False, f"{type(e).__name__}: {str(e)[:300]}")
 
