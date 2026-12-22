@@ -14,7 +14,8 @@ as a launch would:
   rather than one past it, unless rows are in place;
 - a masked row's -inf padding fills only the part the load does not write;
 - a single row is put on a core; a kernel that does not work on rows is not;
-- the row schedule makes the foralls herds, vectorized, max and exp in bf16;
+- the row schedule makes the foralls herds, vectorized, exp in bf16 and the
+  max exact, on the f32 bits as integers;
 - a row too long for a core is streamed: its chunks copied from the input
   or filled with the padding, the result's stored straight to the output,
   the passes sharing one buffer;
@@ -185,6 +186,7 @@ def main():
         try:
             script = driver._get_transform_ir_string(rows_info=info)
             run_transform(Module.parse(script, context=ctx), m)
+            driver._exact_f32_max(m)
             t = str(m)
             # (printed generic: the herd's buffers are placed in L1 after it)
             herds = len(re.findall(r'"?air\.herd"?[ (]', t))
@@ -193,9 +195,12 @@ def main():
                 re.search(r"math\.exp.*vector<16xbf16>", t) is not None,
                 "exp on bf16 vectors",
             )
+            maxes = re.findall(
+                r"kind = #vector\.kind<maxsi>\}> : \(vector<16xi32>\)", t
+            )
             check(
-                re.search(r"maxnumf.*vector<16xbf16>", t) is not None,
-                "the max on bf16 vectors",
+                len(maxes) == 2 and "maxnumf" not in t and "maximumf" not in t,
+                f"each herd's max exact, on the f32 bits as integers: {len(maxes)}",
             )
         except Exception as e:
             check(False, f"{type(e).__name__}: {str(e)[:300]}")

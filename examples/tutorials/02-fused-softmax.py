@@ -158,6 +158,15 @@ def softmax(x):
 
 # (rows, columns): the tutorial's unit test, and some of its benchmark's.
 CASES = [(1823, 781), (4096, 256), (4096, 1024), (4096, 12672), (37, 1000)]
+# (rows, columns, offset, constant): rows far from 0, where a max not exact
+# would make exp overflow or underflow, and rows of one value.
+OFFSETS = [
+    (37, 1000, 1e5, False),
+    (37, 1000, -1e5, False),
+    (37, 1000, 1e5, True),
+    (37, 1000, -1e5, True),
+    (4, 12672, 1e5, True),
+]
 
 
 def err_bound(x):
@@ -170,8 +179,7 @@ def err_bound(x):
     about |d| * 2**-8 into the exponent, so the exp is off by at most
     eps(d) = 0.062 + 3 * |d| * 2**-8 + 2**-7 relatively (a margin over the
     6.1%, 1.6 * |d| * 2**-8 and 2**-8 these give; measured: 16% at d = -11.5,
-    the bound 20%). The max is computed in bf16, which shifts a row's every
-    element alike and leaves its softmax as it is. A row's softmax
+    the bound 20%). The max is exact. A row's softmax
     y_i = e_i / sum(e_j) is then off by at most
     y_i * (eps_i + sum(y_j * eps_j)) / (1 - sum(y_j * eps_j)).
     """
@@ -182,10 +190,14 @@ def err_bound(x):
     return y * (eps + mean) / (1 - mean) + 2.0**-24
 
 
-def run(n_rows, n_cols):
-    """How many elements of the NPU's softmax fall outside the bound."""
+def run(n_rows, n_cols, offset=0.0, constant=False):
+    """How many elements of the NPU's softmax fall outside the bound, for
+    random rows (or rows of 0 with `constant`) plus `offset`."""
     torch.manual_seed(0)
     x = torch.randn(n_rows, n_cols, device=DEVICE)
+    if constant:
+        x.zero_()
+    x += offset
     y = softmax(x)
     xd = x.double()
     bad = (y.double() - torch.softmax(xd, 1)).abs() > err_bound(xd)
@@ -198,6 +210,14 @@ if __name__ == "__main__":
         bad = run(n_rows, n_cols)
         print(
             f"{'✅' if bad == 0 else '❌'} {n_rows}x{n_cols}: {bad} outside the bound"
+        )
+        failed += bad != 0
+    for n_rows, n_cols, offset, constant in OFFSETS:
+        bad = run(n_rows, n_cols, offset, constant)
+        what = "rows of" if constant else "random rows +"
+        print(
+            f"{'✅' if bad == 0 else '❌'} {n_rows}x{n_cols}, {what} {offset:g}: "
+            f"{bad} outside the bound"
         )
         failed += bad != 0
     if failed:

@@ -1886,6 +1886,76 @@ _ROW_IN_L1 = 16384
 _ROW_CHUNK = 4096
 
 
+_MAX_KINDS = ("#vector.kind<maxnumf>", "#vector.kind<maximumf>")
+
+
+def _exact_f32_max(module):
+    """Take the f32 maxima of `module` (vector reductions and elementwise
+    maxima) on integers: the cores have no f32 vector max, and one rounded
+    to bf16 is not the row's max, which softmax subtracts before exp (a row
+    of 100000s would get 99840, and exp(160) overflows). An f32's bits as an
+    i32, with the bits other than the sign flipped when it is negative,
+    order as the floats do; the integer max of those is the float max's.
+    NaNs order above +inf, so a NaN wins, as in maximumf."""
+    from air.dialects import arith, vector
+
+    i32 = IntegerType.get_signless(32, context=module.context)
+
+    def same_shape(t, elem):
+        if isinstance(t, VectorType):
+            return VectorType.get(t.shape, elem)
+        return elem
+
+    def const(t, value):
+        if isinstance(t, VectorType):
+            return arith.ConstantOp(
+                t, DenseElementsAttr.get_splat(t, IntegerAttr.get(i32, value))
+            ).result
+        return arith.ConstantOp(t, IntegerAttr.get(i32, value)).result
+
+    def flip(bits):
+        """The order-preserving map between f32 bits and i32 (its own
+        inverse: the sign bit is kept)."""
+        t = bits.type
+        neg = arith.CmpIOp(arith.CmpIPredicate.slt, bits, const(t, 0)).result
+        mask = arith.SelectOp(neg, const(t, 0x7FFFFFFF), const(t, 0)).result
+        return arith.XOrIOp(bits, mask).result
+
+    def key(v):
+        return flip(arith.BitcastOp(same_shape(v.type, i32), v).result)
+
+    def unkey(k, f32_type):
+        return arith.BitcastOp(f32_type, flip(k)).result
+
+    def is_f32(t):
+        elem = t.element_type if isinstance(t, VectorType) else t
+        return isinstance(elem, F32Type)
+
+    for o in list(_walk(module.operation)):
+        if o.name == "vector.reduction" and str(o.attributes["kind"]) in _MAX_KINDS:
+            if not is_f32(o.operands[0].type):
+                continue
+            with InsertionPoint(o), Location.unknown(module.context):
+                r = vector.ReductionOp(
+                    i32,
+                    Attribute.parse("#vector.kind<maxsi>", module.context),
+                    key(o.operands[0]),
+                ).result
+                # (the accumulator apart: mlir-aie lowers an integer max
+                # reduction with one through a float compare)
+                if len(o.operands) > 1:
+                    r = arith.MaxSIOp(r, key(o.operands[1])).result
+                o.results[0].replace_all_uses_with(unkey(r, o.results[0].type))
+            o.erase()
+        elif o.name in ("arith.maxnumf", "arith.maximumf"):
+            if not is_f32(o.results[0].type):
+                continue
+            with InsertionPoint(o), Location.unknown(module.context):
+                m = arith.MaxSIOp(key(o.operands[0]), key(o.operands[1])).result
+                o.results[0].replace_all_uses_with(unkey(m, o.results[0].type))
+            o.erase()
+
+
 def _row_lanes(types, npu_version):
     """The vector width of the row schedule for element types `types`."""
     return 32 if set(types) == {"bf16"} and npu_version != "npu1" else 16
@@ -1929,10 +1999,11 @@ def _rows_transform(types, length, npu_version, valid=None):
     """The schedule of a kernel `distribute_rows` spread over cores: each
     core's body fused (elementwise ops into one another, so that a row is
     read by each reduction and then by the last elementwise op), bufferized,
-    tiled to vector width and vectorized; its forall becomes the herd. The
-    f32 ops the cores have no vector form of run in bf16: a row's max is then
-    the max rounded to bf16, and exp is the AIE2P exp2 instruction's. The
-    driver then places the herd's buffers in L1.
+    tiled to vector width and vectorized; its forall becomes the herd. exp,
+    which the cores only have in bf16, runs in bf16 (the AIE2P exp2
+    instruction's); a row's max, which they have no f32 form of either, is
+    then taken exactly on integers (see _exact_f32_max). The driver then
+    places the herd's buffers in L1.
 
     With `valid` (how much of a row its load reads), the row is too long for
     a core's memory: each op is split where the load's padding starts and
@@ -2006,21 +2077,7 @@ def _rows_transform(types, length, npu_version, valid=None):
         : (!transform.any_op) -> !transform.any_op
     %d{i} = transform.air.vector_type_cast %c{i} <{{target_element_type = bf16}}>
         : (!transform.any_op) -> !transform.any_op"""
-        for i, (op, attrs) in enumerate(
-            [
-                (
-                    "vector.multi_reduction",
-                    " attributes {kind = #vector.kind<maxnumf>}",
-                ),
-                (
-                    "vector.multi_reduction",
-                    " attributes {kind = #vector.kind<maximumf>}",
-                ),
-                ("arith.maxnumf", ""),
-                ("arith.maximumf", ""),
-                ("math.exp", ""),
-            ]
-        )
+        for i, (op, attrs) in enumerate([("math.exp", "")])
     )
     return f"""
 module attributes {{transform.with_named_sequence}} {{
@@ -4013,6 +4070,8 @@ def _ttshared_to_air(
         )
         transform_ir = Module.parse(transform_ir_string, context=air_context)
         run_transform(transform_ir, air_module)
+        if rows_info:
+            _exact_f32_max(air_module)
         if rows_info and "valid" in rows_info:
             if _stream_rows(air_module, rows_info["length"]):
                 # (read by launch: the passes over a row share channels)
