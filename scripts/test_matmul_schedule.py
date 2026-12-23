@@ -144,14 +144,40 @@ def check_detection(driver):
         driver._matmul_transform_params(f16, "npu2") is not None,
         "f16 operands have a schedule",
     )
-    try:
-        driver._matmul_transform_params(driver._detect_matmul(module()), "npu3")
-        check(False, "npu3: refused")
-    except NotImplementedError:
-        check(True, "npu3: refused")
+    npu3 = driver._matmul_transform_params(driver._detect_matmul(module()), "npu3")
+    check(
+        npu3 is not None and npu3["pack_sizes"] == (8, 64, 32) and npu3["contract_afn"],
+        f"npu3 bf16: packed for AIE4's 8x32x64 MAC, contractions afn: {npu3}",
+    )
+    check(
+        not driver._matmul_transform_params(driver._detect_matmul(module()), "npu2")[
+            "contract_afn"
+        ],
+        "npu2: contractions keep their flags",
+    )
+    for what, info in (
+        ("f16", f16),
+        ("an epilogue", driver._detect_matmul(module(rest=RELU))),
+        ("a K tail", driver._detect_matmul(tail, k_tail=36)),
+    ):
+        check(
+            driver._matmul_transform_params(info, "npu3") is None,
+            f"npu3, {what}: no schedule",
+        )
 
 
 def check_generation(mt):
+    print("afn on the contractions:")
+    base = dict(l1_m=16, l1_n=128, l2_k=64, pack_sizes=(8, 64, 32))
+    annotate = 'transform.annotate %contracts_afn "fastmath" = %afn'
+    check(
+        annotate in mt.generate_matmul_transform(**base, contract_afn=True),
+        "contract_afn: annotated",
+    )
+    check(
+        "fastmath" not in mt.generate_matmul_transform(**base),
+        "by default: not",
+    )
     print("the K tail's schedule:")
     base = dict(l1_m=16, l1_n=16, l2_k=64, l1_k=8, k_loop=True)
     for k_tail, peel, what in (

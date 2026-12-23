@@ -49,6 +49,7 @@ def generate_matmul_transform(
     k_loop: bool = False,
     epilogue: bool = False,
     k_tail: Optional[int] = None,
+    contract_afn: bool = False,
 ) -> str:
     """Generate a matmul transform dialect MLIR script.
 
@@ -106,6 +107,10 @@ def generate_matmul_transform(
             pack size (by its packs). It accumulates onto the loop's result
             and is packed, tiled and mapped like the loop's contraction, with
             its own K tiling. Requires k_loop.
+        contract_afn: Mark the contractions `afn`, so that AIE4's matrix MAC,
+            whose summation order differs from the contraction's, may compute
+            them (mlir-aie uses it on AIE4 only for an `afn` float
+            contraction).
 
     Returns:
         Complete MLIR module string with transform.with_named_sequence.
@@ -456,6 +461,15 @@ def generate_matmul_transform(
         %innermost_for_updated_5 = transform.air.hoist_vector_transfer_pointers %innermost_for_updated_4 : (!transform.any_op) -> !transform.any_op
 """
 
+    # Last, as rewrites above may build the contractions again.
+    contract_fastmath = ""
+    if contract_afn:
+        contract_fastmath = """\
+        %contracts_afn = transform.structured.match ops{["vector.contract"]} in %arg1 : (!transform.any_op) -> !transform.any_op
+        %afn = transform.param.constant #arith.fastmath<afn> -> !transform.any_param
+        transform.annotate %contracts_afn "fastmath" = %afn : !transform.any_op, !transform.any_param
+"""
+
     phase_11_12 = f"""\
     //==========================================================================
     // PHASE 11: HOIST LOOP-INVARIANT VECTOR TRANSFERS
@@ -709,7 +723,7 @@ module attributes {{transform.with_named_sequence}} {{
         %func_fold_2 = transform.structured.match ops{{["func.func"]}} in %arg1 : (!transform.any_op) -> !transform.any_op
         %func_folded_2 = transform.air.fold_unit_extent_dims %func_fold_2 : (!transform.any_op) -> !transform.any_op
 
-    transform.yield
+{contract_fastmath}    transform.yield
   }}
 }}
 """

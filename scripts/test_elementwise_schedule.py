@@ -198,16 +198,19 @@ def check_generation(driver):
         s = driver._elementwise_transform([t] * 3, "npu3")
         check("@flatten_tile_forall_aie4" in s, f"npu3 {t}: the npu3 split")
         check(
-            "@vectorize_generics_at" not in s
-            and "@air_herd_mapping\n" in s
-            and "@air_herd_mapping_and_vectorize" not in s,
-            f"npu3 {t}: not vectorized",
+            "@vectorize_generics_at_32" in s and "@air_herd_mapping_and_vectorize" in s,
+            f"npu3 {t}: 32 lanes",
         )
+    s = driver._elementwise_transform(["f16"] * 3, "npu3")
+    check(
+        "@vectorize_generics_at" not in s and "@air_herd_mapping\n" in s,
+        "npu3 f16: scalar",
+    )
 
 
 # The herd an elementwise schedule makes, by target: its width, and whether its
 # body is vectorized.
-HERDS = {"npu1": (4, True), "npu2": (8, True), "npu3": (2, False)}
+HERDS = {"npu1": (4, True), "npu2": (8, True), "npu3": (2, True)}
 
 
 def check_applied(driver, target):
@@ -248,9 +251,11 @@ def check_applied(driver, target):
                 r"air\.herd @\w+\s+tile \([^)]*\) in \(%\w+=%c(\d+)", text
             )
             check(sizes == [str(width)], f"{t}: a herd of {width}: {sizes}")
+            # (npu3 keeps f16 scalar)
+            vec = vectorized and not (target == "npu3" and t == "f16")
             check(
-                ("vector.transfer_read" in text) == vectorized,
-                f"{t}: {'vectorized' if vectorized else 'scalar'}",
+                ("vector.transfer_read" in text) == vec,
+                f"{t}: {'vectorized' if vec else 'scalar'}",
             )
         except Exception as e:
             check(False, f"{t}: {type(e).__name__}: {str(e)[:200]}")
