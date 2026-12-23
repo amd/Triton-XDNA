@@ -289,6 +289,8 @@ def tutorial04_ir(which):
 
 
 def check_tutorial04(driver):
+    # (the tutorial's NPU: check_applied leaves the last target it tried)
+    driver.detect_npu_version = lambda *a, **k: "npu2"
     import air.ir
     from air.compiler.util import run_transform
     from air.ir import Module
@@ -298,7 +300,7 @@ def check_tutorial04(driver):
     check("padding_values=[0 : i32, 0.0 : f32, 0.0 : f32]" in s, "an i32 pads with 0")
     s = driver._elementwise_transform(["f32", "f32"], "npu2", vector=False)
     check(
-        "vectorize" not in s and "air.par_to_herd" in s,
+        "vectorize_generics" not in s and "include @air_herd_mapping\n" in s,
         "without a vector form: a herd, not vectorized",
     )
     for which, types, vector in (
