@@ -314,6 +314,10 @@ runs:
         python3 scripts/test_distribute_rows.py
         python3 scripts/test_f16_emulation.py
 
+        # The npu3 (AIE4) target: its selection, output format and runtime,
+        # and a vector add cross-compiled for it. No NPU.
+        python3 scripts/test_npu3.py
+
         # The host side of the NPU prefills, as Triton kernels on triton-cpu,
         # against numpy at Gemma4-E2B's shapes. No NPU, no weights.
         ( cd examples/llm_q4nx && python3 test_host_kernels.py )

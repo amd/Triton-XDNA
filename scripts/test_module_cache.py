@@ -109,6 +109,15 @@ def test_cache_key():
             "the same IR with other actual sizes does not reuse its module",
         )
 
+        # npu2 and npu3 both compile to an ELF.
+        npu_config.target = "npu3"
+        state, key_t = launch(a)
+        check(
+            state == "miss" and key_t != key_a,
+            "the same kernel for another target does not reuse its module",
+        )
+        npu_config.target = "npu2"
+
         npu_config.core_stack_size = npu_config.core_stack_size * 2
         state, key_s = launch(a)
         check(

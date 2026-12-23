@@ -194,15 +194,33 @@ def check_generation(driver):
         "@vectorize_generics_at_16" in s and s.count("bufferize_to_allocation %p") == 2,
         "npu1, a unary op: 16 lanes, two operands",
     )
+    for t in ("bf16", "f32"):
+        s = driver._elementwise_transform([t] * 3, "npu3")
+        check("@flatten_tile_forall_aie4" in s, f"npu3 {t}: the npu3 split")
+        check(
+            "@vectorize_generics_at" not in s
+            and "@air_herd_mapping\n" in s
+            and "@air_herd_mapping_and_vectorize" not in s,
+            f"npu3 {t}: not vectorized",
+        )
 
 
-def check_applied(driver):
+# The herd an elementwise schedule makes, by target: its width, and whether its
+# body is vectorized.
+HERDS = {"npu1": (4, True), "npu2": (8, True), "npu3": (2, False)}
+
+
+def check_applied(driver, target):
+    import re
+
     import air.ir
     import air.passmanager
     from air.compiler.util import run_transform
     from air.ir import Module
 
-    print("tutorial 01, boundary tiles normalized, through the schedule:")
+    width, vectorized = HERDS[target]
+    print(f"tutorial 01, boundary tiles normalized, through the {target} schedule:")
+    driver.detect_npu_version = lambda *a, **k: target
     for t in ("f32", "bf16", "f16"):
         r = driver.normalize_boundary(vadd(t).encode(), (97, 1, 1))
         if r is None:
@@ -226,9 +244,13 @@ def check_applied(driver):
             script = driver._get_transform_ir_string(elementwise_info=info)
             run_transform(Module.parse(script, context=ctx), m)
             text = str(m)
+            sizes = re.findall(
+                r"air\.herd @\w+\s+tile \([^)]*\) in \(%\w+=%c(\d+)", text
+            )
+            check(sizes == [str(width)], f"{t}: a herd of {width}: {sizes}")
             check(
-                "air.herd @" in text and "vector.transfer_read" in text,
-                f"{t}: a vectorized herd",
+                ("vector.transfer_read" in text) == vectorized,
+                f"{t}: {'vectorized' if vectorized else 'scalar'}",
             )
         except Exception as e:
             check(False, f"{t}: {type(e).__name__}: {str(e)[:200]}")
@@ -245,7 +267,8 @@ def main():
     driver.detect_npu_version = lambda *a, **k: "npu2"
     check_detection(driver)
     check_generation(driver)
-    check_applied(driver)
+    for target in HERDS:
+        check_applied(driver, target)
     if failures:
         print(f"{len(failures)} check(s) failed")
         return 1

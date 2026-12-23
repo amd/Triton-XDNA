@@ -1126,6 +1126,7 @@ def array_resources(npu_version):
 NPU_MODELS = {
     "npu1": ["npu1", "Phoenix"],
     "npu2": ["npu4", "Strix", "npu5", "Strix Halo", "npu6", "Krackan"],
+    "npu3": ["npu3", "npu9"],
 }
 
 # Device names reported by the HSA AIE agent (HSA_AGENT_INFO_NAME), which names
@@ -1270,8 +1271,8 @@ def _detect_npu_version_pyxrt() -> str:
         f"recognize (known: {dict(NPU_MODELS)}). Refusing to guess the NPU "
         "generation: compiling for the wrong one wedges the device until the "
         "driver timeout fires. Set AMD_TRITON_NPU_TARGET (or "
-        "npu_config.target) to 'npu1'/'npu2' to override, or add the name to "
-        "NPU_MODELS if it is supported."
+        f"npu_config.target) to one of {sorted(NPU_MODELS)} to override, or "
+        "add the name to NPU_MODELS if it is supported."
     )
 
 
@@ -1334,8 +1335,9 @@ def _detect_npu_version_hsa() -> str:
             f"backend does not recognize (known: {sorted(NPU_AGENT_NAMES)}). "
             "Refusing to guess the NPU generation: compiling for the wrong one "
             "wedges the device until the driver timeout fires. Set "
-            "AMD_TRITON_NPU_TARGET (or npu_config.target) to 'npu1'/'npu2' to "
-            "override, or add the name to NPU_AGENT_NAMES if it is supported."
+            f"AMD_TRITON_NPU_TARGET (or npu_config.target) to one of "
+            f"{sorted(NPU_MODELS)} to override, or add the name to "
+            "NPU_AGENT_NAMES if it is supported."
         )
     return version
 
@@ -1345,7 +1347,7 @@ def detect_npu_version(runtime=None):
 
     If ``npu_config.target`` is set (programmatically or via the
     ``AMD_TRITON_NPU_TARGET`` env var), use that value directly
-    (must be 'npu1' or 'npu2'). This enables cross-compilation
+    (a key of ``NPU_MODELS``). This enables cross-compilation
     without local NPU hardware.
 
     ``runtime`` is the caller's launch runtime ("xrt" or "hsa"), defaulting to
@@ -1429,8 +1431,8 @@ def _get_output_format(runtime=None):
 
     Checks ``npu_config.output_format`` first (which itself falls back to
     the ``AMD_TRITON_NPU_OUTPUT_FORMAT`` env var).
-    If not set, defaults to "elf" on npu2 and "xclbin" on npu1.
-    ELF format is only supported on npu2 (AIE2P) devices.
+    If not set, defaults to "xclbin" on npu1 and "elf" otherwise. npu1 (AIE2)
+    has no ELF flow and npu3 (AIE4) has nothing else.
 
     Under the HSA runtime, "pdi" is rejected: a raw ``aie.pdi`` has no
     ``AIE_PARTITION`` section, so the hsaco packer (which needs the PDI's
@@ -1442,6 +1444,8 @@ def _get_output_format(runtime=None):
     if runtime is None:
         runtime = npu_config.runtime
     npu_version = detect_npu_version(runtime)
+    if runtime == "hsa" and npu_version == "npu3":
+        raise RuntimeError("the HSA runtime does not support npu3 (AIE4) yet")
     configured_format = npu_config.output_format
     if configured_format is not None:
         if configured_format == "elf" and npu_version == "npu1":
@@ -1449,6 +1453,13 @@ def _get_output_format(runtime=None):
                 "ELF output format is not supported on npu1 (AIE2) devices. "
                 "Unset or change AMD_TRITON_NPU_OUTPUT_FORMAT, or set "
                 "npu_config.output_format to 'xclbin', 'pdi', or None."
+            )
+        if configured_format != "elf" and npu_version == "npu3":
+            raise RuntimeError(
+                f"output_format={configured_format!r} is not supported on npu3 "
+                "(AIE4) devices, which have only the ELF flow. Unset "
+                "AMD_TRITON_NPU_OUTPUT_FORMAT, or set npu_config.output_format "
+                "to 'elf' or None."
             )
         if configured_format == "pdi" and runtime == "hsa":
             raise RuntimeError(
@@ -1459,8 +1470,7 @@ def _get_output_format(runtime=None):
                 "set it to one of those explicitly."
             )
         return configured_format
-    # Auto-detect: ELF for npu2, xclbin for npu1.
-    return "elf" if npu_version == "npu2" else "xclbin"
+    return "xclbin" if npu_version == "npu1" else "elf"
 
 
 def _extract_elf_kernel_name(config_json_path):
@@ -1639,7 +1649,10 @@ def _matmul_transform_params(info, npu_version):
     # pack_sizes is ordered (M, N, K) while a MAC shape is written (M, K, N) --
     # the two coincide only when the shape is cubic, which is why npu2 does not
     # need to distinguish them.
-    if npu_version == "npu2":
+    if npu_version == "npu3":
+        # The schedule's packed vector.contract has no AIE4 lowering.
+        raise NotImplementedError("matmul is not supported on npu3 (AIE4) yet")
+    elif npu_version == "npu2":
         # AIE2P has an 8x8x8 MAC for both bf16 and i8.
         pack_m, pack_n, pack_k = 8, 8, _PACK_K
         cap_m, cap_n = 4, 4
@@ -2146,14 +2159,27 @@ def _elementwise_transform(types, npu_version):
         <{{memory_space = 2, bufferize_destination_only, emit_dealloc}}> : !transform.any_op"""
         for i in range(n)
     )
-    aie2p = npu_version != "npu1"
-    # bf16 runs 32 lanes on AIE2P; f32 (and f16, computed in f32) 16.
-    lanes = 32 if aie2p and set(types) == {"bf16"} else 16
+    # bf16 runs 32 lanes on AIE2P; f32 (and f16, computed in f32) 16. AIE4
+    # core code is left scalar, since its vector code does not lower yet.
+    if npu_version == "npu3":
+        flatten = "_aie4"
+        vectorize = ""
+        mapping = "air_herd_mapping"
+    else:
+        if npu_version == "npu2":
+            lanes = 32 if set(types) == {"bf16"} else 16
+            flatten = "_aie2p"
+        else:
+            lanes, flatten = 16, ""
+        vectorize = f"""
+    transform.include @vectorize_generics_at_{lanes} failures(propagate)
+        (%arg1) : (!transform.any_op) -> ()"""
+        mapping = "air_herd_mapping_and_vectorize"
     return f"""
 module attributes {{transform.with_named_sequence}} {{
   transform.named_sequence @__transform_main(
       %arg1: !transform.any_op {{transform.readonly}}) {{
-    transform.include @flatten_tile_forall{"_aie2p" if aie2p else ""} failures(propagate)
+    transform.include @flatten_tile_forall{flatten} failures(propagate)
         (%arg1) : (!transform.any_op) -> ()
     transform.include @canonicalize_with_cse failures(propagate)
         (%arg1) : (!transform.any_op) -> ()
@@ -2170,10 +2196,8 @@ module attributes {{transform.with_named_sequence}} {{
     transform.include @one_shot_bufferize failures(propagate)
         (%arg1) : (!transform.any_op) -> ()
     transform.include @post_bufferize_cleanup failures(propagate)
-        (%arg1) : (!transform.any_op) -> ()
-    transform.include @vectorize_generics_at_{lanes} failures(propagate)
-        (%arg1) : (!transform.any_op) -> ()
-    %vh = transform.include @air_herd_mapping_and_vectorize
+        (%arg1) : (!transform.any_op) -> (){vectorize}
+    %vh = transform.include @{mapping}
         failures(propagate) (%arg1) : (!transform.any_op) -> !transform.any_op
     transform.yield
   }}
@@ -5541,10 +5565,12 @@ def compile_module(
         # other ("function takes exactly N arguments"). And so is the stack
         # size, which changes the ELF but not the IR. And so are the matrix's
         # actual sizes and the tile sizes: shapes that differ only in their
-        # boundary tiles normalize to the same IR and grid.
+        # boundary tiles normalize to the same IR and grid. And so is the
+        # target, since two targets can share an output format.
+        npu_version = detect_npu_version(link_profile)
         input_key = hashlib.md5(
             asm_src + f"_{gridX}_{gridY}_{gridZ}_{kernel_name}"
-            f"_{autotune_time}_{output_format}_{link_profile}"
+            f"_{autotune_time}_{output_format}_{link_profile}_{npu_version}"
             f"_{effective_bf16}_{user_script or ''}"
             f"_{hashlib.md5(launcher_src.encode()).hexdigest()}"
             f"_{npu_config.core_stack_size}"
@@ -5584,7 +5610,6 @@ def compile_module(
         with open(Path(os.path.join(air_proj_path, "asm_air_output.mlir")), "w") as f:
             f.write(str(air_output))
 
-        npu_version = detect_npu_version(link_profile)
         key_data = (
             str(air_output)
             # This cache holds the compiled launcher, and the AIR IR above does

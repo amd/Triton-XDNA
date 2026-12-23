@@ -41,7 +41,7 @@ import os
 from dataclasses import MISSING
 from pathlib import Path
 
-_VALID_TARGETS = frozenset(("npu1", "npu2"))
+_VALID_TARGETS = frozenset(("npu1", "npu2", "npu3"))
 _VALID_RUNTIMES = frozenset(("xrt", "hsa"))
 
 
@@ -128,8 +128,8 @@ class _NPUConfig:
     def output_format(self):
         """Force the output format to ``"elf"``, ``"xclbin"``, or ``"pdi"``.
 
-        Set to ``None`` for auto-detection (ELF on npu2, xclbin on npu1).
-        ELF format is only supported on npu2 (AIE2P) devices. PDI format
+        Set to ``None`` for auto-detection (xclbin on npu1, ELF otherwise).
+        npu1 (AIE2) has no ELF flow and npu3 (AIE4) has nothing else. PDI format
         produces a raw ``aie.pdi`` plus an ``insts.bin`` sidecar for an
         alternative (non-XRT) runtime; it works on all NPU generations.
 
@@ -196,7 +196,7 @@ class _NPUConfig:
 
     @property
     def target(self):
-        """Force the NPU target to ``"npu1"`` or ``"npu2"``.
+        """Force the NPU target to ``"npu1"``, ``"npu2"`` or ``"npu3"``.
 
         When set, ``detect_npu_version()`` uses this value instead of
         querying hardware via xrt-smi.  This enables cross-compilation
