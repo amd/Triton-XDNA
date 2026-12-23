@@ -12,6 +12,7 @@ Runs on the air Python bindings; no NPU. Exits 77 when air is not installed.
 """
 
 import os
+import re
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -155,15 +156,30 @@ def check_detection(driver):
         ],
         "npu2: contractions keep their flags",
     )
-    for what, info in (
-        ("f16", f16),
-        ("an epilogue", driver._detect_matmul(module(rest=RELU))),
-        ("a K tail", driver._detect_matmul(tail, k_tail=36)),
-    ):
-        check(
-            driver._matmul_transform_params(info, "npu3") is None,
-            f"npu3, {what}: no schedule",
-        )
+    f16_npu3 = driver._matmul_transform_params(f16, "npu3")
+    check(
+        f16_npu3 is not None and f16_npu3["pack_sizes"] == (8, 64, 32),
+        "npu3 f16: the bf16 schedule",
+    )
+    f32 = driver._detect_matmul(module().replace("xbf16", "xf32"))
+    check(
+        driver._matmul_transform_params(f32, "npu3") is None,
+        "npu3 f32: no schedule",
+    )
+    k64 = driver._matmul_transform_params(driver._detect_matmul(module(k=64)), "npu3")
+    check(k64["l2_k"] == 32, f"npu3, K 64: two K tiles of 32: {k64['l2_k']}")
+    epi = driver._matmul_transform_params(
+        driver._detect_matmul(module(rest=RELU)), "npu3"
+    )
+    check(
+        epi is not None and epi["tail_lanes"] == 32, "npu3, an epilogue: 32-lane tail"
+    )
+    tall = dict(m=1024, k=64, n=256, in_elem="i8", out_elem="i32")
+    tall.update(k_loop=False, epilogue=False, k_tail=None)
+    check(
+        driver._matmul_transform_params(tall, "npu3") is None,
+        "npu3, a block whose core tiles overflow a core's memory: no schedule",
+    )
 
 
 def check_generation(mt):
@@ -178,6 +194,9 @@ def check_generation(mt):
         "fastmath" not in mt.generate_matmul_transform(**base),
         "by default: not",
     )
+    print("the epilogue tail on 64-wide packs:")
+    ep = mt.generate_matmul_transform(**base, epilogue=True, tail_lanes=32)
+    check("tile_sizes [1, 1, 1, 32]" in ep, "each op is half a packed row")
     print("the K tail's schedule:")
     base = dict(l1_m=16, l1_n=16, l2_k=64, l1_k=8, k_loop=True)
     for k_tail, peel, what in (
@@ -220,15 +239,19 @@ def check_on_tutorial(driver):
 
     import test_boundary as tb
 
+    # A packed tile allocated with no memory space is in L3, where a core
+    # cannot read it.
+    l3_tile = re.compile(r"memref\.alloc\(\)[^\n]*: memref<(\d+x){4}\w+>\n")
     print("tutorial 03's kernel, normalized, through the schedule:")
-    for shape in ((256, 256, 100), (256, 256, 78), (300, 200, 228), (256, 256, 1000)):
+    shapes = ((256, 256, 100), (256, 256, 78), (300, 200, 228), (256, 256, 1000))
+    for target, shape in [("npu2", s) for s in shapes] + [("npu3", s) for s in shapes]:
         r, _, _ = tb.run(*shape)
         if r is None:
             check(False, f"{shape}: normalized")
             continue
         src, _, _, _, k_tail = r
         info = driver._detect_matmul(src.decode(), k_tail=k_tail)
-        params = driver._matmul_transform_params(info, "npu2")
+        params = driver._matmul_transform_params(info, target)
         if params is None:
             check(False, f"{shape}: a schedule")
             continue
@@ -243,7 +266,11 @@ def check_on_tutorial(driver):
             script = driver._get_transform_ir_string(matmul_info=params)
             run_transform(Module.parse(script, context=ctx), m)
             herds = str(m).count("air.herd @")
-            check(herds > 0, f"{shape}, K tail {k_tail}: the schedule applies")
+            check(
+                herds > 0 and not l3_tile.search(str(m)),
+                f"{target} {shape}, K tail {k_tail}: the schedule applies, "
+                "packed tiles in L1",
+            )
         except Exception as e:
             check(False, f"{shape}: {type(e).__name__}: {str(e)[:200]}")
 

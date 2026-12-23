@@ -1124,6 +1124,15 @@ def array_resources(npu_version):
     return cores, mem_tiles * tm.get_mem_tile_size(), tm.columns()
 
 
+@functools.lru_cache(maxsize=None)
+def core_memory(npu_version):
+    """The bytes of a core's data memory on `npu_version`, from mlir-aie's
+    target model."""
+    from aie.dialects.aie import AIEDevice, get_target_model
+
+    return get_target_model(getattr(AIEDevice, npu_version)).get_local_memory_size()
+
+
 NPU_MODELS = {
     "npu1": ["npu1", "Phoenix"],
     "npu2": ["npu4", "Strix", "npu5", "Strix Halo", "npu6", "Krackan"],
@@ -1660,10 +1669,9 @@ def _matmul_transform_params(info, npu_version):
     # the two coincide only when the shape is cubic, which is why npu2 does not
     # need to distinguish them.
     if npu_version == "npu3":
-        # AIE4's matrix MAC is 8 x 32 x 64 for bf16 and 8 x 64 x 64 for i8,
-        # and takes no f32 or f16 operands. A K tail and an epilogue have no
-        # AIE4 schedule yet.
-        if in_elem not in ("bf16", "i8") or info.get("k_tail") or info.get("epilogue"):
+        # AIE4's matrix MAC is 8 x 32 x 64 for bf16 (f16 reaches it as bf16,
+        # as on npu2) and 8 x 64 x 64 for i8. f32 has no emulation on AIE4.
+        if in_elem == "f32":
             return None
         pack_m, pack_n = 8, 64
         pack_k = 64 if in_elem == "i8" else 32
@@ -1701,6 +1709,11 @@ def _matmul_transform_params(info, npu_version):
     # observed to miscompute padded boundary tiles under the
     # air-split-launch-for-padding path.
     l2k_cap = 2 * pack_k
+    # The L2 ping-pong fuses the A and B copy loops along K into the
+    # contraction's, so K needs two tiles at least. npu3's K packs are large
+    # enough for the cap to reach a whole K step (64).
+    if npu_version == "npu3" and k > pack_k:
+        l2k_cap = min(l2k_cap, k - pack_k)
     l2_k = pack_k
     for v in range(min(k, l2k_cap) - (min(k, l2k_cap) % pack_k), 0, -pack_k):
         if k % v == 0:
@@ -1716,6 +1729,16 @@ def _matmul_transform_params(info, npu_version):
     # block has the L1 shape of a loop step and can share its channel.
     if info.get("k_tail"):
         l1_k = pack_k
+
+    # An AIE4 core holds its A and B tiles twice (ping-pong), its accumulator
+    # and its stack. Only two rows of cores share M, so a tall block can need
+    # more than that; it has no npu3 schedule.
+    if npu_version == "npu3":
+        in_bytes, acc_bytes = (1, 4) if in_elem == "i8" else (2, 4)
+        step_k = l1_k or l2_k
+        tiles = 2 * (l1_m + l1_n) * step_k * in_bytes + l1_m * l1_n * acc_bytes
+        if tiles + _core_stack_size(npu_version) > core_memory(npu_version):
+            return None
 
     return {
         "l1_m": l1_m,
@@ -1733,6 +1756,7 @@ def _matmul_transform_params(info, npu_version):
         # of AIE4's matrix MAC, which mlir-aie uses only for an `afn`
         # contraction.
         "contract_afn": npu_version == "npu3" and in_elem != "i8",
+        "tail_lanes": 32 if npu_version == "npu3" else 16,
     }
 
 

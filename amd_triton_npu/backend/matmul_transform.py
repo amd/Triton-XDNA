@@ -50,6 +50,7 @@ def generate_matmul_transform(
     epilogue: bool = False,
     k_tail: Optional[int] = None,
     contract_afn: bool = False,
+    tail_lanes: int = 16,
 ) -> str:
     """Generate a matmul transform dialect MLIR script.
 
@@ -107,6 +108,7 @@ def generate_matmul_transform(
             pack size (by its packs). It accumulates onto the loop's result
             and is packed, tiled and mapped like the loop's contraction, with
             its own K tiling. Requires k_loop.
+        tail_lanes: Lanes of each vector op in the epilogue tail.
         contract_afn: Mark the contractions `afn`, so that AIE4's matrix MAC,
             whose summation order differs from the contraction's, may compute
             them (mlir-aie uses it on AIE4 only for an `afn` float
@@ -396,9 +398,14 @@ def generate_matmul_transform(
     # steps that take no parameters are in transform_library/epilogue.mlir.
     ep_prefuse = ep_dlp = ep_fuse = ep_vector_tiling = ep_herd_cast = ""
     if epilogue:
-        # Rows per vector op, so each op in the tail is 16 lanes wide.
-        ep_rows = 16 // pack_n
-        assert 1 <= ep_rows <= pack_m and 16 % pack_n == 0, (pack_m, pack_n)
+        # Each op in the tail is tail_lanes wide: whole packed rows, or part
+        # of one when a row is wider.
+        if pack_n <= tail_lanes:
+            ep_rows, ep_cols = tail_lanes // pack_n, 0
+            assert ep_rows <= pack_m and tail_lanes % pack_n == 0, (pack_m, pack_n)
+        else:
+            ep_rows, ep_cols = 1, tail_lanes
+            assert pack_n % tail_lanes == 0, (pack_n, tail_lanes)
         ep_prefuse = """
         transform.include @epilogue_fuse_tail failures(propagate) (%arg1)
           : (!transform.any_op) -> ()
@@ -421,19 +428,22 @@ def generate_matmul_transform(
         %ep_op = transform.structured.match ops{{["linalg.generic"]}} attributes{{epilogue_op}} in %arg1 : (!transform.any_op) -> !transform.any_op
         %ep_fused0, %ep_loop0 = transform.structured.fuse_into_containing_op %ep_op into %epilogue_forall : (!transform.any_op, !transform.any_op) -> (!transform.any_op, !transform.any_op)
         %ep_fused, %ep_loop = transform.structured.fuse_into_containing_op %ep_fused0 into %ep_rows_loop : (!transform.any_op, !transform.any_op) -> (!transform.any_op, !transform.any_op)
+        // (matched again after canonicalizing, as the L1 packs are)
+        transform.annotate %ep_fused "epilogue_l1_op" : !transform.any_op
         %ep_rows_unit = transform.air.normalize_loop_to_unit_step %ep_loop : (!transform.any_op) -> !transform.any_op
         %ep_norm_func = transform.structured.match ops{{["func.func"]}} in %arg1 : (!transform.any_op) -> !transform.any_op
         transform.apply_patterns to %ep_norm_func {{
             transform.apply_patterns.canonicalization
         }} : !transform.any_op
-        %ep_l1_buf, %ep_l1 = transform.structured.bufferize_to_allocation %ep_fused
+        %ep_l1_op = transform.structured.match ops{{["linalg.generic"]}} attributes{{epilogue_l1_op}} in %arg1 : (!transform.any_op) -> !transform.any_op
+        %ep_l1_buf, %ep_l1 = transform.structured.bufferize_to_allocation %ep_l1_op
             <{{memory_space = 2, bufferize_destination_only, emit_dealloc}}> : !transform.any_op
 """
         ep_vector_tiling = f"""\
         %ep_v = transform.structured.match ops{{["linalg.generic"]}} attributes{{epilogue_op}} in %arg1 : (!transform.any_op) -> !transform.any_op
-        %ep_v_tiled, %ep_v_loops:3 =
-          transform.structured.tile_using_for %ep_v tile_sizes [1, 1, {ep_rows}, 0]
-          : (!transform.any_op) -> (!transform.any_op, !transform.any_op, !transform.any_op, !transform.any_op)
+        %ep_v_tiled, %ep_v_loops:{4 if ep_cols else 3} =
+          transform.structured.tile_using_for %ep_v tile_sizes [1, 1, {ep_rows}, {ep_cols}]
+          : (!transform.any_op) -> ({", ".join(["!transform.any_op"] * (5 if ep_cols else 4))})
 """
         ep_herd_cast = """        transform.include @epilogue_vectorize failures(propagate) (%arg1)
           : (!transform.any_op) -> ()
@@ -600,6 +610,11 @@ module attributes {{transform.with_named_sequence}} {{
 
         %fused_lhs_l1_pack2, %6 = transform.structured.fuse_into_containing_op {lhs_pack} into %inner_forall : (!transform.any_op, !transform.any_op) -> (!transform.any_op, !transform.any_op)
         %fused_rhs_l1_pack2, %7 = transform.structured.fuse_into_containing_op {rhs_pack} into %inner_forall : (!transform.any_op, !transform.any_op) -> (!transform.any_op, !transform.any_op)
+        // Matched again below by these names: a herd of one core along M or
+        // N leaves the forall a unit dimension, and folding it rebuilds the
+        // forall, whose body the handles above then no longer follow.
+        transform.annotate %fused_lhs_l1_pack2 "l1_lhs_pack" : !transform.any_op
+        transform.annotate %fused_rhs_l1_pack2 "l1_rhs_pack" : !transform.any_op
 {tail_forall}
         %func_2 = transform.structured.match ops{{["func.func"]}} in %arg1 : (!transform.any_op) -> !transform.any_op
         transform.apply_patterns to %func_2 {{
@@ -608,15 +623,17 @@ module attributes {{transform.with_named_sequence}} {{
             transform.apply_patterns.canonicalization
         }} : !transform.any_op
         transform.apply_cse to %func_2 : !transform.any_op
+        %l1_lhs_pack = transform.structured.match ops{{["linalg.pack"]}} attributes{{l1_lhs_pack}} in %arg1 : (!transform.any_op) -> !transform.any_op
+        %l1_rhs_pack = transform.structured.match ops{{["linalg.pack"]}} attributes{{l1_rhs_pack}} in %arg1 : (!transform.any_op) -> !transform.any_op
 
     //==========================================================================
     // PHASE 6: PROMOTE INPUTS TO L1 AND TILE PROLOGUE/EPILOGUE
     //==========================================================================
 
         // Promote A and B to L1
-        %buffer_a, %new_a = transform.structured.bufferize_to_allocation %fused_lhs_l1_pack2
+        %buffer_a, %new_a = transform.structured.bufferize_to_allocation %l1_lhs_pack
           <{{memory_space = 2, bufferize_destination_only, emit_dealloc}}> : !transform.any_op
-        %buffer_b, %new_b = transform.structured.bufferize_to_allocation %fused_rhs_l1_pack2
+        %buffer_b, %new_b = transform.structured.bufferize_to_allocation %l1_rhs_pack
           <{{memory_space = 2, bufferize_destination_only, emit_dealloc}}> : !transform.any_op
 {tail_share}
 {tail_l1}
