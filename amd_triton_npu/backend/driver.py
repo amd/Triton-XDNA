@@ -1767,6 +1767,12 @@ def _get_transform_ir_string(matmul_info=None, elementwise_info=None, rows_info=
             pass
         return script
 
+    if elementwise_info is None and detect_npu_version() == "npu3":
+        raise NotImplementedError(
+            "on npu3 (AIE4) only a kernel made of one elementwise op is "
+            "scheduled; give others a transform script "
+            "(AIR_TRANSFORM_TILING_SCRIPT)"
+        )
     if elementwise_info is not None:
         return _inject_transform_library(_elementwise_transform(**elementwise_info))
     if rows_info is not None:
@@ -1836,7 +1842,17 @@ def _detect_elementwise(module):
     ).run(probe.operation)
     if not any(o.name == "linalg.elementwise" for o in _walk(probe.operation)):
         return None
-    return {"types": types, "npu_version": detect_npu_version()}
+    npu_version = detect_npu_version()
+    if npu_version == "npu3":
+        # The npu3 schedule leaves the core code scalar, and Peano selects no
+        # scalar math function for AIE4 but the absolute value.
+        math_ops = {o.name for o in _walk(op) if o.name.startswith("math.")}
+        math_ops.discard("math.absf")
+        if math_ops:
+            raise NotImplementedError(
+                f"{', '.join(sorted(math_ops))} is not supported on npu3 (AIE4) yet"
+            )
+    return {"types": types, "npu_version": npu_version}
 
 
 def _detect_rows(module):

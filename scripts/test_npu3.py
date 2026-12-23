@@ -2,8 +2,8 @@
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # SPDX-License-Identifier: MIT
 """Checks for the npu3 (AIE4) target: how it is selected, which output formats
-and runtimes it takes, and tutorial 01's vector add cross-compiled for it to an
-ELF with AMD_TRITON_NPU_COMPILE_ONLY.
+and runtimes it takes, tutorial 01's vector add cross-compiled for it to an
+ELF with AMD_TRITON_NPU_COMPILE_ONLY, and the kernels it refuses.
 
 Needs the compiler toolchain (mlir-air, mlir-aie, Peano) but no NPU. Exits 77
 when the backend is not installed.
@@ -79,8 +79,9 @@ def check_output_format(driver):
         npu_config.reset()
 
 
-# Tutorial 01's kernel, compiled for npu3 without dispatching it.
-VADD = textwrap.dedent("""
+# Kernels compiled for npu3 without dispatching them: tutorial 01's vector
+# add, an elementwise exp, and a row softmax as tutorial 02 writes it.
+KERNELS = textwrap.dedent("""
     import sys
     import torch
     import triton
@@ -96,50 +97,84 @@ VADD = textwrap.dedent("""
         y = tl.load(y_ptr + offsets, mask=mask)
         tl.store(output_ptr + offsets, x + y, mask=mask)
 
+    @triton.jit
+    def exp_kernel(x_ptr, output_ptr, n_elements, BLOCK_SIZE: tl.constexpr):
+        offsets = tl.program_id(axis=0) * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+        mask = offsets < n_elements
+        tl.store(output_ptr + offsets, tl.exp(tl.load(x_ptr + offsets, mask=mask)), mask=mask)
+
+    @triton.jit
+    def softmax_kernel(x_ptr, output_ptr, n_cols, BLOCK_SIZE: tl.constexpr):
+        row = tl.program_id(axis=0)
+        cols = tl.arange(0, BLOCK_SIZE)
+        mask = cols < n_cols
+        x = tl.load(x_ptr + row * n_cols + cols, mask=mask, other=-float("inf"))
+        e = tl.exp(x - tl.max(x, axis=0))
+        tl.store(output_ptr + row * n_cols + cols, e / tl.sum(e, axis=0), mask=mask)
+
     triton.runtime.driver.set_active(NPUDriver())
-    dtype = getattr(torch, sys.argv[1])
+    kind, dtype = sys.argv[1], getattr(torch, sys.argv[2])
     n = 4096
     x = torch.rand(n, dtype=dtype)
     y = torch.rand(n, dtype=dtype)
     out = torch.empty(n, dtype=dtype)
-    add_kernel[(triton.cdiv(n, 1024),)](x, y, out, n, BLOCK_SIZE=1024)
+    if kind == "add":
+        add_kernel[(triton.cdiv(n, 1024),)](x, y, out, n, BLOCK_SIZE=1024)
+    elif kind == "exp":
+        exp_kernel[(triton.cdiv(n, 1024),)](x, out, n, BLOCK_SIZE=1024)
+    else:
+        softmax_kernel[(4,)](x, out, 1024, BLOCK_SIZE=1024)
     """)
+
+
+def compile_npu3(kind, dtype):
+    """(return code, stderr, the aie.elf files) of compiling `kind` for npu3."""
+    with tempfile.TemporaryDirectory() as tmp:
+        src = os.path.join(tmp, "kernels.py")
+        with open(src, "w") as f:
+            f.write(KERNELS)
+        env = dict(
+            os.environ,
+            AMD_TRITON_NPU_TARGET="npu3",
+            AMD_TRITON_NPU_COMPILE_ONLY="1",
+            TRITON_CACHE_DIR=os.path.join(tmp, "cache"),
+        )
+        env.pop("AIR_TRANSFORM_TILING_SCRIPT", None)
+        r = subprocess.run(
+            [sys.executable, src, kind, dtype],
+            cwd=tmp,
+            env=env,
+            capture_output=True,
+            text=True,
+        )
+        heads = []
+        for d, _, files in os.walk(os.path.join(tmp, "cache")):
+            for name in files:
+                if name == "aie.elf":
+                    with open(os.path.join(d, name), "rb") as f:
+                        heads.append(f.read(4))
+        return r.returncode, r.stderr, heads
 
 
 def check_compile():
     print("tutorial 01 compiled for npu3:")
     for dtype in ("bfloat16", "float32"):
-        with tempfile.TemporaryDirectory() as tmp:
-            src = os.path.join(tmp, "vadd.py")
-            with open(src, "w") as f:
-                f.write(VADD)
-            env = dict(
-                os.environ,
-                AMD_TRITON_NPU_TARGET="npu3",
-                AMD_TRITON_NPU_COMPILE_ONLY="1",
-                TRITON_CACHE_DIR=os.path.join(tmp, "cache"),
-            )
-            env.pop("AIR_TRANSFORM_TILING_SCRIPT", None)
-            r = subprocess.run(
-                [sys.executable, src, dtype],
-                cwd=tmp,
-                env=env,
-                capture_output=True,
-                text=True,
-            )
-            elfs = [
-                os.path.join(d, f)
-                for d, _, files in os.walk(os.path.join(tmp, "cache"))
-                for f in files
-                if f == "aie.elf"
-            ]
-            check(r.returncode == 0 and len(elfs) == 1, f"{dtype}: one aie.elf")
-            if r.returncode != 0:
-                print(r.stderr[-3000:])
-            if elfs:
-                with open(elfs[0], "rb") as f:
-                    head = f.read(20)
-                check(head[:4] == b"\x7fELF", f"{dtype}: an ELF file")
+        rc, err, elfs = compile_npu3("add", dtype)
+        check(rc == 0 and elfs == [b"\x7fELF"], f"{dtype}: one aie.elf")
+        if rc != 0:
+            print(err[-3000:])
+    print("kernels npu3 does not take, refused before aircc runs:")
+    for kind, message in (
+        ("exp", "math.exp is not supported on npu3"),
+        ("softmax", "only a kernel made of one elementwise op is scheduled"),
+    ):
+        rc, err, elfs = compile_npu3(kind, "float32")
+        check(
+            rc != 0 and "NotImplementedError" in err and message in err and not elfs,
+            f"{kind}: {message}",
+        )
+        if message not in err:
+            print(err[-3000:])
 
 
 def main():

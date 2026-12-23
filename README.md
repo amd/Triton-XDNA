@@ -128,8 +128,9 @@ AIR_TRANSFORM_TILING_SCRIPT=transform_aie2.mlir python matmul_bf16_m64_n64_k64.p
 **Note:** The `transform_aie2.mlir` transform dialect IR is specifically designed for the AIE2 architecture. For AIE2P architecture, use `transform_aie2p.mlir` instead.
 
 **npu3 (AIE4):** a kernel made of one elementwise op compiles for npu3
-(`AMD_TRITON_NPU_TARGET=npu3`) to an ELF, with scalar core code. Matmul and
-the examples' transform scripts do not support npu3.
+(`AMD_TRITON_NPU_TARGET=npu3`) to an ELF, with scalar core code, unless it
+uses a math function such as `tl.exp`. Other kernels, and the examples'
+transform scripts, do not support npu3.
 
 ### Launch runtime: XRT (default) or HSA
 
