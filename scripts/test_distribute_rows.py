@@ -596,10 +596,16 @@ func.func @f(%n: index) -> f32 {
         some = gen({}, sig3, "k", written={2})
         every = gen({}, sig3, "k", written=None)
         check(
-            "overlap without being the same memory" not in some
-            and every.count("overlap without being the same memory") == 3,
-            f"{gen.__name__}: two arguments both copied back that overlap "
-            "without being the same memory are refused; one read is not",
+            "shadow" not in some and "changed2" in some,
+            f"{gen.__name__}: one argument copied back keeps no copy",
+        )
+        check(
+            all(f"shadow{i}.assign" in every for i in range(3))
+            and every.count("the kernel wrote both") == 3
+            and all(f"if (changed{i}" in every for i in range(3)),
+            f"{gen.__name__}: arguments copied back that may overlap keep a "
+            "copy; one the kernel left as it was is not copied back, and two "
+            "it wrote are refused",
         )
 
     if failures:

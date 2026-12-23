@@ -5354,24 +5354,63 @@ def _ttshared_to_air(
         return air_module
 
 
-def _overlap_check(ptrs, out_args):
-    """C++ that throws when two pointer arguments in `ptrs`, both copied
-    back (`out_args`), lie in memory that overlaps without being the same:
-    each has a buffer of its own, and copying one back would bring its
-    stale copy of the other's elements over the other's results. (One not
-    copied back is read from its own buffer, as it was at the launch.)"""
-    checks = []
-    for a, b in itertools.combinations(ptrs, 2):
-        if a not in out_args or b not in out_args:
-            continue
-        checks.append(
-            f"if ((const char*)arg{a} < (const char*)arg{b} + size{b} && "
-            f"(const char*)arg{b} < (const char*)arg{a} + size{a} && "
-            f"!((const void*)arg{a} == (const void*)arg{b} && size{a} == size{b})) "
-            f'throw std::runtime_error("arguments {a} and {b} overlap without '
-            f'being the same memory, which the NPU launcher cannot stage");'
+def _overlaps(a, b):
+    """C++ condition: pointer arguments `a` and `b` lie in memory that
+    overlaps without being the same (same address and size)."""
+    return (
+        f"((const char*)arg{a} < (const char*)arg{b} + size{b} && "
+        f"(const char*)arg{b} < (const char*)arg{a} + size{a} && "
+        f"!((const void*)arg{a} == (const void*)arg{b} && size{a} == size{b}))"
+    )
+
+
+def _overlap_shadows(ptrs, out_args):
+    """C++, before the arguments are staged, that keeps a copy of each
+    argument copied back (`out_args`) whose memory overlaps another's
+    without being the same. Each has a buffer of its own, so copying back
+    one the kernel did not change would bring its stale copy of the other's
+    elements over the other's results: `_overlap_changed` tells them apart."""
+    outs = [i for i in ptrs if i in out_args]
+    if len(outs) < 2:
+        return ""
+    code = [f"std::vector<char> shadow{i};" for i in outs]
+    for a, b in itertools.combinations(outs, 2):
+        code.append(
+            f"if ({_overlaps(a, b)}) {{ "
+            + " ".join(
+                f"if (shadow{k}.empty()) shadow{k}.assign((const char*)arg{k}, "
+                f"(const char*)arg{k} + size{k});"
+                for k in (a, b)
+            )
+            + " }"
         )
-    return " ".join(checks)
+    return " ".join(code)
+
+
+def _overlap_changed(ptrs, out_args):
+    """C++, after the results are in the buffers `buf<i>` and before they
+    are copied back, that sets `changed<i>` for each argument copied back:
+    false for one `_overlap_shadows` kept a copy of whose buffer still
+    holds it (the kernel left it as it was, so it is not copied back). Two
+    overlapping arguments the kernel both changed cannot both be copied
+    back, and throw."""
+    outs = [i for i in ptrs if i in out_args]
+    if len(outs) < 2:
+        return " ".join(f"bool changed{i} = true;" for i in outs)
+    code = [
+        f"bool changed{i} = shadow{i}.empty() || "
+        f"memcmp(buf{i}, shadow{i}.data(), size{i}) != 0;"
+        for i in outs
+    ]
+    for a, b in itertools.combinations(outs, 2):
+        code.append(
+            f"if (!shadow{a}.empty() && !shadow{b}.empty() && changed{a} && "
+            f"changed{b} && {_overlaps(a, b)}) "
+            f'throw std::runtime_error("arguments {a} and {b} overlap without '
+            f"being the same memory and the kernel wrote both, which the NPU "
+            f'launcher cannot stage");'
+        )
+    return " ".join(code)
 
 
 def _alias_chain(ptrs, i, assign):
@@ -5542,7 +5581,7 @@ static void _launch(std::string &err, int gridX, int gridY, int gridZ, {', '.joi
     auto bo_instr = xrt::bo(device, instr_v.size() * sizeof(int),
                             XCL_BO_FLAGS_CACHEABLE, kernel.group_id(1));
 
-    {_overlap_check(ptrs, out_args)}
+    {_overlap_shadows(ptrs, out_args)}
     {' '.join(f'xrt::bo bo_{i}; ' + _alias_chain(ptrs, i, lambda j, i=i: f'bo_{i} = bo_{j};') + f'bo_{i} = xrt::bo(device, size{i}, XRT_BO_FLAGS_HOST_ONLY, kernel.group_id({i+3}));' for i in ptrs)}
 
     if (verbosity >= 1)
@@ -5569,7 +5608,9 @@ static void _launch(std::string &err, int gridX, int gridY, int gridZ, {', '.joi
 
     if (verbosity >= 1)
         std::cout << "Copying results." << std::endl;
-    {' '.join(f'bo_{i}.sync(XCL_BO_SYNC_BO_FROM_DEVICE); memcpy(arg{i}, buf{i}, size{i});' for i in out_args)}
+    {' '.join(f'bo_{i}.sync(XCL_BO_SYNC_BO_FROM_DEVICE);' for i in out_args)}
+    {_overlap_changed(ptrs, out_args)}
+    {' '.join(f'if (changed{i}) memcpy(arg{i}, buf{i}, size{i});' for i in out_args)}
 
     if (verbosity >= 1)
         std::cout << "Launch finished." << std::endl;
@@ -5980,7 +6021,7 @@ static void _launch(std::string &err, int gridX, int gridY, int gridZ, {', '.joi
   }}
   if (gridX*gridY*gridZ > 0) {{
     try {{
-    {_overlap_check([j for j, _ in ptr_args], out_args)}
+    {_overlap_shadows([j for j, _ in ptr_args], out_args)}
 
     int verbosity = {1 if npu_config.debug else 0};
     std::unique_lock<std::mutex> lock(session_mutex());
@@ -6053,7 +6094,8 @@ static void _launch(std::string &err, int gridX, int gridY, int gridZ, {', '.joi
         std::cout << "Copying results." << std::endl;
     {' '.join(f'p{i}->sync(XCL_BO_SYNC_BO_FROM_DEVICE);' for i in out_args)}
     run_lock.unlock();
-    {' '.join(f'if (buf{i} != arg{i}) tritonNpuStagingCopy(arg{i}, buf{i}, size{i});' for i in out_args)}
+    {_overlap_changed([j for j, _ in ptr_args], out_args)}
+    {' '.join(f'if (changed{i} && buf{i} != arg{i}) tritonNpuStagingCopy(arg{i}, buf{i}, size{i});' for i in out_args)}
 
     if (verbosity >= 1)
         std::cout << "Launch finished." << std::endl;
