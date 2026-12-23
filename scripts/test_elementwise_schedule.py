@@ -5,12 +5,18 @@
 (amd_triton_npu/backend/driver.py): what `_detect_elementwise` accepts, the
 schedule `_elementwise_transform` writes for each element type and target,
 and that schedule run through the transform interpreter on tutorial 01's
-kernel (vector add, masked), its boundary tiles normalized.
+kernel (vector add, masked), its boundary tiles normalized, and on tutorial
+04's kernels: dropout (a mask, then a select, fused into one op) vectorized,
+and seeded dropout (Philox's 32-bit multiplies, which the cores' vector unit
+has no form of) on the cores' scalar unit.
 
 Runs on the air Python bindings; no NPU. Exits 77 when air is not installed.
 """
 
+import os
 import sys
+
+os.environ.setdefault("AMD_TRITON_NPU_TARGET", "npu2")
 
 failures = []
 
@@ -256,6 +262,82 @@ def check_applied(driver, target):
             check(False, f"{t}: {type(e).__name__}: {str(e)[:200]}")
 
 
+def tutorial04_ir(which):
+    """Tutorial 04's `_dropout` or `_seeded_dropout` in triton-shared's IR,
+    specialized as a launch over 98432 elements with p 0.5 (seed 123)."""
+    import importlib
+
+    import torch
+    from triton.backends.amd_triton_npu import driver
+
+    here = os.path.dirname(os.path.abspath(__file__))
+    sys.path.insert(0, os.path.join(here, "..", "examples", "tutorials"))
+    tut = importlib.import_module("04-low-memory-dropout")
+    n = 98432
+    x = torch.zeros(n)
+    grid = ((n + 1023) // 1024, 1, 1)
+    if which == "dropout":
+        keep = torch.zeros(n, dtype=torch.int32)
+        k = tut._dropout.warmup(x, keep, x, n, 0.5, BLOCK_SIZE=1024, grid=grid)
+        values = {3: n, 4: 0.5}
+    else:
+        k = tut._seeded_dropout.warmup(x, x, n, 0.5, 123, BLOCK_SIZE=1024, grid=grid)
+        values = {2: n, 3: 0.5, 4: 123}
+    src = k.asm["ttsharedir"]
+    src = src if isinstance(src, bytes) else src.encode()
+    return driver.specialize_kernel(src, values, grid), grid
+
+
+def check_tutorial04(driver):
+    import air.ir
+    from air.compiler.util import run_transform
+    from air.ir import Module
+
+    print("tutorial 04, its steps fused into one op, through the schedule:")
+    s = driver._elementwise_transform(["i32", "f32", "f32"], "npu2")
+    check("padding_values=[0 : i32, 0.0 : f32, 0.0 : f32]" in s, "an i32 pads with 0")
+    s = driver._elementwise_transform(["f32", "f32"], "npu2", vector=False)
+    check(
+        "vectorize" not in s and "air.par_to_herd" in s,
+        "without a vector form: a herd, not vectorized",
+    )
+    for which, types, vector in (
+        ("dropout", ["i32", "f32", "f32"], True),
+        ("seeded dropout", ["f32", "f32"], False),
+    ):
+        try:
+            src, grid = tutorial04_ir(which)
+            r = driver.normalize_boundary(src, grid)
+            # The last block is partial; seeded dropout fills its tile from
+            # the seed, which is no element of the tile.
+            check(r is not None, f"{which}: the partial last block is normalized")
+            if r is not None:
+                src = r[0]
+            ctx = air.ir.Context()
+            m = air_input(src.decode(), ctx)
+            driver._fuse_elementwise_chain(m)
+            info = driver._detect_elementwise(m)
+            check(
+                info is not None
+                and info["types"] == types
+                and info.get("vector", True) == vector,
+                f"{which}: one op of {types}, "
+                f"{'vectorized' if vector else 'scalar'}: {info}",
+            )
+            if info is None:
+                continue
+            script = driver._get_transform_ir_string(elementwise_info=info)
+            run_transform(Module.parse(script, context=ctx), m)
+            text = str(m)
+            vectors = "vector.transfer_read" in text
+            check(
+                "air.herd @" in text and vectors == vector,
+                f"{which}: a herd, {'' if vector else 'not '}vectorized",
+            )
+        except Exception as e:
+            check(False, f"{which}: {type(e).__name__}: {str(e)[:300]}")
+
+
 def main():
     try:
         import air.ir  # noqa: F401
@@ -269,6 +351,7 @@ def main():
     check_generation(driver)
     for target in HERDS:
         check_applied(driver, target)
+    check_tutorial04(driver)
     if failures:
         print(f"{len(failures)} check(s) failed")
         return 1
