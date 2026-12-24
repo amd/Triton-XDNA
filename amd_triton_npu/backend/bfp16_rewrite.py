@@ -863,10 +863,30 @@ def _convert_scalar(o, x, kind):
     return a.BitcastOp(BF16Type.get(), b).result
 
 
+def _convert_bits(o, bits, kind):
+    """The bits of `bits` (the bits of the source, i32 for f32, i16 for f16)
+    converted as `kind` (see _convert_scalar): i16 for f16 and bf16, i32 for
+    f32."""
+    a = o.a
+    if kind == "f32>f16":
+        return a.TruncIOp(o.i16, _f32_bits_to_f16_bits(o, bits)).result
+    h = a.ExtUIOp(o.i32, bits).result
+    if kind == "f16>f32":
+        return _f16_bits_to_f32_bits(o, h)
+    return a.TruncIOp(o.i16, _f16_bits_to_bf16_bits(o, h)).result
+
+
 def _convert_elementwise(op, kind):
     """Replace `op` (a truncf / extf) by the conversion of each element."""
-    from air.ir import InsertionPoint, VectorType
-    from air.dialects import vector
+    from air.ir import (
+        IndexType,
+        InsertionPoint,
+        IntegerAttr,
+        IntegerType,
+        MemRefType,
+        VectorType,
+    )
+    from air.dialects import arith, memref, scf, vector
 
     x, res = op.operands[0], op.results[0]
     with InsertionPoint(op), op.location:
@@ -879,12 +899,39 @@ def _convert_elementwise(op, kind):
             for d in t.shape:
                 n *= d
             flat = vector.ShapeCastOp(VectorType.get([n], t.element_type), x).result
-            elems = [
-                _convert_scalar(o, vector.ExtractOp(flat, [], [i]).result, kind)
-                for i in range(n)
-            ]
             dst = _elem(res.type)
-            out = vector.FromElementsOp(VectorType.get([n], dst), elems).result
+            # One element per iteration of a loop rather than each in turn:
+            # the conversion is some sixty scalar ops, which a vector's worth
+            # of copies makes too large for a core's program memory.
+            # The loop moves the elements' bits as integers, through a
+            # buffer: the core compiler mishandles elements taken out of or
+            # put into a vector at a variable position.
+            src_bits = o.i32 if kind == "f32>f16" else o.i16
+            dst_bits = o.i32 if kind == "f16>f32" else o.i16
+            bits = vector.BitCastOp(VectorType.get([n], src_bits), flat).result
+            idx = IndexType.get()
+
+            def c(v):
+                return arith.ConstantOp(idx, IntegerAttr.get(idx, v)).result
+
+            # (in the core's memory, where the herd's buffers are)
+            l1 = IntegerAttr.get(IntegerType.get_signless(32), 2)
+            src_buf = memref.AllocOp(
+                MemRefType.get([n], src_bits, memory_space=l1), [], []
+            ).result
+            dst_buf = memref.AllocOp(
+                MemRefType.get([n], dst_bits, memory_space=l1), [], []
+            ).result
+            zero = c(0)
+            vector.StoreOp(bits, src_buf, [zero])
+            loop = scf.ForOp(zero, c(n), c(1))
+            with InsertionPoint(loop.body):
+                lane = loop.induction_variable
+                e = memref.LoadOp(src_buf, [lane]).result
+                memref.StoreOp(_convert_bits(o, e, kind), dst_buf, [lane])
+                scf.YieldOp([])
+            out = vector.LoadOp(VectorType.get([n], dst_bits), dst_buf, [zero]).result
+            out = vector.BitCastOp(VectorType.get([n], dst), out).result
             out = vector.ShapeCastOp(res.type, out).result
     res.replace_all_uses_with(out)
     op.erase()

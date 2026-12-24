@@ -5,12 +5,14 @@
 (`specialize` in amd_triton_npu/backend/codegen.py).
 
 The NPU module is compiled for one launch, and its host-memory transfers,
-runtime sequence and loops are static. The driver compiles in, as constants,
-the integer arguments that reach an operand that must be static, and only
-those: an argument used in the cores' arithmetic alone stays an argument, so a
-kernel called with many values of it is not compiled again for each. A size
-or a condition that is still computed is evaluated over every program of the
-grid and every loop iteration, and becomes a constant when it takes one value.
+runtime sequence and loops are static. `kernel_static_params` finds the
+integer arguments that reach an operand that must be static. The driver
+compiles those in as constants, and also every other scalar argument the
+kernel uses (`_used_scalar`): the launchers pass the kernel only its buffers,
+so a scalar used only in the cores' arithmetic (an epsilon, a scale) has no
+other way to the cores. A size or a condition that is still computed is
+evaluated over every program of the grid and every loop iteration, and
+becomes a constant when it takes one value.
 
 Runs on IR fixtures with the air Python bindings; no NPU. Exits 77 when air
 is not installed.
@@ -328,6 +330,16 @@ def main():
         "func.func @k(%arg0: memref<*xf32>, %arg1: i32" in out,
         "the function keeps its signature (the launcher still passes them)",
     )
+
+    print("scalar arguments the kernel uses (compiled in at launch):")
+    from triton.backends.amd_triton_npu import driver
+
+    used = [k for k in range(7) if driver._used_scalar(ARGS.encode(), k)]
+    check(
+        4 in used and 6 in used,
+        f"those used only in the cores' arithmetic, a float and an integer: {used}",
+    )
+    check(not driver._used_scalar(ARGS.encode(), 99), "a position past the arguments")
 
     print("sizes over the grid:")
     src = UNIFORM.encode()
