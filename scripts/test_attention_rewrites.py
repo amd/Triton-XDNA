@@ -10,7 +10,10 @@ the cores (amd_triton_npu/backend/driver.py), each on a small fixture:
 - truncf(extf(x)) of a bf16 x is x, the extension kept while used elsewhere;
 - a buffer only filled (and deallocated) is erased, one also read is kept;
 - packs of one tensor into one layout in one block become one; another
-  layout, or another block, keeps its own;
+  layout, or another block (an if's two branches), keeps its own;
+- an unpack whose buffer is only copied to the host becomes one copy of the
+  packed buffer; not when the buffer is also written otherwise, or the
+  unpack drops a partial tile's padding;
 - a core loop reading two or more blocks from the host's memory each trip
   (K and V) asks for the host's feeds in program order; one reading one
   block, or reading from L2, does not.
@@ -158,6 +161,63 @@ check(
     out.split("scf.if")[1].count("linalg.pack") == 1,
     "a pack in another block keeps its own",
 )
+
+IF_PACKS = """
+func.func @f(%q: tensor<64x64xbf16>, %c: i1) -> tensor<8x16x8x4xbf16> {
+  %r = scf.if %c -> tensor<8x16x8x4xbf16> {
+    %e = tensor.empty() : tensor<8x16x8x4xbf16>
+    %p = linalg.pack %q inner_dims_pos = [0, 1] inner_tiles = [8, 4]
+        into %e : tensor<64x64xbf16> -> tensor<8x16x8x4xbf16>
+    scf.yield %p : tensor<8x16x8x4xbf16>
+  } else {
+    %e = tensor.empty() : tensor<8x16x8x4xbf16>
+    %p = linalg.pack %q inner_dims_pos = [0, 1] inner_tiles = [8, 4]
+        into %e : tensor<64x64xbf16> -> tensor<8x16x8x4xbf16>
+    scf.yield %p : tensor<8x16x8x4xbf16>
+  }
+  return %r : tensor<8x16x8x4xbf16>
+}
+"""
+
+out = rewritten(drv._merge_alike_packs, IF_PACKS)
+check(
+    out.count("linalg.pack") == 2, "packs in an if's two branches each keep their own"
+)
+
+UNPACK = """
+func.func @f(%p: memref<ROWSx1x8x8xf32, 2>, %h: memref<NxMxf32>, %x: memref<NxMxf32>) {
+  %d = memref.alloc() : memref<NxMxf32, 2>
+  linalg.unpack %p inner_dims_pos = [0, 1] inner_tiles = [8, 8]
+      into %d : memref<ROWSx1x8x8xf32, 2> -> memref<NxMxf32, 2>
+  memref.copy %d, %h : memref<NxMxf32, 2> to memref<NxMxf32>
+  EXTRA
+  memref.dealloc %d : memref<NxMxf32, 2>
+  return
+}
+"""
+
+
+def unpack_ir(rows, n, extra=""):
+    return (
+        UNPACK.replace("EXTRA", extra)
+        .replace("ROWS", str(rows))
+        .replace("NxM", f"{n}x8")
+    )
+
+
+print("unpack into a copy's destination:")
+out = rewritten(drv._unpack_into_copy_destination, unpack_ir(2, 16))
+check(
+    "linalg.unpack" not in out and "memref.reinterpret_cast" in out,
+    "whole tiles: one copy of the packed buffer, the host viewed in its order",
+)
+out = rewritten(
+    drv._unpack_into_copy_destination,
+    unpack_ir(2, 16, "memref.copy %x, %d : memref<16x8xf32> to memref<16x8xf32, 2>"),
+)
+check("linalg.unpack" in out, "a buffer also copied into: kept")
+out = rewritten(drv._unpack_into_copy_destination, unpack_ir(2, 10))
+check("linalg.unpack" in out, "a partial tile (10 rows of 8): kept")
 
 HERD = """
 func.func @f(%k: memref<128x64xbf16>, %v: memref<128x64xbf16>,

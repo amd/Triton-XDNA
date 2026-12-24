@@ -2648,14 +2648,11 @@ def _unpack_into_copy_destination(module):
             continue
         users = [x.owner for x in dest.uses]
         copies = [o for o in users if o.name == "memref.copy" and o.operands[0] == dest]
-        others = [
-            o
-            for o in users
-            if o != u and o.name not in ("memref.copy", "memref.dealloc")
-        ]
-        if len(copies) != 1 or others or not _right_after(u, copies[0]):
+        if len(copies) != 1 or not _right_after(u, copies[0]):
             continue
         copy = copies[0]
+        if any(o not in (u, copy) and o.name != "memref.dealloc" for o in users):
+            continue
         target = copy.operands[1]
         tt = MemRefType(target.type)
         if tt.shape != MemRefType(dest.type).shape:
@@ -2671,6 +2668,10 @@ def _unpack_into_copy_destination(module):
         inner = [int(d) for d in u.attributes["inner_dims_pos"]]
         tiles = [int(t) for t in u.attributes["static_inner_tiles"]]
         tile_of = dict(zip(inner, tiles))
+        # (whole tiles only: an unpack drops a partial tile's padding, which
+        # the packed buffer's copy would write past the destination)
+        if any(tt.shape[d] % t for d, t in tile_of.items()):
+            continue
         src_t = MemRefType(u.operands[0].type)
         sizes, view_strides = list(src_t.shape), []
         for d in outer_perm:
@@ -3031,7 +3032,7 @@ def _merge_alike_packs(module):
                 if k.operands[0] == p.operands[0]
                 and k.results[0].type == p.results[0].type
                 and _pack_layout(k) == _pack_layout(p)
-                and k.parent == p.parent
+                and k.operation.block == p.operation.block
             ),
             None,
         )
@@ -7724,7 +7725,7 @@ def compile_module(
             f"_{autotune_time}_{output_format}_{link_profile}_{npu_version}"
             f"_{effective_bf16}_{user_script or ''}"
             f"_{hashlib.md5(launcher_src.encode()).hexdigest()}"
-            f"_{npu_config.core_stack_size}"
+            f"_{npu_config.core_stack_size}_{npu_config.core_stack_size_is_set}"
             f"_{launch_sizes}_{launch_tiles}".encode()
         ).hexdigest()
 
@@ -7786,6 +7787,8 @@ def compile_module(
             # Passed to aircc after the IR above is fixed, so it does not show
             # in the IR: without it a changed stack size reuses the old ELF.
             + f"_stack_{npu_config.core_stack_size}"
+            # (a default one may grow to what aiecc measures; a set one not)
+            + f"_{npu_config.core_stack_size_is_set}"
             # Which build of the shared HSA runtime this launcher links. That
             # directory is content-addressed, so naming it here rebuilds the
             # launcher whenever the runtime changes -- and a launcher must not

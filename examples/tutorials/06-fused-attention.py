@@ -446,9 +446,9 @@ def run(H, N_CTX, HEAD_DIM, BLOCK_M, BLOCK_N, causal):
     bad = 0
     for h in range(H):
         om, e = attention_reference(q[0, h], k[0, h], v[0, h], sm_scale, causal)
-        bad += int(
-            ((o[0, h].float() - om).abs() > 4 * 2.0**-8 * om.abs() + 2 * e).sum()
-        )
+        # (a NaN or inf is outside any bound: written as "not within")
+        within = (o[0, h].float() - om).abs() <= 4 * 2.0**-8 * om.abs() + 2 * e
+        bad += int((~within).sum())
     return bad
 
 
