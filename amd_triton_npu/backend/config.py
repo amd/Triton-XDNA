@@ -368,7 +368,8 @@ class _NPUConfig:
     def core_stack_size(self) -> int:
         """AIE core stack size in bytes, passed to aircc as ``--stack-size``.
 
-        Raise it when aircc reports ``stack_size = N is insufficient``.
+        Left unset, a kernel whose cores need more is compiled again with
+        the stack aiecc measures they need.
         """
         if self._core_stack_size is not MISSING:
             return self._core_stack_size
@@ -377,6 +378,12 @@ class _NPUConfig:
     @core_stack_size.setter
     def core_stack_size(self, value: int):
         self._core_stack_size = int(value)
+
+    @property
+    def core_stack_size_is_set(self) -> bool:
+        """Whether ``core_stack_size`` was set rather than left at its
+        default; a default one grows to what aiecc measures a core needs."""
+        return self._core_stack_size is not MISSING
 
     # ---- utilities ----
 

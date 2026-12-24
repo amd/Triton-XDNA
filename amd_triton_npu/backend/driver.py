@@ -672,20 +672,30 @@ def _check_rocr_binding(rocr: _RocrInstall) -> None:
     )
 
 
-def _run_compile(cmd, env=None):
+def _run_compile(cmd, env=None, quiet_failure=False):
     """Run a compiler/build subprocess, echoing its output to stderr on failure.
 
     Honors ``npu_config.debug`` (streams output live). On a non-zero exit,
     writes the captured combined stdout/stderr to our stderr and raises
     ``subprocess.CalledProcessError``. Shared by the aircc, launcher, and
     HSA-runtime-lib builds.
+
+    With ``quiet_failure`` the output is captured in debug mode too and left
+    to the caller on a failure (``CalledProcessError.output``), for a failure
+    the caller may recover from.
     """
-    if npu_config.debug:
+    if npu_config.debug and not quiet_failure:
         subprocess.check_call(cmd, env=env)
         return
     result = subprocess.run(
         cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=env
     )
+    if npu_config.debug and result.stdout:
+        sys.stderr.write(result.stdout.decode("utf-8", errors="replace"))
+    if result.returncode != 0 and quiet_failure:
+        raise subprocess.CalledProcessError(
+            result.returncode, cmd, output=result.stdout
+        )
     if result.returncode != 0:
         if result.stdout:
             stderr_buf = getattr(sys.stderr, "buffer", None)
@@ -7059,6 +7069,13 @@ PyMODINIT_FUNC PyInit___npu_dispatch(void) {{
 """
 
 
+#: aiecc's report of a core whose stack_size is less than it measures the core
+#: needs (one line a core)
+_STACK_NEEDED = re.compile(
+    rb"stack_size = \d+ is insufficient: this core needs (\d+) bytes"
+)
+
+
 def _aircc_compile(
     air_mlir_path,
     output_format,
@@ -7068,6 +7085,7 @@ def _aircc_compile(
     stack_size=2048,
     extra_args=None,
     runtime_loop_tiling_sizes=(4, 4),
+    fit_stack=False,
 ):
     """Run aircc on an AIR-dialect MLIR file to produce an NPU binary.
 
@@ -7082,6 +7100,8 @@ def _aircc_compile(
         npu_version: target device string ("npu1"/"npu2") for ``--device``.
         air_proj_path: directory aircc writes artifacts into.
         stack_size: AIE core stack size in bytes.
+        fit_stack: if a core needs more stack than ``stack_size`` (aiecc
+            measures it), compile again with what it needs.
         extra_args: further aircc flags, appended verbatim.
         runtime_loop_tiling_sizes: shim-DMA BD tiling factors. Defaults to
             (4, 4) for the compiler path; pass () to leave aircc's own default
@@ -7223,7 +7243,22 @@ def _aircc_compile(
     # decode's shared-L2 fan-in deadlocks on a counting lock.
     for arg in extra_args or ():
         aircc_cmd.insert(-1, arg)
-    _run_compile(aircc_cmd)
+    if not fit_stack:
+        _run_compile(aircc_cmd)
+    else:
+        try:
+            _run_compile(aircc_cmd, quiet_failure=True)
+        except subprocess.CalledProcessError as e:
+            # aiecc measures each core's stack: compile again with the most
+            # any core needs, once.
+            needed = [int(n) for n in _STACK_NEEDED.findall(e.output or b"")]
+            if not needed or max(needed) <= stack_size:
+                if e.output and not npu_config.debug:
+                    sys.stderr.write(e.output.decode("utf-8", errors="replace"))
+                raise
+            logger.debug("Core stack %d -> %d bytes", stack_size, max(needed))
+            aircc_cmd[aircc_cmd.index("--stack-size") + 1] = str(max(needed))
+            _run_compile(aircc_cmd)
 
     if output_format == "elf":
         # Extract kernel name from ELF config.json. aircc writes
@@ -7894,6 +7929,7 @@ def compile_module(
                     bf16_emulation=effective_bf16
                     or _BF16_EMULATION in air_output.operation.attributes,
                     stack_size=npu_config.core_stack_size,
+                    fit_stack=not npu_config.core_stack_size_is_set,
                     # A peeled K tail's transfers share the loop's channels
                     # and buffers, after the loop's; so do a streamed row's
                     # passes.
