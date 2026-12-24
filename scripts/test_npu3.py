@@ -142,6 +142,19 @@ def check_compile():
                 check(head[:4] == b"\x7fELF", f"{dtype}: an ELF file")
 
 
+def check_stack_size(driver):
+    print("core stack size:")
+    from triton.backends.amd_triton_npu.config import npu_config
+
+    try:
+        check(driver._core_stack_size("npu3") == 8192, "npu3, unset: 8192")
+        check(driver._core_stack_size("npu2") == 2048, "npu2, unset: 2048")
+        npu_config.core_stack_size = 4096
+        check(driver._core_stack_size("npu3") == 4096, "npu3, set: kept")
+    finally:
+        npu_config.reset()
+
+
 def main():
     try:
         from triton.backends.amd_triton_npu import config, driver
@@ -150,6 +163,7 @@ def main():
         return 77
     check_target(config)
     check_output_format(driver)
+    check_stack_size(driver)
     check_compile()
     if failures:
         print(f"{len(failures)} check(s) failed")

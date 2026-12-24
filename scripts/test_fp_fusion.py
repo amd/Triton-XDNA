@@ -85,11 +85,38 @@ def flags_kept():
     T.check(_allow_fp_contraction(text) == want, "flags an op has are kept")
 
 
+def approximate_math():
+    """On npu3 the functions AIE4 only approximates are marked `afn`; other
+    ops, and flags an op has, stay."""
+    from triton.backends.amd_triton_npu.compiler import _allow_approximate_math
+
+    text = (
+        "%0 = math.exp %a : tensor<32xf32>\n"
+        "%1 = math.exp2 %0 fastmath<contract> : tensor<32xf32>\n"
+        "%2 = math.tanh %1 : bf16 loc(#loc3)\n"
+        "%3 = math.erf %2 : f32\n"
+        "%4 = math.rsqrt %3 : f32\n"
+        "%5 = math.sqrt %4 : f32\n"
+        "%6 = arith.mulf %5, %5 : f32\n"
+    )
+    want = (
+        "%0 = math.exp %a fastmath<afn> : tensor<32xf32>\n"
+        "%1 = math.exp2 %0 fastmath<afn,contract> : tensor<32xf32>\n"
+        "%2 = math.tanh %1 fastmath<afn> : bf16 loc(#loc3)\n"
+        "%3 = math.erf %2 fastmath<afn> : f32\n"
+        "%4 = math.rsqrt %3 fastmath<afn> : f32\n"
+        "%5 = math.sqrt %4 : f32\n"
+        "%6 = arith.mulf %5, %5 : f32\n"
+    )
+    T.check(_allow_approximate_math(text) == want, "exp, exp2, tanh, erf, rsqrt")
+
+
 def main():
     from triton.backends.amd_triton_npu.config import config_context
     from triton.backends.amd_triton_npu.driver_scope import driver_scope
 
     flags_kept()
+    approximate_math()
 
     os.environ.setdefault("AMD_TRITON_NPU_TARGET", "npu2")
     x, w, y, z = (torch.zeros(DP, dtype=torch.bfloat16) for _ in range(4))

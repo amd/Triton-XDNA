@@ -368,7 +368,8 @@ class _NPUConfig:
     def core_stack_size(self) -> int:
         """AIE core stack size in bytes, passed to aircc as ``--stack-size``.
 
-        Raise it when aircc reports ``stack_size = N is insufficient``.
+        Raise it when aircc reports ``stack_size = N is insufficient``. Unset,
+        it is 2048, except on npu3, where it is 8192.
         """
         if self._core_stack_size is not MISSING:
             return self._core_stack_size

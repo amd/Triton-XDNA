@@ -93,21 +93,37 @@ def _ttir_to_ttsharedir(mod):
 
 # `%r = arith.mulf %a, %b [fastmath<flags>] : type`, as printed.
 _FP_OP = re.compile(r"(arith\.(?:mulf|addf|subf) [^:\n]*?)(?: fastmath<([a-z,]+)>)? :")
+# The same for the functions AIE4 computes only approximately.
+_AIE4_MATH_OP = re.compile(
+    r"(math\.(?:exp|exp2|tanh|erf|rsqrt) [^:\n]*?)(?: fastmath<([a-z,]+)>)? :"
+)
 
 
-def _allow_fp_contraction(ttsharedir: str) -> str:
-    """`ttsharedir` with its float multiplies, adds and subtracts marked
-    `contract` (`enable_fp_fusion`): the AIE lowering may then fuse a multiply
-    into the add that takes it.
+def _add_fastmath(ttsharedir: str, op: re.Pattern, flag: str) -> str:
+    """`ttsharedir` with the ops `op` matches given fastmath `flag`.
 
     Done on the text: the module may hold triton-shared's types and
     attributes (tptr), which only triton-shared's tools can parse."""
 
     def mark(m):
-        flags = set((m.group(2) or "").split(",")) - {"", "none"} | {"contract"}
+        flags = set((m.group(2) or "").split(",")) - {"", "none"} | {flag}
         return f"{m.group(1)} fastmath<{','.join(sorted(flags))}> :"
 
-    return _FP_OP.sub(mark, ttsharedir)
+    return op.sub(mark, ttsharedir)
+
+
+def _allow_fp_contraction(ttsharedir: str) -> str:
+    """`ttsharedir` with its float multiplies, adds and subtracts marked
+    `contract` (`enable_fp_fusion`): the AIE lowering may then fuse a multiply
+    into the add that takes it."""
+    return _add_fastmath(ttsharedir, _FP_OP, "contract")
+
+
+def _allow_approximate_math(ttsharedir: str) -> str:
+    """`ttsharedir` with exp, exp2, tanh, erf and rsqrt marked `afn`. AIE4
+    has no exact lowering of them, only its approximate instructions, which
+    mlir-aie uses for an `afn` op."""
+    return _add_fastmath(ttsharedir, _AIE4_MATH_OP, "afn")
 
 
 def _optimize_ttsharedir(ttsharedir: str, metadata):
@@ -277,6 +293,8 @@ class NPUBackend(BaseBackend):
             text = _ttir_to_ttsharedir(src)
             if options.enable_fp_fusion:
                 text = _allow_fp_contraction(text)
+            if self.target.arch == "npu3":
+                text = _allow_approximate_math(text)
             return _optimize_ttsharedir(text, metadata)
 
         def lower(src, metadata):

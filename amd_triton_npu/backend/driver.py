@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: MIT
 
 import collections
+import dataclasses
 import itertools
 import math
 import functools
@@ -1124,6 +1125,15 @@ def array_resources(npu_version):
     return cores, mem_tiles * tm.get_mem_tile_size(), tm.columns()
 
 
+@functools.lru_cache(maxsize=None)
+def core_memory(npu_version):
+    """The bytes of a core's data memory on `npu_version`, from mlir-aie's
+    target model."""
+    from aie.dialects.aie import AIEDevice, get_target_model
+
+    return get_target_model(getattr(AIEDevice, npu_version)).get_local_memory_size()
+
+
 NPU_MODELS = {
     "npu1": ["npu1", "Phoenix"],
     "npu2": ["npu4", "Strix", "npu5", "Strix Halo", "npu6", "Krackan"],
@@ -1341,6 +1351,15 @@ def _detect_npu_version_hsa() -> str:
             "NPU_AGENT_NAMES if it is supported."
         )
     return version
+
+
+def _core_stack_size(npu_version):
+    """The core stack size for `npu_version`: ``npu_config.core_stack_size``
+    when set, else a default for the target. AIE4 spills 1024-bit registers,
+    and its matmul cores need more than the 2 KB that suffices elsewhere."""
+    if npu_version == "npu3" and npu_config._core_stack_size is dataclasses.MISSING:
+        return 8192
+    return npu_config.core_stack_size
 
 
 def detect_npu_version(runtime=None):
@@ -1651,8 +1670,13 @@ def _matmul_transform_params(info, npu_version):
     # the two coincide only when the shape is cubic, which is why npu2 does not
     # need to distinguish them.
     if npu_version == "npu3":
-        # The schedule's packed vector.contract has no AIE4 lowering.
-        raise NotImplementedError("matmul is not supported on npu3 (AIE4) yet")
+        # AIE4's matrix MAC is 8 x 32 x 64 for bf16 (f16 reaches it as bf16,
+        # as on npu2) and 8 x 64 x 64 for i8. f32 has no emulation on AIE4.
+        if in_elem == "f32":
+            return None
+        pack_m, pack_n = 8, 64
+        pack_k = 64 if in_elem == "i8" else 32
+        cap_m, cap_n = 2, 4
     elif npu_version == "npu2":
         # AIE2P has an 8x8x8 MAC for both bf16 and i8.
         pack_m, pack_n, pack_k = 8, 8, _PACK_K
@@ -1686,6 +1710,11 @@ def _matmul_transform_params(info, npu_version):
     # observed to miscompute padded boundary tiles under the
     # air-split-launch-for-padding path.
     l2k_cap = 2 * pack_k
+    # The L2 ping-pong fuses the A and B copy loops along K into the
+    # contraction's, so K needs two tiles at least. npu3's K packs are large
+    # enough for the cap to reach a whole K step (64).
+    if npu_version == "npu3" and k > pack_k:
+        l2k_cap = min(l2k_cap, k - pack_k)
     l2_k = pack_k
     for v in range(min(k, l2k_cap) - (min(k, l2k_cap) % pack_k), 0, -pack_k):
         if k % v == 0:
@@ -1702,6 +1731,16 @@ def _matmul_transform_params(info, npu_version):
     if info.get("k_tail"):
         l1_k = pack_k
 
+    # An AIE4 core holds its A and B tiles twice (ping-pong), its accumulator
+    # and its stack. Only two rows of cores share M, so a tall block can need
+    # more than that; it has no npu3 schedule.
+    if npu_version == "npu3":
+        in_bytes, acc_bytes = (1, 4) if in_elem == "i8" else (2, 4)
+        step_k = l1_k or l2_k
+        tiles = 2 * (l1_m + l1_n) * step_k * in_bytes + l1_m * l1_n * acc_bytes
+        if tiles + _core_stack_size(npu_version) > core_memory(npu_version):
+            return None
+
     return {
         "l1_m": l1_m,
         "l1_n": l1_n,
@@ -1714,6 +1753,11 @@ def _matmul_transform_params(info, npu_version):
         "k_loop": info.get("k_loop", False),
         "epilogue": info.get("epilogue", False),
         "k_tail": info.get("k_tail"),
+        # tl.dot fixes no summation order, so a float dot may take the order
+        # of AIE4's matrix MAC, which mlir-aie uses only for an `afn`
+        # contraction.
+        "contract_afn": npu_version == "npu3" and in_elem != "i8",
+        "tail_lanes": 32 if npu_version == "npu3" else 16,
     }
 
 
@@ -1991,6 +2035,8 @@ def _exact_f32_max(module):
 
 def _row_lanes(types, npu_version):
     """The vector width of the row schedule for element types `types`."""
+    if npu_version == "npu3" and "f16" not in types:
+        return 32
     return 32 if set(types) == {"bf16"} and npu_version != "npu1" else 16
 
 
@@ -2642,18 +2688,21 @@ def _elementwise_transform(types, npu_version):
         <{{memory_space = 2, bufferize_destination_only, emit_dealloc}}> : !transform.any_op"""
         for i in range(n)
     )
-    # bf16 runs 32 lanes on AIE2P; f32 (and f16, computed in f32) 16. AIE4
-    # core code is left scalar, since its vector code does not lower yet.
+    # bf16 runs 32 lanes on AIE2P; f32 (and f16, computed in f32) 16. AIE4's
+    # float vectors are 32 lanes of either type. Its f16 stays scalar: it is
+    # converted lane by lane in integer ops either way, so vectorizing gains
+    # nothing and only unrolls the core 32-fold.
+    vectorize = ""
+    mapping = "air_herd_mapping"
     if npu_version == "npu3":
+        lanes = None if "f16" in types else 32
         flatten = "_aie4"
-        vectorize = ""
-        mapping = "air_herd_mapping"
+    elif npu_version == "npu2":
+        lanes = 32 if set(types) == {"bf16"} else 16
+        flatten = "_aie2p"
     else:
-        if npu_version == "npu2":
-            lanes = 32 if set(types) == {"bf16"} else 16
-            flatten = "_aie2p"
-        else:
-            lanes, flatten = 16, ""
+        lanes, flatten = 16, ""
+    if lanes:
         vectorize = f"""
     transform.include @vectorize_generics_at_{lanes} failures(propagate)
         (%arg1) : (!transform.any_op) -> ()"""
@@ -6749,7 +6798,7 @@ def compile_module(
             f"_{autotune_time}_{output_format}_{link_profile}_{npu_version}"
             f"_{effective_bf16}_{user_script or ''}"
             f"_{hashlib.md5(launcher_src.encode()).hexdigest()}"
-            f"_{npu_config.core_stack_size}"
+            f"_{_core_stack_size(npu_version)}"
             f"_{launch_sizes}_{launch_tiles}".encode()
         ).hexdigest()
 
@@ -6810,7 +6859,7 @@ def compile_module(
             + f"_bf16emu_{effective_bf16}"
             # Passed to aircc after the IR above is fixed, so it does not show
             # in the IR: without it a changed stack size reuses the old ELF.
-            + f"_stack_{npu_config.core_stack_size}"
+            + f"_stack_{_core_stack_size(npu_version)}"
             # Which build of the shared HSA runtime this launcher links. That
             # directory is content-addressed, so naming it here rebuilds the
             # launcher whenever the runtime changes -- and a launcher must not
@@ -6952,7 +7001,7 @@ def compile_module(
                     npu_version,
                     air_proj_path,
                     bf16_emulation=effective_bf16,
-                    stack_size=npu_config.core_stack_size,
+                    stack_size=_core_stack_size(npu_version),
                     # A peeled K tail's transfers share the loop's channels
                     # and buffers, after the loop's; so do a streamed row's
                     # passes.
