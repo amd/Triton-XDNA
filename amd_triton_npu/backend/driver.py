@@ -1795,17 +1795,52 @@ def _get_transform_ir_string(matmul_info=None, elementwise_info=None, rows_info=
         """
 
 
+#: integer multiplies the cores' vector unit has no form of at 32 bits (it
+#: multiplies 16-bit and narrower integers)
+_NO_VECTOR_FORM = ("arith.muli", "arith.mului_extended", "arith.mulsi_extended")
+
+
+def _no_vector_form(op):
+    """Whether `op` (one of _NO_VECTOR_FORM) multiplies integers wider than
+    16 bits."""
+    t = op.operands[0].type
+    return isinstance(t, IntegerType) and IntegerType(t).width > 16
+
+
+def _fuse_elementwise_chain(module):
+    """Fuse `module`'s elementwise linalg ops into one another (upstream
+    linalg-fuse-elementwise-ops, which also folds fills of constants into
+    their consumers) when that leaves one linalg op: a kernel that computes
+    an elementwise result in several steps (a mask, then a select) is then
+    the one elementwise op the elementwise schedule takes."""
+    probe = Module.parse(str(module), context=module.context)
+    pipeline = "builtin.module(func.func(linalg-fuse-elementwise-ops,canonicalize,cse))"
+    air.passmanager.PassManager.parse(pipeline, context=module.context).run(
+        probe.operation
+    )
+    ops = [
+        o
+        for o in _walk(probe.operation)
+        if o.name.startswith("linalg.") and o.name not in _LINALG_BODY_OPS
+    ]
+    if len(ops) == 1:
+        air.passmanager.PassManager.parse(pipeline, context=module.context).run(
+            module.operation
+        )
+
+
 def _detect_elementwise(module):
     """The schedule parameters of a kernel whose only linalg op is one
     elementwise generic, or None: {"types": the element types of its
     operands, "npu_version"}. The generic must read and write tensors of one
     shape through identity maps (what the schedule flattens and splits), and
     be an elementwise op: one upstream's linalg-specialize-generic-ops makes a
-    linalg.elementwise of."""
+    linalg.elementwise of, or, when its body has several steps (a fused
+    chain), scalar arithmetic on the elements and their indices only."""
     ops = [
         o
         for o in _walk(module.operation)
-        if o.name.startswith("linalg.") and o.name != "linalg.yield"
+        if o.name.startswith("linalg.") and o.name not in _LINALG_BODY_OPS
     ]
     if len(ops) != 1 or ops[0].name != "linalg.generic":
         return None
@@ -1828,8 +1863,26 @@ def _detect_elementwise(module):
     if len({tuple(t.shape) for t in tensors}) != 1:
         return None
     types = [str(t.element_type) for t in tensors]
-    if not set(types) <= {"f32", "bf16", "f16"}:
+    if not set(types) <= {"f32", "bf16", "f16", "i32"} or not set(types) - {"i32"}:
         return None
+    body = [o.operation for o in op.regions[0].blocks[0].operations]
+    if len(body) > 2:
+        # Several steps fused into one op (see _fuse_elementwise_chain):
+        # elementwise when each is scalar arithmetic on the elements (and
+        # their indices).
+        if any(
+            not o.name.startswith(("arith.", "math.")) and o.name != "linalg.index"
+            for o in body[:-1]
+        ) or any(
+            not isinstance(r.type, (IntegerType, FloatType, IndexType))
+            for o in body[:-1]
+            for r in o.results
+        ):
+            return None
+        info = {"types": types, "npu_version": detect_npu_version()}
+        if any(o.name in _NO_VECTOR_FORM and _no_vector_form(o) for o in body):
+            info["vector"] = False
+        return info
     probe = Module.parse(str(module), context=module.context)
     air.passmanager.PassManager.parse(
         "builtin.module(func.func(linalg-specialize-generic-ops))",
@@ -2626,13 +2679,15 @@ def _write_carried_in_place(module):
                 break
 
 
-def _elementwise_transform(types, npu_version):
+def _elementwise_transform(types, npu_version, vector=True):
     """The schedule of one elementwise generic with operands of element types
     `types` (inputs, then the output): the op flattened and split over the
     array's columns, each core's part padded into its memory, then
-    vectorized. f16 arithmetic has been rewritten to f32 by then."""
+    vectorized, or with `vector` False left to the core's scalar unit (an op
+    the vector unit has no form of, as a 32-bit integer multiply). f16
+    arithmetic has been rewritten to f32 by then."""
     n = len(types)
-    pads = ", ".join(f"0.0 : {t}" for t in types)
+    pads = ", ".join(f"{'0' if t.startswith('i') else '0.0'} : {t}" for t in types)
     dims = ", ".join(str(i) for i in range(n))
     promote = "".join(
         f"""
@@ -2643,17 +2698,19 @@ def _elementwise_transform(types, npu_version):
         for i in range(n)
     )
     # bf16 runs 32 lanes on AIE2P; f32 (and f16, computed in f32) 16. AIE4
-    # core code is left scalar, since its vector code does not lower yet.
+    # core code is left scalar, since its vector code does not lower yet; so
+    # is an op the vector unit has no form of (`vector` False).
     if npu_version == "npu3":
         flatten = "_aie4"
+    elif npu_version == "npu2":
+        lanes = 32 if set(types) == {"bf16"} else 16
+        flatten = "_aie2p"
+    else:
+        lanes, flatten = 16, ""
+    if npu_version == "npu3" or not vector:
         vectorize = ""
         mapping = "air_herd_mapping"
     else:
-        if npu_version == "npu2":
-            lanes = 32 if set(types) == {"bf16"} else 16
-            flatten = "_aie2p"
-        else:
-            lanes, flatten = 16, ""
         vectorize = f"""
     transform.include @vectorize_generics_at_{lanes} failures(propagate)
         (%arg1) : (!transform.any_op) -> ()"""
@@ -3005,6 +3062,30 @@ def _is_identity_elementwise(op):
     )
 
 
+def _scalar_of_arguments(v):
+    """Whether `v` is computed by scalar arith ops from constants and the
+    kernel's scalar arguments only (no element of a tensor or buffer)."""
+    seen = set()
+    todo = [v]
+    while todo:
+        x = todo.pop()
+        if x in seen:
+            continue
+        seen.add(x)
+        o = _owner(x)
+        if o is None:
+            # a block argument: the kernel's (a scalar), not a loop's
+            if x.owner.owner.operation.name != "func.func":
+                return False
+            continue
+        if not o.name.startswith("arith.") or any(
+            isinstance(y.type, ShapedType) for y in o.operands
+        ):
+            return False
+        todo.extend(o.operands)
+    return True
+
+
 def _tiles(tile):
     """The tile buffers the stored output tile `tile` is computed from: {alloc
     op: dims}, where dims gives, for each dim of the buffer, the dim of the
@@ -3029,11 +3110,11 @@ def _tiles(tile):
             continue
         name = o.name
         if name == "linalg.fill":
-            # A fill of a computed value (a reduction of the tile, as a
-            # softmax's max) depends on every element it is computed from.
-            if _owner(o.operands[0]) is None or _owner(o.operands[0]).name != (
-                "arith.constant"
-            ):
+            # A fill of a value computed from elements (a reduction of the
+            # tile, as a softmax's max) depends on every element it is
+            # computed from; one of scalar arithmetic on constants and
+            # scalar arguments (a seed) depends on none.
+            if not _scalar_of_arguments(o.operands[0]):
                 raise _Decline("a fill of a computed value")
             continue
         if name in ("tensor.empty", "arith.constant"):
@@ -5210,6 +5291,8 @@ def _ttshared_to_air(
         if matmul_info is None and not npu_config.transform_tiling_script:
             rows_info = _detect_rows(air_module)
             tiles_info = None if rows_info else _detect_tiles(air_module)
+            if not (rows_info or tiles_info):
+                _fuse_elementwise_chain(air_module)
             elementwise_info = (
                 None if rows_info or tiles_info else _detect_elementwise(air_module)
             )
