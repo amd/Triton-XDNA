@@ -2578,36 +2578,66 @@ module attributes {{transform.with_named_sequence}} {{
     %vfolded = transform.air.fold_unit_extent_dims %vfold
         : (!transform.any_op) -> !transform.any_op""")
         _fold_cast_round_trips(module)
-        if any(
-            o.name in _SCALAR_MATH and isinstance(o.results[0].type, VectorType)
-            for o in _walk(module.operation)
-        ):
-            # A log, which the vector unit has no form of, as a polynomial
-            # in f32 vector arithmetic (its exponent taken from the bits as
-            # integers), expanded after the casts above so that its ops stay
-            # f32: aircc's bf16 emulation then runs its multiplies on bf16
-            # inputs and keeps its sums in f32, rather than the scalar unit,
-            # which has no float arithmetic, calling a library function for
-            # each operation.
-            run("""
-    %lf = transform.structured.match ops{["func.func"]} in %arg1
-        : (!transform.any_op) -> !transform.any_op
-    transform.apply_patterns to %lf {
-      transform.apply_patterns.math.polynomial_approximation
-    } : !transform.any_op""")
-            # (its fused multiply-adds as vector.fma, the form bf16 emulation
-            # takes: bf16 inputs, an f32 accumulator; math.fma's is the same
-            # operation, which the cores have no f32 form of)
-            from air.dialects import vector
+        _expand_vector_math(module)
 
-            for f in [o for o in _walk(module.operation) if o.name == "math.fma"]:
-                if not isinstance(f.results[0].type, VectorType):
-                    continue
-                with InsertionPoint(f), Location.unknown(ctx):
-                    v = vector.FMAOp(*f.operands).result
-                f.results[0].replace_all_uses_with(v)
-                f.erase()
-            module.operation.attributes[_BF16_EMULATION] = UnitAttr.get(ctx)
+
+#: math the vector unit has no form of (its transcendentals are exp2 and
+#: tanh) that MLIR expands as polynomials in f32 vector arithmetic
+_POLYNOMIAL_MATH = (
+    "math.log",
+    "math.log2",
+    "math.log1p",
+    "math.asin",
+    "math.acos",
+    "math.atan",
+    "math.atan2",
+    "math.cbrt",
+    "math.erfc",
+    "math.expm1",
+)
+
+
+def _expand_vector_math(module):
+    """Expand `module`'s vector math of _POLYNOMIAL_MATH (a log, an asin) as
+    polynomials in f32 vector arithmetic, and mark the module for aircc's bf16
+    emulation, which runs their multiplies on bf16 inputs and keeps their sums
+    in f32. Left as it is, such an op reaches the backend, which has no form of
+    it (G_FASIN), or (scalarized) the core's scalar unit, which has no float
+    arithmetic and calls a library function for each operation. Run after the
+    casts of the bf16-only ops, so that the expansion's ops stay f32."""
+    if not any(
+        o.name in _POLYNOMIAL_MATH and isinstance(o.results[0].type, VectorType)
+        for o in _walk(module.operation)
+    ):
+        return
+    ctx = module.context
+    script = """
+module attributes {transform.with_named_sequence} {
+  transform.named_sequence @__transform_main(
+      %arg1: !transform.any_op {transform.readonly}) {
+    %f = transform.structured.match ops{["func.func"]} in %arg1
+        : (!transform.any_op) -> !transform.any_op
+    transform.apply_patterns to %f {
+      transform.apply_patterns.math.polynomial_approximation
+    } : !transform.any_op
+    transform.yield
+  }
+}
+"""
+    run_transform(Module.parse(script, context=ctx), module)
+    # (its fused multiply-adds as vector.fma, the form bf16 emulation takes:
+    # bf16 inputs, an f32 accumulator; math.fma's is the same operation, which
+    # the cores have no f32 form of)
+    from air.dialects import vector
+
+    for f in [o for o in _walk(module.operation) if o.name == "math.fma"]:
+        if not isinstance(f.results[0].type, VectorType):
+            continue
+        with InsertionPoint(f), Location.unknown(ctx):
+            v = vector.FMAOp(*f.operands).result
+        f.results[0].replace_all_uses_with(v)
+        f.erase()
+    module.operation.attributes[_BF16_EMULATION] = UnitAttr.get(ctx)
 
 
 def _fold_cast_round_trips(module):
@@ -2755,7 +2785,6 @@ def _loop_sizes(g):
 #: are vectorized first
 _VEC_CONTRACT = "npu.vec_contract"
 _VEC_FIRST = "npu.vec_first"
-#: marks an op of _SCALAR_MATH run on the scalar unit
 #: marks a module whose f32 vector arithmetic runs on bf16 inputs (aircc
 #: --bf16-emulation)
 _BF16_EMULATION = "npu.bf16_emulation"
@@ -6151,6 +6180,7 @@ def _ttshared_to_air(
             )
             transform_ir = Module.parse(transform_ir_string, context=air_context)
             run_transform(transform_ir, air_module)
+            _expand_vector_math(air_module)
         if rows_info or tiles_info:
             _exact_f32_max(air_module)
         if rows_info and "valid" in rows_info:
