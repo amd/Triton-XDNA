@@ -290,6 +290,16 @@ runs:
         # that several keys share once. No NPU.
         python3 scripts/test_module_cache.py
 
+        # A kernel whose cores need more stack than the default is compiled
+        # again with what aiecc measures; a stack size that was set is kept.
+        # aircc stubbed; no NPU.
+        python3 scripts/test_stack_fit.py
+
+        # The rewrites tutorial 06's attention takes: a broadcast divisor's
+        # reciprocal, cast round trips, write-only buffers, alike packs, and
+        # host feeds kept in program order. Fixtures; no NPU.
+        python3 scripts/test_attention_rewrites.py
+
         # The TTIR loop-invariant code motion: what leaves a loop and what
         # stays. No NPU.
         python3 scripts/test_npu_licm.py

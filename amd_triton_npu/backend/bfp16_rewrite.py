@@ -1025,6 +1025,16 @@ def _herd_arg(herd, n):
     return body.arguments[2 * seg[1] + (n - first_kernel)]
 
 
+def _in_herd(op):
+    """Whether `op` is nested in an air.herd."""
+    p = op.parent
+    while p is not None:
+        if p.name == "air.herd":
+            return True
+        p = p.parent
+    return False
+
+
 def _contract_tiles(module):
     """f16 L1 allocations read only into contractions, in every herd they are
     passed to: [(alloc result, [(herd block argument, tile)])]."""
@@ -1042,6 +1052,13 @@ def _contract_tiles(module):
                 and _memory_space(t) == 2
             ):
                 alloc, herds, ok = op.results[0], [], True
+                if _in_herd(op):
+                    # allocated in the herd it is used in (a tile program's
+                    # buffers): the tile is the allocation itself
+                    tile = _contract_tile(alloc)
+                    if tile is not None:
+                        out.append((alloc, [(alloc, tile)]))
+                    return
                 for use in alloc.uses:
                     uo = use.owner.operation
                     if uo.name == "memref.dealloc":

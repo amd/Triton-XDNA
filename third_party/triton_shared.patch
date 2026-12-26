@@ -181,6 +181,63 @@ index 2359a27..97ea2dd 100644
    patterns.add<SplitConverter>(patterns.getContext());
    patterns.add<JoinConverter>(patterns.getContext());
    patterns.add<FpToFpConverter>(patterns.getContext());
+diff --git a/lib/Conversion/TritonToStructured/TritonToStructuredPass.cpp b/lib/Conversion/TritonToStructured/TritonToStructuredPass.cpp
+index 5e64e69..d0072fd 100644
+--- a/lib/Conversion/TritonToStructured/TritonToStructuredPass.cpp
++++ b/lib/Conversion/TritonToStructured/TritonToStructuredPass.cpp
+@@ -69,6 +69,44 @@ public:
+                 tts::TritonStructuredDialect>();
+   }
+ 
++  // A tt.reshape of indices that only inserts a dimension of size 1 (as the
++  // rewrite of a tensor descriptor's load and store into pointers emits) is a
++  // tt.expand_dims, which is the form PtrAnalysis and MaskAnalysis follow.
++  // Reshapes of values are left as they are: a kernel's own schedule may
++  // match them.
++  void reshapesToExpandDims() {
++    SmallVector<triton::ReshapeOp> reshapes;
++    getOperation().walk(
++        [&](triton::ReshapeOp op) { reshapes.push_back(op); });
++    for (auto op : reshapes) {
++      if (op.getAllowReorder() ||
++          !cast<RankedTensorType>(op.getType()).getElementType().isInteger())
++        continue;
++      auto src = cast<RankedTensorType>(op.getSrc().getType()).getShape();
++      auto dst = cast<RankedTensorType>(op.getType()).getShape();
++      if (dst.size() != src.size() + 1)
++        continue;
++      std::optional<unsigned> axis;
++      for (unsigned i = 0; i < dst.size(); i++) {
++        if (dst[i] != 1)
++          continue;
++        SmallVector<int64_t> rest(dst);
++        rest.erase(rest.begin() + i);
++        if (ArrayRef<int64_t>(rest) == src) {
++          axis = i;
++          break;
++        }
++      }
++      if (!axis)
++        continue;
++      OpBuilder b(op);
++      auto expand = triton::ExpandDimsOp::create(b, op.getLoc(), op.getType(),
++                                                 op.getSrc(), *axis);
++      op.replaceAllUsesWith(expand.getResult());
++      op.erase();
++    }
++  }
++
+   LogicalResult convertToPointerTupleWithOffsetsAndStrides() {
+     auto moduleOp = getOperation();
+ 
+@@ -303,6 +341,7 @@ public:
+   // canonicalization will remove all the `tts.get_structured_state` ops and
+   // revert the IR back to its original form.
+   LogicalResult runTritonToStructuredPrepass() {
++    reshapesToExpandDims();
+     if (failed(convertToPointerTupleWithOffsetsAndStrides())) {
+       return failure();
+     }
 diff --git a/lib/Conversion/TritonToUnstructured/TritonToUnstructuredPass.cpp b/lib/Conversion/TritonToUnstructured/TritonToUnstructuredPass.cpp
 index 7941b4b..af7e702 100644
 --- a/lib/Conversion/TritonToUnstructured/TritonToUnstructuredPass.cpp
@@ -286,6 +343,72 @@ index 904e6a1..485cb7a 100644
 -endif()
 \ No newline at end of file
 +endif()
+diff --git a/test/Conversion/TritonToStructured/addptr_unit_dim_reshape.mlir b/test/Conversion/TritonToStructured/addptr_unit_dim_reshape.mlir
+new file mode 100644
+index 0000000..efe0d88
+--- /dev/null
++++ b/test/Conversion/TritonToStructured/addptr_unit_dim_reshape.mlir
+@@ -0,0 +1,60 @@
++// RUN: triton-shared-opt --triton-to-structured --remove-dead-values --canonicalize %s | FileCheck %s
++
++// A block load as Triton rewrites a tensor descriptor's load into pointers:
++// the row and column indices get their unit dimension from tt.reshape rather
++// than tt.expand_dims, and the mask bounds each against the descriptor's
++// shape. The reshapes are expand_dims, so the load is structured.
++module {
++  tt.func @descriptor_load(%arg0: !tt.ptr<f16>, %rows: i32, %row0: i32) -> tensor<64x32xf16> {
++    %zero = arith.constant dense<0.000000e+00> : tensor<64x32xf16>
++    %c0_r = arith.constant dense<0> : tensor<64x1xi64>
++    %c0_c = arith.constant dense<0> : tensor<1x32xi64>
++    %c32_c = arith.constant dense<32> : tensor<1x32xi64>
++    %stride = arith.constant dense<32> : tensor<64x1xi64>
++    %r0 = arith.extsi %row0 : i32 to i64
++    %r0s = tt.splat %r0 : i64 -> tensor<64xi64>
++    %ri = tt.make_range {end = 64 : i32, start = 0 : i32} : tensor<64xi32>
++    %ri64 = arith.extsi %ri : tensor<64xi32> to tensor<64xi64>
++    %r = arith.addi %r0s, %ri64 : tensor<64xi64>
++    %ci = tt.make_range {end = 32 : i32, start = 0 : i32} : tensor<32xi32>
++    %c = arith.extsi %ci : tensor<32xi32> to tensor<32xi64>
++    %r2 = tt.reshape %r : tensor<64xi64> -> tensor<64x1xi64>
++    %c2 = tt.reshape %c : tensor<32xi64> -> tensor<1x32xi64>
++    %rs = arith.muli %r2, %stride : tensor<64x1xi64>
++    %rb = tt.broadcast %rs : tensor<64x1xi64> -> tensor<64x32xi64>
++    %cb = tt.broadcast %c2 : tensor<1x32xi64> -> tensor<64x32xi64>
++    %off = arith.addi %rb, %cb : tensor<64x32xi64>
++    %base = tt.splat %arg0 : !tt.ptr<f16> -> tensor<64x32x!tt.ptr<f16>>
++    %ptr = tt.addptr %base, %off : tensor<64x32x!tt.ptr<f16>>, tensor<64x32xi64>
++    %n = arith.extsi %rows : i32 to i64
++    %ns = tt.splat %n : i64 -> tensor<64x1xi64>
++    %rlo = arith.cmpi sge, %r2, %c0_r : tensor<64x1xi64>
++    %rhi = arith.cmpi slt, %r2, %ns : tensor<64x1xi64>
++    %rin = arith.andi %rlo, %rhi : tensor<64x1xi1>
++    %rm = tt.broadcast %rin : tensor<64x1xi1> -> tensor<64x32xi1>
++    %clo = arith.cmpi sge, %c2, %c0_c : tensor<1x32xi64>
++    %chi = arith.cmpi slt, %c2, %c32_c : tensor<1x32xi64>
++    %cin = arith.andi %clo, %chi : tensor<1x32xi1>
++    %cm = tt.broadcast %cin : tensor<1x32xi1> -> tensor<64x32xi1>
++    %mask = arith.andi %rm, %cm : tensor<64x32xi1>
++    %v = tt.load %ptr, %mask, %zero : tensor<64x32x!tt.ptr<f16>>
++    tt.return %v : tensor<64x32xf16>
++  }
++
++  // A reshape of values, not indices, that only adds a unit dimension is
++  // left as it is: a kernel's own schedule may match it.
++  tt.func @value_reshape(%arg0: tensor<32xf32>) -> tensor<1x32xf32> {
++    %r = tt.reshape %arg0 : tensor<32xf32> -> tensor<1x32xf32>
++    tt.return %r : tensor<1x32xf32>
++  }
++}
++
++// CHECK-LABEL: tt.func @descriptor_load
++// CHECK-NOT:     tt.reshape
++// CHECK:         [[PTR:%.+]] = tts.make_tptr %arg0 to sizes: [64, 32], strides: [{{%.+}}, 1]
++// CHECK:         "tts.load"([[PTR]], {{%.+}}, {{%.+}}) {{.*}}static_mask_dims = array<i64: -9223372036854775808, 32>
++// CHECK-NOT:     tt.load
++
++// CHECK-LABEL: tt.func @value_reshape
++// CHECK:         tt.reshape %arg0 : tensor<32xf32> -> tensor<1x32xf32>
++// CHECK-NOT:     tt.expand_dims
 diff --git a/test/Conversion/TritonToUnstructured/bitcast_base_structured.mlir b/test/Conversion/TritonToUnstructured/bitcast_base_structured.mlir
 new file mode 100644
 index 0000000..d7c35f7

@@ -69,7 +69,7 @@ def test_cache_key():
         drv._ttshared_to_air,
         drv._launch_with_session,
         npu_config.target,
-        npu_config.core_stack_size,
+        npu_config._core_stack_size,
     )
 
     def no_lowering(*args, **kwargs):
@@ -118,6 +118,15 @@ def test_cache_key():
         )
         npu_config.target = "npu2"
 
+        # A default stack may grow to what aiecc measures; one set may not.
+        check(not npu_config.core_stack_size_is_set, "the stack size starts unset")
+        npu_config.core_stack_size = npu_config.core_stack_size
+        state, key_d = launch(a)
+        check(
+            state == "miss" and key_d != key_a,
+            "the default stack size set does not reuse the module of it unset",
+        )
+
         npu_config.core_stack_size = npu_config.core_stack_size * 2
         state, key_s = launch(a)
         check(
@@ -130,7 +139,7 @@ def test_cache_key():
             drv._ttshared_to_air,
             drv._launch_with_session,
             npu_config.target,
-            npu_config.core_stack_size,
+            npu_config._core_stack_size,
         ) = saved
 
 
