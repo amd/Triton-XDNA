@@ -120,14 +120,20 @@ def _specialize_passes(specialize):
     ]
 
 
+#: what a load or store triton-shared lowered element by element (or row by
+#: row) reads, an element at an index: of the buffer, whose shape it does not
+#: know, or of the tensor of offsets
+_GATHER_READ = re.compile(
+    r"tensor\.extract %[\w#]+\[[^\]]+\] : tensor<(?:\?[^>]*|[\dx]+xi\d+)>"
+)
+
+
 def count_gathers(ttsharedir) -> int:
-    """How many loads or stores of `ttsharedir` triton-shared lowered element
-    by element (a tensor.extract from a buffer of unknown shape)."""
+    """How many reads in `ttsharedir` belong to loads or stores triton-shared
+    lowered element by element (or row by row)."""
     if isinstance(ttsharedir, bytes):
         ttsharedir = ttsharedir.decode()
-    if "memref<?x" not in ttsharedir:
-        return 0
-    return ttsharedir.count("tensor.extract ")
+    return len(_GATHER_READ.findall(ttsharedir))
 
 
 def _allow_fp_contraction(ttsharedir: str) -> str:
