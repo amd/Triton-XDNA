@@ -4426,6 +4426,34 @@ module attributes {transform.with_named_sequence} {
 """
 
 
+def _count_k_elements(loop, sizes, step_k):
+    """Make K `loop`, counting its steps from 0 (`sizes` their K extents,
+    whole steps of `step_k` then a tail), count elements instead (0 to K by
+    the step), so that its last step is a partial one `transform.loop.peel`
+    takes off; mark it for `_PEEL`."""
+    from air.dialects import arith
+
+    lb, ub, inc = (loop.operands[i] for i in range(3))
+    ev = _Eval({}, [EVAL_BUDGET])
+    if (ev(lb), ev(ub), ev(inc)) != (0, len(sizes), 1):
+        raise _Decline("a K loop that does not count its steps from 0")
+
+    # The loop counts elements (0 to K by the step), so the step number is
+    # iv / step.
+    iv = loop.regions[0].blocks[0].arguments[0]
+    t = iv.type
+    k_total = (len(sizes) - 1) * step_k + sizes[-1]
+    with InsertionPoint(loop):
+        new_ub = arith.ConstantOp(t, IntegerAttr.get(t, k_total)).result
+        new_step = arith.ConstantOp(t, IntegerAttr.get(t, step_k)).result
+    loop.operands[1] = new_ub
+    loop.operands[2] = new_step
+    with InsertionPoint.at_block_begin(loop.regions[0].blocks[0]):
+        count = arith.DivUIOp(iv, new_step)
+    iv.replace_all_uses_except(count.result, count.operation)
+    loop.attributes["k_tail_loop"] = UnitAttr.get()
+
+
 def _peel_k_tail(m, func, grid, pm, pack_k):
     """Peel off the last step of a K loop whose loads are masked along K (K
     not a multiple of the step). The loop then runs the whole steps, and the
@@ -4485,25 +4513,7 @@ def _peel_k_tail(m, func, grid, pm, pack_k):
         raise _Decline(f"K extents {sizes} per step: not whole steps and a tail")
     if len(sizes) < 2:
         raise _Decline("a K loop of one, partial step")
-    lb, ub, inc = (loop.operands[i] for i in range(3))
-    ev = _Eval({}, [EVAL_BUDGET])
-    if (ev(lb), ev(ub), ev(inc)) != (0, len(sizes), 1):
-        raise _Decline("a K loop that does not count its steps from 0")
-
-    # The loop counts elements (0 to K by the step), so the step number is
-    # iv / step.
-    iv = loop.regions[0].blocks[0].arguments[0]
-    t = iv.type
-    k_total = (len(sizes) - 1) * step_k + sizes[-1]
-    with InsertionPoint(loop):
-        new_ub = arith.ConstantOp(t, IntegerAttr.get(t, k_total)).result
-        new_step = arith.ConstantOp(t, IntegerAttr.get(t, step_k)).result
-    loop.operands[1] = new_ub
-    loop.operands[2] = new_step
-    with InsertionPoint.at_block_begin(loop.regions[0].blocks[0]):
-        count = arith.DivUIOp(iv, new_step)
-    iv.replace_all_uses_except(count.result, count.operation)
-    loop.attributes["k_tail_loop"] = UnitAttr.get()
+    _count_k_elements(loop, sizes, step_k)
     # Mark A's and B's staging buffers for the transform script, which gives
     # the loop and the tail one buffer each (`L2_MARKS`).
     for alloc, dims in loads.items():
@@ -6134,6 +6144,76 @@ def _program_reruns(func, grid, bases):
     return True
 
 
+def _peel_program_k_tail(m, func, grid, pm, pack_k):
+    """In a persistent program (`_loops_over_products`), peel off the last
+    step of the K loop of each tile when its loads are masked along K (K not
+    a multiple of the step), as `_peel_k_tail` does for one tile a program:
+    every tile's K tail is the same, so the steps before it load whole
+    blocks and the tail its in-bounds part, padded with zeros to a multiple
+    of `pack_k`. Whether there was a tail."""
+    from air.compiler.util import run_transform
+
+    k_loops = [
+        o
+        for o in _walk(func.operation)
+        if o.name == "scf.for"
+        and o.parent != func
+        and any(isinstance(r.type, RankedTensorType) for r in o.results)
+        and any(x.name == "linalg.matmul" for x in _walk(o))
+    ]
+    if len(k_loops) != 1:
+        return False
+    (loop,) = k_loops
+    mms = [o for o in _walk(loop) if o.name == "linalg.matmul"]
+    if len(mms) != 1:
+        return False
+    loads = []
+    for i in (0, 1):
+        tt = _owner(mms[0].operands[i])
+        if tt is None or tt.name != "bufferization.to_tensor":
+            return False
+        alloc = _owner(tt.operands[0])
+        if alloc is None or alloc.name != "memref.alloc":
+            return False
+        loads.append((_Load(alloc), 1 - i))  # A is M x K, B is K x N
+    grid_env, programs = grid_programs(func, grid)
+    extents, full = {}, set()
+    iv = loop.regions[0].blocks[0].arguments[0]
+    for load, k in loads:
+        full.add(load.shape[k])
+
+        def visit(ev, load=load, k=k):
+            extents.setdefault(ev(iv), set()).add(load._sizes(ev, load.first)[k])
+            return False
+
+        each_point(
+            load.first[0],
+            func.operation,
+            grid_env,
+            programs,
+            [EVAL_BUDGET],
+            visit,
+        )
+    if all(e <= full for e in extents.values()):
+        return False  # every step whole
+    if len(full) != 1 or any(len(e) != 1 for e in extents.values()):
+        raise _Decline("a K tail different per tile or per program")
+    (step_k,) = full
+    sizes = [next(iter(extents[step])) for step in sorted(extents)]
+    if any(z != step_k for z in sizes[:-1]) or not 0 < sizes[-1] < step_k:
+        raise _Decline(f"K extents {sizes} per step: not whole steps and a tail")
+    if len(sizes) < 2:
+        raise _Decline("a K loop of one, partial step")
+    _count_k_elements(loop, sizes, step_k)
+    run_transform(Module.parse(_PEEL), m)
+    pm.run(m.operation)
+    func = _kernel_func(m)
+    if fold_uniform(func, grid):
+        pm.run(m.operation)
+    _pad_tail(_kernel_func(m), pack_k)
+    return True
+
+
 def _uniform_program_loops(func, grid):
     """Make each loop of the body of `func` whose bounds depend on the
     program run from 0 by 1, its index then computed from its iteration: a
@@ -6262,8 +6342,9 @@ def distribute_rows(asm_src, grid, bases, cores):
             if _stored_shifted(func.operation, func, grid, bases):
                 m.operation.attributes[_SHIFTED_IN_PLACE] = UnitAttr.get(ctx)
             return _on_cores(m, func, ctx, grid, bases, cores)
-        if all(len(lp.results) for lp in loops) and (
-            _works_on_tiles(func.operation)
+        if (
+            all(len(lp.results) for lp in loops)
+            and _works_on_tiles(func.operation)
             or _loops_over_products(loops)
             and _works_on_tiles(func.operation, products=True)
         ):
@@ -6273,6 +6354,14 @@ def distribute_rows(asm_src, grid, bases, cores):
             # blocks of keys before a causal attention's diagonal, then those
             # on it, masked). So does a persistent program's loop over its
             # tiles, each a loop accumulating a product.
+            try:
+                if _loops_over_products(loops):
+                    pm = air.passmanager.PassManager.parse(_PIPELINE, context=ctx)
+                    _peel_program_k_tail(m, func, grid, pm, _PACK_K)
+                    func = _kernel_func(m)
+            except (_Decline, _Unknown) as e:
+                _log(e)
+                return None
             if not _whole_tiles(m, func, grid, ctx):
                 return None
             func = _kernel_func(m)
