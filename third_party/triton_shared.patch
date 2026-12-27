@@ -237,10 +237,10 @@ index 0000000..76863db
 +#endif
 diff --git a/include/triton-shared/Transform/SpecializeLaunch/Passes.td b/include/triton-shared/Transform/SpecializeLaunch/Passes.td
 new file mode 100644
-index 0000000..45af2f4
+index 0000000..f90d2f3
 --- /dev/null
 +++ b/include/triton-shared/Transform/SpecializeLaunch/Passes.td
-@@ -0,0 +1,30 @@
+@@ -0,0 +1,44 @@
 +//===----------------------------------------------------------------------===//
 +//
 +// Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
@@ -268,6 +268,20 @@ index 0000000..45af2f4
 +    ListOption<"grid", "grid", "int64_t",
 +               "The launch's grid: programs along x, y and z">,
 +  ];
++}
++
++def MaskDeadClamps : Pass<"triton-mask-dead-clamps", "mlir::ModuleOp"> {
++  let summary = "Load clamped lanes under a mask when no store keeps them";
++  let description = [{
++    A block's offsets clamped into bounds, `where(offs < M, offs, k)` (as
++    Triton's persistent matmul tutorial clamps its rows to row 0), only make
++    the lanes past M read something. When each value loaded through such
++    offsets reaches only stores masked off on those lanes (through
++    elementwise ops, tl.dot along its rows or columns, and loops carrying
++    it), what those lanes read is never stored: the loads take the offsets
++    as they are, masked by `offs < M` (other 0). Triton-shared lowers such a
++    load to a block, where the clamped offsets made it a gather.
++  }];
 +}
 +
 +#endif
@@ -564,11 +578,12 @@ index 3f1a38e..2088828 100644
 +add_subdirectory(SpecializeLaunch)
 diff --git a/lib/Transform/SpecializeLaunch/CMakeLists.txt b/lib/Transform/SpecializeLaunch/CMakeLists.txt
 new file mode 100644
-index 0000000..697b17e
+index 0000000..377cbb9
 --- /dev/null
 +++ b/lib/Transform/SpecializeLaunch/CMakeLists.txt
-@@ -0,0 +1,11 @@
+@@ -0,0 +1,13 @@
 +add_triton_library(SpecializeLaunch
++  MaskDeadClampsPass.cpp
 +  SpecializeLaunchPass.cpp
 +
 +  DEPENDS
@@ -577,8 +592,271 @@ index 0000000..697b17e
 +  LINK_LIBS PUBLIC
 +  MLIRIR
 +  MLIRArithDialect
++  MLIRSCFDialect
 +  TritonIR
 +)
+diff --git a/lib/Transform/SpecializeLaunch/MaskDeadClampsPass.cpp b/lib/Transform/SpecializeLaunch/MaskDeadClampsPass.cpp
+new file mode 100644
+index 0000000..071f44e
+--- /dev/null
++++ b/lib/Transform/SpecializeLaunch/MaskDeadClampsPass.cpp
+@@ -0,0 +1,256 @@
++//===----------------------------------------------------------------------===//
++//
++// Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
++// SPDX-License-Identifier: MIT
++//
++//===----------------------------------------------------------------------===//
++
++#include "triton-shared/Transform/SpecializeLaunch/Passes.h"
++
++#include "mlir/Dialect/Arith/IR/Arith.h"
++#include "mlir/Dialect/SCF/IR/SCF.h"
++#include "mlir/IR/Matchers.h"
++#include "mlir/IR/OpDefinition.h"
++#include "triton/Dialect/Triton/IR/Dialect.h"
++#include "llvm/ADT/MapVector.h"
++#include "llvm/ADT/SetVector.h"
++
++#include <variant>
++
++using namespace mlir;
++
++namespace mlir {
++namespace triton {
++#define GEN_PASS_DEF_MASKDEADCLAMPS
++#include "triton-shared/Transform/SpecializeLaunch/Passes.h.inc"
++} // namespace triton
++} // namespace mlir
++
++namespace {
++
++// What a tensor of one value holds: the scalar it splats, or the constant.
++using Splat = std::variant<Value, APInt>;
++
++std::optional<Splat> getSplat(Value v) {
++  if (auto s = v.getDefiningOp<triton::SplatOp>())
++    return Splat(s.getSrc());
++  DenseIntElementsAttr c;
++  if (matchPattern(v, m_Constant(&c)) && c.isSplat())
++    return Splat(c.getSplatValue<APInt>());
++  return std::nullopt;
++}
++
++// Offsets `x` clamped by `select(x < bound, x, k)`: the lanes past `bound`
++// read at k.
++struct Clamp {
++  arith::SelectOp select;
++  Value x, inBounds;
++  Splat bound;
++};
++
++std::optional<Clamp> getClamp(arith::SelectOp select) {
++  auto type = dyn_cast<RankedTensorType>(select.getType());
++  if (!type || type.getRank() != 1 ||
++      !isa<IntegerType>(type.getElementType()))
++    return std::nullopt;
++  auto cmp = select.getCondition().getDefiningOp<arith::CmpIOp>();
++  if (!cmp || cmp.getLhs() != select.getTrueValue() ||
++      (cmp.getPredicate() != arith::CmpIPredicate::slt &&
++       cmp.getPredicate() != arith::CmpIPredicate::ult))
++    return std::nullopt;
++  std::optional<Splat> bound = getSplat(cmp.getRhs());
++  if (!bound || !matchPattern(select.getFalseValue(), m_Constant()))
++    return std::nullopt;
++  return Clamp{select, select.getTrueValue(), cmp.getResult(), *bound};
++}
++
++// The values derived from a clamp's lanes, each with the dims its lanes run
++// along (a bit each); failure when a value mixes lanes, or is used by an op
++// whose lanes are not followed.
++class Lanes {
++public:
++  using Dims = unsigned;
++
++  // Follow `v`, whose lanes run along `dims`, to every use. Returns false
++  // when a use is not followed.
++  bool follow(Value v, Dims dims) {
++    Dims &known = lanes[v];
++    if ((known | dims) == known)
++      return true;
++    known |= dims;
++    Dims all = known;
++    for (OpOperand &use : v.getUses())
++      if (!visit(use, all))
++        return false;
++    return true;
++  }
++
++  Dims of(Value v) const { return lanes.lookup(v); }
++
++  llvm::MapVector<Value, Dims> lanes;
++  // Loads through the clamped offsets; stores of values loaded through them.
++  llvm::SetVector<triton::LoadOp> loads;
++  llvm::SetVector<triton::StoreOp> stores;
++  // Whether the values followed are addresses (before a load) or loaded
++  // data (after it).
++  bool data = false;
++
++private:
++  bool visit(OpOperand &use, Dims dims) {
++    Operation *op = use.getOwner();
++    unsigned n = use.getOperandNumber();
++    if (auto e = dyn_cast<triton::ExpandDimsOp>(op)) {
++      Dims low = dims & ((1u << e.getAxis()) - 1);
++      return follow(e.getResult(), low | ((dims & ~low) << 1));
++    }
++    if (isa<triton::BroadcastOp>(op))
++      return follow(op->getResult(0), dims);
++    if (auto load = dyn_cast<triton::LoadOp>(op)) {
++      if (data || n != 0)
++        return false;
++      loads.insert(load);
++      return true;
++    }
++    if (auto store = dyn_cast<triton::StoreOp>(op)) {
++      if (!data || use.get() != store.getValue())
++        return false;
++      stores.insert(store);
++      return true;
++    }
++    if (auto dot = dyn_cast<triton::DotOp>(op)) {
++      // A's rows are C's rows, B's columns C's columns; along K they mix.
++      if (!data || (n == 0 && dims != 1) || (n == 1 && dims != 2))
++        return false;
++      return follow(dot.getResult(), dims);
++    }
++    if (auto loop = dyn_cast<scf::ForOp>(op)) {
++      if (n < loop.getNumControlOperands())
++        return false;
++      unsigned k = n - loop.getNumControlOperands();
++      return follow(loop.getRegionIterArgs()[k], dims) &&
++             follow(loop.getResult(k), dims);
++    }
++    if (auto yield = dyn_cast<scf::YieldOp>(op)) {
++      auto loop = dyn_cast<scf::ForOp>(yield->getParentOp());
++      return loop && follow(loop.getRegionIterArgs()[n], dims) &&
++             follow(loop.getResult(n), dims);
++    }
++    // Elementwise: each lane from the same lanes of its operands. An address
++    // is offset (addptr, integer arithmetic), a value computed with.
++    bool elementwise = op->hasTrait<OpTrait::Elementwise>() ||
++                       isa<triton::AddPtrOp, triton::FpToFpOp>(op);
++    if (!elementwise || op->getNumResults() != 1)
++      return false;
++    auto in = dyn_cast<ShapedType>(use.get().getType());
++    auto out = dyn_cast<ShapedType>(op->getResult(0).getType());
++    if (!in || !out || in.getShape() != out.getShape())
++      return false;
++    return follow(op->getResult(0), dims);
++  }
++};
++
++// Whether `mask` is false wherever `clamp` clamps along `dim`: it is the
++// clamp's `x < bound`, expanded to `dim` and broadcast, or a conjunction
++// with it.
++bool masksClamped(Value mask, const Clamp &clamp, int64_t dim) {
++  if (!mask)
++    return false;
++  if (auto andi = mask.getDefiningOp<arith::AndIOp>())
++    return masksClamped(andi.getLhs(), clamp, dim) ||
++           masksClamped(andi.getRhs(), clamp, dim);
++  if (auto b = mask.getDefiningOp<triton::BroadcastOp>())
++    return masksClamped(b.getSrc(), clamp, dim);
++  auto type = cast<RankedTensorType>(mask.getType());
++  if (type.getRank() == 1)
++    return dim == 0 && mask == clamp.inBounds;
++  auto cmp = mask.getDefiningOp<arith::CmpIOp>();
++  if (!cmp || cmp.getPredicate() !=
++                  cast<arith::CmpIOp>(clamp.inBounds.getDefiningOp())
++                      .getPredicate())
++    return false;
++  auto e = cmp.getLhs().getDefiningOp<triton::ExpandDimsOp>();
++  if (!e || e.getSrc() != clamp.x || getSplat(cmp.getRhs()) != clamp.bound)
++    return false;
++  // (the one dim of the expanded offsets that is not the new unit one)
++  return type.getRank() == 2 && (int64_t)e.getAxis() == 1 - dim;
++}
++
++// `inBounds` (1-D) expanded and broadcast to `type` along `dim`.
++Value laneMask(OpBuilder &b, Location loc, Value inBounds,
++               RankedTensorType type, int64_t dim) {
++  if (type.getRank() == 1)
++    return inBounds;
++  auto expanded = triton::ExpandDimsOp::create(b, loc, inBounds, 1 - dim);
++  auto shape = llvm::to_vector(type.getShape());
++  auto i1 = RankedTensorType::get(shape, b.getI1Type(), type.getEncoding());
++  return triton::BroadcastOp::create(b, loc, i1, expanded);
++}
++
++struct MaskDeadClampsPass
++    : public triton::impl::MaskDeadClampsBase<MaskDeadClampsPass> {
++  void runOnOperation() override {
++    SmallVector<Clamp> clamps;
++    getOperation().walk([&](arith::SelectOp s) {
++      if (auto c = getClamp(s))
++        clamps.push_back(*c);
++    });
++    for (Clamp &clamp : clamps)
++      maskIfDead(clamp);
++  }
++
++  void maskIfDead(Clamp &clamp) {
++    Lanes addresses;
++    if (!addresses.follow(clamp.select.getResult(), 1) ||
++        addresses.loads.empty())
++      return;
++    // (the lanes of a block of at most two dims: rows, columns)
++    auto twoDims = [](Value v, Lanes::Dims dims) {
++      return cast<RankedTensorType>(v.getType()).getRank() <= 2 &&
++             (dims & ~3u) == 0;
++    };
++    Lanes values;
++    values.data = true;
++    for (triton::LoadOp load : addresses.loads) {
++      Lanes::Dims dims = addresses.of(load.getPtr());
++      if (!twoDims(load.getResult(), dims) ||
++          !values.follow(load.getResult(), dims))
++        return;
++    }
++    if (values.stores.empty())
++      return;
++    for (triton::StoreOp store : values.stores) {
++      if (!twoDims(store.getValue(), values.of(store.getValue())))
++        return;
++      for (int64_t dim = 0; dim < 2; ++dim)
++        if ((values.of(store.getValue()) >> dim & 1) &&
++            !masksClamped(store.getMask(), clamp, dim))
++          return;
++    }
++    // A clamped lane's value is never stored: read it masked instead.
++    clamp.select.getResult().replaceAllUsesWith(clamp.x);
++    for (triton::LoadOp load : addresses.loads) {
++      OpBuilder b(load);
++      Location loc = load.getLoc();
++      auto type = cast<RankedTensorType>(load.getType());
++      Value mask = load.getMask();
++      for (int64_t dim = 0; dim < 2; ++dim) {
++        if (!(addresses.of(load.getPtr()) >> dim & 1))
++          continue;
++        Value lanes = laneMask(b, loc, clamp.inBounds, type, dim);
++        mask = mask ? arith::AndIOp::create(b, loc, mask, lanes) : lanes;
++      }
++      Value other = load.getOther();
++      if (!other)
++        other = arith::ConstantOp::create(b, loc, b.getZeroAttr(type));
++      auto masked = triton::LoadOp::create(b, loc, load.getPtr(), mask, other,
++                                           load.getIsVolatile());
++      if (auto policy = load.getCachePolicyAttr())
++        masked.setCachePolicyAttr(policy);
++      load.getResult().replaceAllUsesWith(masked.getResult());
++      load.erase();
++    }
++    clamp.select.erase();
++  }
++};
++
++} // namespace
 diff --git a/lib/Transform/SpecializeLaunch/SpecializeLaunchPass.cpp b/lib/Transform/SpecializeLaunch/SpecializeLaunchPass.cpp
 new file mode 100644
 index 0000000..1ff1229
@@ -945,7 +1223,7 @@ index 0000000..ff1aae2
 +  }
 +}
 diff --git a/tools/triton-shared-opt/RegisterTritonSharedDialects.h b/tools/triton-shared-opt/RegisterTritonSharedDialects.h
-index 343cbe9..271fead 100644
+index 343cbe9..c2f8bba 100644
 --- a/tools/triton-shared-opt/RegisterTritonSharedDialects.h
 +++ b/tools/triton-shared-opt/RegisterTritonSharedDialects.h
 @@ -27,6 +27,7 @@
@@ -964,11 +1242,12 @@ index 343cbe9..271fead 100644
  
  #include "mlir/InitAllPasses.h"
  
-@@ -53,6 +55,9 @@ inline void registerTritonSharedDialects(mlir::DialectRegistry &registry) {
+@@ -53,6 +55,10 @@ inline void registerTritonSharedDialects(mlir::DialectRegistry &registry) {
    mlir::triton::registerTritonArithToLinalgPasses();
    mlir::triton::registerStructuredToMemrefPasses();
    mlir::triton::registerAddLLVMDebugInfoPass();
 +  mlir::triton::registerSpecializeLaunch();
++  mlir::triton::registerMaskDeadClamps();
 +
 +  mlir::triton::registerIntRangeModels(registry);
  

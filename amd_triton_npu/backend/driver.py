@@ -4427,6 +4427,7 @@ def _peel_k_tail(m, func, grid, pm, pack_k):
     if fold_uniform(func, grid):
         pm.run(m.operation)
     func = _kernel_func(m)
+    _erase_overwritten_fills(func)
     _coarsen_k_loop(func)
     tail, tail_buffers = _pad_tail(func, pack_k)
     # If a loop remains, the schedule hoists its staging buffers out of it and
@@ -4440,6 +4441,37 @@ def _peel_k_tail(m, func, grid, pm, pack_k):
             for buf in tail_buffers:
                 memref.DeallocOp(buf)
     return tail
+
+
+def _erase_overwritten_fills(func):
+    """Erase each fill of a buffer of `func` that one copy then overwrites
+    whole, with an scf.if that holds only it: the padding of a partial tile
+    whose copy the tile's rows (or columns) were made whole for, in the K
+    steps before the tail (whose fill, padding K, stays)."""
+    for a in [o for o in _walk(func.operation) if o.name == "memref.alloc"]:
+        buf = a.results[0]
+        uses = [u.owner.operation for u in buf.uses]
+        whole = [
+            o
+            for o in uses
+            if o.name == "memref.copy" and o.operands[1] == buf
+        ]
+        if len(whole) != 1:
+            continue
+        for fill in [o for o in uses if o.name == "linalg.fill"]:
+            if fill.parent != whole[0].parent:
+                guard = fill.parent
+                if (
+                    guard.name != "scf.if"
+                    or guard.parent != whole[0].parent
+                    or len(guard.regions[1].blocks)
+                    or len(list(guard.regions[0].blocks[0].operations)) != 2
+                    or not _right_after(guard, whole[0])
+                ):
+                    continue
+                guard.erase()
+            elif _right_after(fill, whole[0]):
+                fill.erase()
 
 
 #: the maximum number of steps the K loop before a tail keeps

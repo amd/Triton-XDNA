@@ -117,6 +117,11 @@ def _specialize_passes(specialize):
         "--canonicalize",
         "--int-range-optimizations",
         "--canonicalize",
+        "--cse",
+        # (the clamps left: of the programs whose rows or columns pass the
+        # bound, when the store masks those off)
+        "--triton-mask-dead-clamps",
+        "--canonicalize",
     ]
 
 
