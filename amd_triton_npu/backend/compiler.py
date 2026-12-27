@@ -115,6 +115,10 @@ def _specialize_passes(specialize):
     return [
         f"--triton-specialize-launch={spec}",
         "--canonicalize",
+        # (a count of the tiles a persistent program carries, before the
+        # ranges: it is then the loop's index, whose range is known)
+        "--triton-compute-carried-counts",
+        "--canonicalize",
         "--int-range-optimizations",
         "--canonicalize",
         "--cse",

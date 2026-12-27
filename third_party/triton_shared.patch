@@ -237,10 +237,10 @@ index 0000000..76863db
 +#endif
 diff --git a/include/triton-shared/Transform/SpecializeLaunch/Passes.td b/include/triton-shared/Transform/SpecializeLaunch/Passes.td
 new file mode 100644
-index 0000000..f90d2f3
+index 0000000..f1cbe69
 --- /dev/null
 +++ b/include/triton-shared/Transform/SpecializeLaunch/Passes.td
-@@ -0,0 +1,44 @@
+@@ -0,0 +1,56 @@
 +//===----------------------------------------------------------------------===//
 +//
 +// Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
@@ -281,6 +281,18 @@ index 0000000..f90d2f3
 +    it), what those lanes read is never stored: the loads take the offsets
 +    as they are, masked by `offs < M` (other 0). Triton-shared lowers such a
 +    load to a block, where the clamped offsets made it a gather.
++  }];
++}
++
++def ComputeCarriedCounts : Pass<"triton-compute-carried-counts", "mlir::ModuleOp"> {
++  let summary = "Compute from the loop index a count a loop carries in step";
++  let description = [{
++    An integer an scf.for carries that starts a step below the loop's lower
++    bound and adds the loop's step each iteration (Triton's persistent
++    matmul tutorial counts its tiles twice, `tile_id_c`) is the loop index
++    less a step at the top of each iteration: its uses read `iv - step`,
++    and the loop carries it no further. Two such counts are then one value
++    once canonicalized and CSE'd, and so is what each computes.
 +  }];
 +}
 +
@@ -578,11 +590,12 @@ index 3f1a38e..2088828 100644
 +add_subdirectory(SpecializeLaunch)
 diff --git a/lib/Transform/SpecializeLaunch/CMakeLists.txt b/lib/Transform/SpecializeLaunch/CMakeLists.txt
 new file mode 100644
-index 0000000..377cbb9
+index 0000000..28ae908
 --- /dev/null
 +++ b/lib/Transform/SpecializeLaunch/CMakeLists.txt
-@@ -0,0 +1,13 @@
+@@ -0,0 +1,14 @@
 +add_triton_library(SpecializeLaunch
++  ComputeCarriedCountsPass.cpp
 +  MaskDeadClampsPass.cpp
 +  SpecializeLaunchPass.cpp
 +
@@ -595,6 +608,76 @@ index 0000000..377cbb9
 +  MLIRSCFDialect
 +  TritonIR
 +)
+diff --git a/lib/Transform/SpecializeLaunch/ComputeCarriedCountsPass.cpp b/lib/Transform/SpecializeLaunch/ComputeCarriedCountsPass.cpp
+new file mode 100644
+index 0000000..f63e594
+--- /dev/null
++++ b/lib/Transform/SpecializeLaunch/ComputeCarriedCountsPass.cpp
+@@ -0,0 +1,64 @@
++//===----------------------------------------------------------------------===//
++//
++// Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
++// SPDX-License-Identifier: MIT
++//
++//===----------------------------------------------------------------------===//
++
++#include "triton-shared/Transform/SpecializeLaunch/Passes.h"
++
++#include "mlir/Dialect/Arith/IR/Arith.h"
++#include "mlir/Dialect/SCF/IR/SCF.h"
++#include "mlir/IR/Matchers.h"
++
++using namespace mlir;
++
++namespace mlir {
++namespace triton {
++#define GEN_PASS_DEF_COMPUTECARRIEDCOUNTS
++#include "triton-shared/Transform/SpecializeLaunch/Passes.h.inc"
++} // namespace triton
++} // namespace mlir
++
++namespace {
++
++// Whether `a` and `b` are the same value, or constants equal to each other.
++bool same(Value a, Value b) {
++  if (a == b)
++    return true;
++  APInt x, y;
++  return matchPattern(a, m_ConstantInt(&x)) &&
++         matchPattern(b, m_ConstantInt(&y)) && x == y;
++}
++
++struct ComputeCarriedCountsPass
++    : public triton::impl::ComputeCarriedCountsBase<
++          ComputeCarriedCountsPass> {
++  void runOnOperation() override {
++    getOperation().walk([](scf::ForOp loop) {
++      Value lb = loop.getLowerBound(), step = loop.getStep();
++      auto yield = cast<scf::YieldOp>(loop.getBody()->getTerminator());
++      for (auto [k, arg] : llvm::enumerate(loop.getRegionIterArgs())) {
++        if (arg.getType() != loop.getInductionVar().getType())
++          continue;
++        // Starts a step below the lower bound ...
++        auto init = loop.getInitArgs()[k].getDefiningOp<arith::SubIOp>();
++        if (!init || init.getLhs() != lb || !same(init.getRhs(), step))
++          continue;
++        // ... and adds the step each iteration.
++        auto next = yield.getOperand(k).getDefiningOp<arith::AddIOp>();
++        if (!next || next.getLhs() != arg || !same(next.getRhs(), step) ||
++            !loop.getResult(k).use_empty())
++          continue;
++        OpBuilder b = OpBuilder::atBlockBegin(loop.getBody());
++        Value count =
++            arith::SubIOp::create(b, loop.getLoc(), loop.getInductionVar(), step);
++        arg.replaceAllUsesWith(count);
++        // (carried no further: the loop yields what it was given)
++        yield->setOperand(k, arg);
++      }
++    });
++  }
++};
++
++} // namespace
 diff --git a/lib/Transform/SpecializeLaunch/MaskDeadClampsPass.cpp b/lib/Transform/SpecializeLaunch/MaskDeadClampsPass.cpp
 new file mode 100644
 index 0000000..071f44e
@@ -1223,7 +1306,7 @@ index 0000000..ff1aae2
 +  }
 +}
 diff --git a/tools/triton-shared-opt/RegisterTritonSharedDialects.h b/tools/triton-shared-opt/RegisterTritonSharedDialects.h
-index 343cbe9..c2f8bba 100644
+index 343cbe9..6d14f08 100644
 --- a/tools/triton-shared-opt/RegisterTritonSharedDialects.h
 +++ b/tools/triton-shared-opt/RegisterTritonSharedDialects.h
 @@ -27,6 +27,7 @@
@@ -1242,12 +1325,13 @@ index 343cbe9..c2f8bba 100644
  
  #include "mlir/InitAllPasses.h"
  
-@@ -53,6 +55,10 @@ inline void registerTritonSharedDialects(mlir::DialectRegistry &registry) {
+@@ -53,6 +55,11 @@ inline void registerTritonSharedDialects(mlir::DialectRegistry &registry) {
    mlir::triton::registerTritonArithToLinalgPasses();
    mlir::triton::registerStructuredToMemrefPasses();
    mlir::triton::registerAddLLVMDebugInfoPass();
 +  mlir::triton::registerSpecializeLaunch();
 +  mlir::triton::registerMaskDeadClamps();
++  mlir::triton::registerComputeCarriedCounts();
 +
 +  mlir::triton::registerIntRangeModels(registry);
  
