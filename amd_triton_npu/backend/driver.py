@@ -3028,16 +3028,15 @@ def _pack_tile_contractions(module, run, npu_version):
 
 
 def _transposed_b_operands(module):
-    """In `module`, a matmul whose B is a tile filled by one copy from a view
-    whose first dim (K) is the contiguous one (a column-major B, as tutorial
-    09's) and only read as a tensor: B filled in the view's order instead,
-    a buffer of the transposed shape (N x K), which the matmul reads
-    transposed (its indexing maps). The DMA filling it then moves runs of
-    elements; into a K x N buffer it would step by one element (a 2-byte
-    step, which a DMA does not take). Whether any was."""
-    from air.dialects import bufferization, memref
-
-    changed = False
+    """In `module`, the B of each matmul a tile buffer filled by copies from
+    views whose first dim (K) is the contiguous one (a column-major B, as
+    tutorial 09's), read as a tensor (sliced and padded for a K tail): B
+    filled in the views' order instead, a buffer of the transposed shape
+    (N x K), its slice and padding transposed, and read transposed by the
+    matmul (its indexing maps). The DMAs filling it then move runs of
+    elements; into a K x N buffer they would step by one element (a 2-byte
+    step, which a DMA does not take). Every matmul's B or none, so that a
+    K tail's B is laid out as the loop's. Whether they were."""
     d = [AffineDimExpr.get(x, module.context) for x in range(3)]
     maps = lambda b_dims: ArrayAttr.get(  # noqa: E731
         [
@@ -3046,70 +3045,158 @@ def _transposed_b_operands(module):
             AffineMapAttr.get(AffineMap.get(3, 0, [d[0], d[1]])),
         ]
     )
+    chains = []
     for mm in [o for o in _walk(module.operation) if o.name == "linalg.matmul"]:
         if str(mm.attributes["indexing_maps"]) != str(maps([2, 1])):
-            continue
-        b = _owner(mm.operands[1])
-        if b is None or b.name != "bufferization.to_tensor":
-            continue
-        buf = b.operands[0]
-        a = _owner(buf)
-        if a is None or a.name != "memref.alloc":
-            continue
-        t = MemRefType(buf.type)
-        uses = [u.owner.operation for u in buf.uses]
-        copies = [o for o in uses if o.name == "memref.copy"]
-        if (
-            t.rank != 2
-            or not t.has_static_shape
-            or len(copies) != 1
-            or copies[0].operands[1] != buf
-            or len(uses) != 2
-            or len(list(b.results[0].uses)) != 1
-        ):
-            continue
-        src = _owner(copies[0].operands[0])
-        if src is None or src.name != "memref.reinterpret_cast":
-            continue
-        if _contiguous_dim(src.results[0], 2) != 0:
-            continue
-        (s0, s1), _ = MemRefType(src.results[0].type).get_strides_and_offset()
-        k, n = t.shape
-        offsets = [src.operands[x] for x in _segment(src, 1)]
-        with InsertionPoint(copies[0]), Location.unknown(module.context):
-            src_t = memref.ReinterpretCastOp(
+            return False
+        chain = _column_major_b(mm)
+        if chain is None:
+            return False
+        chains.append(chain)
+    if not chains:
+        return False
+    with Location.unknown(module.context):
+        for chain in chains:
+            _transpose_b(chain)
+            chain["matmul"].attributes["indexing_maps"] = maps([1, 2])
+    return True
+
+
+def _static_view(op):
+    """The static offsets, sizes and strides of `op` (a subview or a slice),
+    or None when one is dynamic or a stride is not 1."""
+    if len(op.operands) != 1:
+        return None
+    vals = [list(DenseI64ArrayAttr(op.attributes[a])) for a, _ in (OFFSETS, SIZES, STRIDES)]
+    if any(x != 1 for x in vals[2]):
+        return None
+    return vals
+
+
+def _column_major_b(mm):
+    """The B of matmul `mm` as `_transposed_b_operands` takes it: {"matmul",
+    "tensor" (the to_tensor), "slice", "pad" (or None), "alloc", "views" (the
+    buffer's subviews, outer first), "copies"}; None when B is not such a
+    buffer, or a copy into it is not from a view with K contiguous."""
+    v = mm.operands[1]
+    pad = _owner(v)
+    if pad is not None and pad.name == "tensor.pad":
+        if len(pad.operands) != 1 or len(list(pad.results[0].uses)) != 1:
+            return None
+        v = pad.operands[0]
+    else:
+        pad = None
+    cut = _owner(v)
+    if cut is not None and cut.name == "tensor.extract_slice":
+        if _static_view(cut) is None:
+            return None
+        v = cut.operands[0]
+    else:
+        cut = None
+    tt = _owner(v)
+    if tt is None or tt.name != "bufferization.to_tensor":
+        return None
+    if len(list(tt.results[0].uses)) != 1:
+        return None
+    a = _owner(tt.operands[0])
+    if a is None or a.name != "memref.alloc" or len(a.operands):
+        return None
+    t = MemRefType(a.results[0].type)
+    if t.rank != 2 or not t.has_static_shape:
+        return None
+    views, copies = [], []
+
+    def visit(buf):
+        for u in buf.uses:
+            o = u.owner.operation
+            if o == tt:
+                continue
+            if o.name == "memref.copy" and u.operand_number == 1:
+                copies.append(o)
+            elif o.name == "memref.subview" and u.operand_number == 0:
+                if _static_view(o) is None:
+                    return False
+                views.append(o)
+                if not visit(o.results[0]):
+                    return False
+            else:
+                return False
+        return True
+
+    if not visit(a.results[0]) or not copies:
+        return None
+    if any(_contiguous_dim(c.operands[0], 2) != 0 for c in copies):
+        return None
+    return {
+        "matmul": mm,
+        "tensor": tt,
+        "slice": cut,
+        "pad": pad,
+        "alloc": a,
+        "views": views,
+        "copies": copies,
+    }
+
+
+def _transpose_b(chain):
+    """Rewrite one `_column_major_b` chain transposed (see
+    `_transposed_b_operands`)."""
+    from air.dialects import memref
+
+    a = chain["alloc"]
+    t = MemRefType(a.results[0].type)
+    k, n = t.shape
+    swap = lambda xs: [xs[1], xs[0]]  # noqa: E731
+    with InsertionPoint(a):
+        buf_t = memref.AllocOp(
+            MemRefType.get([n, k], t.element_type, memory_space=t.memory_space),
+            [],
+            [],
+        ).result
+    new = {a.results[0]: buf_t}
+    for v in chain["views"]:
+        offs, sizes, _ = _static_view(v)
+        with InsertionPoint(v):
+            new[v.results[0]] = memref.subview(
+                new[v.operands[0]], swap(offs), swap(sizes), [1, 1]
+            )
+    for c in chain["copies"]:
+        src = c.operands[0]
+        st = MemRefType(src.type)
+        (s0, s1), off = st.get_strides_and_offset()
+        o = "?" if off == ShapedType.get_dynamic_stride_or_offset() else off
+        with InsertionPoint(c):
+            src_t = memref.TransposeOp(
                 MemRefType.get(
-                    [n, k],
-                    t.element_type,
-                    Attribute.parse(f"strided<[{s1}, {s0}], offset: ?>"),
+                    swap(st.shape),
+                    st.element_type,
+                    Attribute.parse(f"strided<[{s1}, {s0}], offset: {o}>"),
+                    st.memory_space,
                 ),
-                src.operands[0],
-                offsets,
-                [],
-                [],
-                DenseI64ArrayAttr.get([ShapedType.get_dynamic_size()]),
-                DenseI64ArrayAttr.get([n, k]),
-                DenseI64ArrayAttr.get([s1, s0]),
+                src,
+                AffineMapAttr.get(AffineMap.get_permutation([1, 0])),
             ).result
-            buf_t = memref.AllocOp(
-                MemRefType.get([n, k], t.element_type, memory_space=t.memory_space),
-                [],
-                [],
-            ).result
-            memref.CopyOp(src_t, buf_t)
-            b_t = bufferization.ToTensorOp(
-                RankedTensorType.get([n, k], t.element_type),
-                buf_t,
-                restrict=True,
-                writable=True,
-            ).result
-        mm.attributes["indexing_maps"] = maps([1, 2])
-        mm.operands[1] = b_t
-        copies[0].erase()
-        b.erase()
-        a.erase()
-        changed = True
-    return changed
+        c.operands[0] = src_t
+        c.operands[1] = new[c.operands[1]]
+    tt = chain["tensor"]
+    tt.operands[0] = buf_t
+    tt.results[0].set_type(RankedTensorType.get([n, k], t.element_type))
+    cut, pad = chain["slice"], chain["pad"]
+    if cut is not None:
+        offs, sizes, strides = _static_view(cut)
+        for (name, _), xs in zip((OFFSETS, SIZES, STRIDES), (offs, sizes, strides)):
+            cut.attributes[name] = DenseI64ArrayAttr.get(swap(xs))
+        cut.results[0].set_type(RankedTensorType.get(swap(sizes), t.element_type))
+    if pad is not None:
+        for name in ("static_low", "static_high"):
+            pad.attributes[name] = DenseI64ArrayAttr.get(
+                swap(list(DenseI64ArrayAttr(pad.attributes[name])))
+            )
+        shape = RankedTensorType(pad.results[0].type).shape
+        pad.results[0].set_type(RankedTensorType.get(swap(shape), t.element_type))
+    for v in reversed(chain["views"]):
+        v.erase()
+    a.erase()
 
 
 def _contiguous_dim(buf, rank):
@@ -6385,8 +6472,11 @@ def _ttshared_to_air(
         if matmul_info is not None:
             # (the matmul schedule stages its operands in L2 as they are
             # filled; the tile schedule packs them from the host itself)
+            # (not with B's columns padded: the padding path pads B along
+            # its second dim, which transposed is K)
+            n_padded = actual_sizes and int(actual_sizes.split(",")[1]) != 0
             with air_context:
-                if _transposed_b_operands(air_module):
+                if not n_padded and _transposed_b_operands(air_module):
                     matmul_info = {**matmul_info, "b_k_contiguous": True}
         pm = air.passmanager.PassManager.parse(pipeline, context=air_context)
         pm.run(air_module.operation)
