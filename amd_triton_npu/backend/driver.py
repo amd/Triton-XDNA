@@ -2884,6 +2884,8 @@ def _copy_carried_back(module):
 
 #: marks a row reduction `_pack_tile_contractions` packs like its input
 _ROW_REDUCE = "npu.row_reduce"
+#: marks a loop carrying tiles, for the pack hoisting
+_CARRIES_TILES = "npu.carries_tiles"
 #: the attributes that make up a pack's (or an unpack's) layout
 _PACK_LAYOUT = ("inner_dims_pos", "outer_dims_perm", "static_inner_tiles")
 
@@ -2986,16 +2988,26 @@ def _pack_tile_contractions(module, run, npu_version):
             break
         run(propagate)
     _dump_stage(module, "propagated")
-    run("""
-    %loops = transform.structured.match ops{["scf.for"]} in %arg1
+    # (the loops carrying tiles: a persistent program's loop over its tiles
+    # carries only their index)
+    for lp in _walk(module.operation):
+        if lp.name == "scf.for" and any(
+            isinstance(r.type, RankedTensorType) for r in lp.results
+        ):
+            lp.attributes[_CARRIES_TILES] = UnitAttr.get(module.context)
+    run(f"""
+    %loops = transform.structured.match ops{{["scf.for"]}} attributes{{{_CARRIES_TILES}}} in %arg1
         : (!transform.any_op) -> !transform.any_op
-    transform.foreach %loops : !transform.any_op {
+    transform.foreach %loops : !transform.any_op {{
     ^bb0(%l: !transform.any_op):
       %lp, %hp = transform.air.hoist_loop_carried_pack %l
           : (!transform.any_op) -> (!transform.any_op, !transform.any_op)
-    }
+    }}
     transform.include @canonicalize_with_cse failures(propagate)
         (%arg1) : (!transform.any_op) -> ()""")
+    for lp in _walk(module.operation):
+        if _CARRIES_TILES in lp.attributes:
+            del lp.attributes[_CARRIES_TILES]
     # (the ops after the loop, now reading its results' unpacks)
     for _ in range(4):
         if not _pack_readers_of_unpacks(module, run):
@@ -5109,6 +5121,7 @@ def _works_on_tiles(op):
         if any(r > 2 for r in ranks):
             return False
         reduces += o.name == "linalg.reduce" and ranks[:2] == [2, 1]
+        reduces += o.name == "linalg.matmul"
     return reduces > 0
 
 
@@ -5888,6 +5901,54 @@ def _program_reruns(func, grid, bases):
     return True
 
 
+def _uniform_program_loops(func, grid):
+    """Make each loop of the body of `func` whose bounds depend on the
+    program run from 0 by 1, its index then computed from its iteration: a
+    persistent program's loop over its tiles, from the program's first by the
+    number of programs. A core's transfers in it then depend on the core
+    through their offsets, not only through the loop's bounds (which hoisting
+    them out of the herd loses). Whether every such loop runs as many
+    iterations in every program of `grid`."""
+    from air.dialects import arith
+
+    grid_env, programs = grid_programs(func, grid)
+    block = func.regions[0].blocks[0]
+    for loop in [o.operation for o in block.operations]:
+        if loop.name != "scf.for":
+            continue
+        bounds = [_owner(loop.operands[i]) for i in range(3)]
+        if all(b is not None and b.name == "arith.constant" for b in bounds):
+            continue
+        counts = set()
+        try:
+            for program in programs:
+                ev = _Eval({**grid_env, **program}, [EVAL_BUDGET])
+                lb, ub, step = (ev(loop.operands[i]) for i in range(3))
+                if step <= 0:
+                    raise _Decline("a loop step that is not positive")
+                counts.add(max(0, -(-(ub - lb) // step)))
+        except (_Decline, _Unknown) as e:
+            _log(e)
+            return False
+        if len(counts) != 1:
+            _log("programs running different numbers of iterations of a loop")
+            return False
+        t = loop.operands[0].type
+        lb, step = loop.operands[0], loop.operands[2]
+        body = loop.regions[0].blocks[0]
+        iv = body.arguments[0]
+        with InsertionPoint.at_block_begin(body), Location.unknown():
+            k = arith.MulIOp(iv, step).result
+            index = arith.AddIOp(lb, k).result
+        for u in [u for u in iv.uses if u.owner.operation != k.owner.operation]:
+            u.owner.operation.operands[u.operand_number] = index
+        with InsertionPoint(loop), Location.unknown():
+            c = lambda x: arith.ConstantOp(t, IntegerAttr.get(t, x)).result
+            loop.operands[0], loop.operands[1] = c(0), c(counts.pop())
+            loop.operands[2] = c(1)
+    return True
+
+
 def distribute_rows(asm_src, grid, bases, cores):
     """`asm_src` (specialized) with its kernel's loop over independent
     iterations of work on rows spread over at most `cores` cores (see
@@ -5923,10 +5984,13 @@ def distribute_rows(asm_src, grid, bases, cores):
             # the program goes on a core as it is, its loop's tiles whole. So
             # do loops one after another accumulating the same tiles (the
             # blocks of keys before a causal attention's diagonal, then those
-            # on it, masked).
+            # on it, masked). So does a persistent program's loop over its
+            # tiles, each a loop accumulating a product.
             if not _whole_tiles(m, func, grid, ctx):
                 return None
             func = _kernel_func(m)
+            if not _uniform_program_loops(func, grid):
+                return None
             return _on_cores(m, func, ctx, grid, bases, cores)
         if len(loops) != 1 or len(loops[0].results) or not _works_on_rows(loops[0]):
             return None
@@ -7713,6 +7777,7 @@ def compile_module(
         # A program's loop over independent iterations goes to its warps,
         # the cores of a herd: num_warps of them, a row of the array when
         # it is not given, never more.
+        on_cores = False
         if (
             launch_sizes is None
             and signature is not None
@@ -7733,6 +7798,7 @@ def compile_module(
                 _rows_cache[rkey] = distribute_rows(asm_src, grid, bases, cores)
             if _rows_cache[rkey] is not None:
                 asm_src = _rows_cache[rkey]
+                on_cores = True
 
         # Auto-generate a matmul tiling schedule when the IR is a plain matmul
         # and no user script is supplied. f32 matmul additionally turns on
@@ -7743,7 +7809,8 @@ def compile_module(
         user_script = npu_config.transform_tiling_script
         matmul_params = None
         matmul_dtype = None
-        if not user_script:
+        # (programs put on cores take the tile schedule, products included)
+        if not user_script and not on_cores:
             _mm_info = _detect_matmul(
                 asm_src.decode("utf-8", errors="ignore"), k_tail=k_tail
             )
