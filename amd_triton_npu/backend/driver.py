@@ -7277,6 +7277,38 @@ def _aircc_compile(
     return {"bin_path": bin_path, "insts_path": insts_path}
 
 
+#: relower's results, by (TTIR, the launch's scalars, grid)
+_relowered_cache = {}
+
+
+def relower(ttir, asm_src, specialized, grid, fp_fusion):
+    """`ttir` lowered to triton-shared's IR again, specialized for a launch
+    giving the scalars `specialized` ({position: value}) over `grid`, or None
+    when that leaves no fewer loads lowered element by element than
+    `asm_src`. A kernel clamping a block's offsets with tl.where(offs < M,
+    offs, 0) (Triton's persistent matmul tutorial) has its loads lowered as
+    gathers until M and the programs' ids are known; for a launch whose
+    programs keep the offsets in bounds, the clamp folds away and the loads
+    are blocks again."""
+    from .compiler import (
+        _allow_fp_contraction,
+        _optimize_ttsharedir,
+        _ttir_to_ttsharedir,
+        count_gathers,
+    )
+
+    try:
+        text = _ttir_to_ttsharedir(ttir, specialize=(specialized, grid))
+    except subprocess.CalledProcessError:
+        return None
+    if fp_fusion:
+        text = _allow_fp_contraction(text)
+    text = _optimize_ttsharedir(text, {})
+    if count_gathers(text) >= count_gathers(asm_src):
+        return None
+    return text.encode() if isinstance(asm_src, bytes) else text
+
+
 # Global cache: maps input hash -> (loaded .pyd module, launch function)
 # Persists across all NPULauncher instances for the process lifetime.
 # Bypasses the expensive MLIR pipeline on repeated dispatches of the same kernel.
@@ -7642,6 +7674,18 @@ def compile_module(
                 elif type(arg) is int and _used_scalar(asm_src, k):
                     specialized[k] = arg
         grid = (gridX, gridY, gridZ)
+        # A kernel whose loads triton-shared lowered element by element is
+        # lowered again from its TTIR with this launch's values (relower).
+        ttir = kernel_metadata[7] if len(kernel_metadata) > 7 else None
+        if ttir is not None:
+            rkey = (ttir, tuple(sorted(specialized.items())), grid)
+            if rkey not in _relowered_cache:
+                _relowered_cache[rkey] = relower(
+                    ttir, asm_src, specialized, grid, kernel_metadata[8]
+                )
+            if _relowered_cache[rkey] is not None:
+                asm_src = _relowered_cache[rkey]
+                static, computed = kernel_static_params(asm_src)
         if specialized or computed:
             spec_key = (asm_src, tuple(sorted(specialized.items())), grid)
             if spec_key not in _specialized_cache:

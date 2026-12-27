@@ -118,6 +118,38 @@ index a4ac9ef..b382d69 100644
  
      def get_active_torch_device(self):
          import torch
+diff --git a/include/triton-shared/Analysis/IntRangeModels.h b/include/triton-shared/Analysis/IntRangeModels.h
+new file mode 100644
+index 0000000..95022cf
+--- /dev/null
++++ b/include/triton-shared/Analysis/IntRangeModels.h
+@@ -0,0 +1,26 @@
++//===----------------------------------------------------------------------===//
++//
++// Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
++// SPDX-License-Identifier: MIT
++//
++//===----------------------------------------------------------------------===//
++
++#ifndef TRITON_SHARED_ANALYSIS_INTRANGEMODELS_H
++#define TRITON_SHARED_ANALYSIS_INTRANGEMODELS_H
++
++namespace mlir {
++class DialectRegistry;
++namespace triton {
++
++// Integer value ranges for the Triton ops that build index tensors
++// (tt.make_range, tt.splat, tt.broadcast, tt.expand_dims, tt.reshape), so
++// that MLIR's integer range analysis follows a block's offsets through them:
++// with the scalars a launch gives, `offs < M` of a block known to lie inside
++// M folds (int-range-optimizations), and a load whose offsets were clamped
++// with tl.where(offs < M, offs, 0) is a block again.
++void registerIntRangeModels(DialectRegistry &registry);
++
++} // namespace triton
++} // namespace mlir
++
++#endif
 diff --git a/include/triton-shared/Analysis/UseAnalysis.h b/include/triton-shared/Analysis/UseAnalysis.h
 index d4e6675..98a8034 100644
 --- a/include/triton-shared/Analysis/UseAnalysis.h
@@ -156,6 +188,184 @@ index f8e066a..3f84013 100644
  struct SplitConverter : public OpConversionPattern<triton::SplitOp> {
    using OpConversionPattern<triton::SplitOp>::OpConversionPattern;
  
+diff --git a/include/triton-shared/Transform/CMakeLists.txt b/include/triton-shared/Transform/CMakeLists.txt
+index 3f1a38e..2088828 100644
+--- a/include/triton-shared/Transform/CMakeLists.txt
++++ b/include/triton-shared/Transform/CMakeLists.txt
+@@ -1 +1,2 @@
+-add_subdirectory(AddLLVMDebugInfo)
+\ No newline at end of file
++add_subdirectory(AddLLVMDebugInfo)
++add_subdirectory(SpecializeLaunch)
+diff --git a/include/triton-shared/Transform/SpecializeLaunch/CMakeLists.txt b/include/triton-shared/Transform/SpecializeLaunch/CMakeLists.txt
+new file mode 100644
+index 0000000..159f110
+--- /dev/null
++++ b/include/triton-shared/Transform/SpecializeLaunch/CMakeLists.txt
+@@ -0,0 +1,3 @@
++set(LLVM_TARGET_DEFINITIONS Passes.td)
++mlir_tablegen(Passes.h.inc -gen-pass-decls --name SpecializeLaunch)
++add_public_tablegen_target(SpecializeLaunchTransformPassIncGen)
+diff --git a/include/triton-shared/Transform/SpecializeLaunch/Passes.h b/include/triton-shared/Transform/SpecializeLaunch/Passes.h
+new file mode 100644
+index 0000000..76863db
+--- /dev/null
++++ b/include/triton-shared/Transform/SpecializeLaunch/Passes.h
+@@ -0,0 +1,23 @@
++//===----------------------------------------------------------------------===//
++//
++// Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
++// SPDX-License-Identifier: MIT
++//
++//===----------------------------------------------------------------------===//
++
++#ifndef SPECIALIZE_LAUNCH_TRANSFORM_PASSES_H
++#define SPECIALIZE_LAUNCH_TRANSFORM_PASSES_H
++
++#include "mlir/Pass/Pass.h"
++
++namespace mlir {
++namespace triton {
++
++#define GEN_PASS_DECL
++#define GEN_PASS_REGISTRATION
++#include "triton-shared/Transform/SpecializeLaunch/Passes.h.inc"
++
++} // namespace triton
++} // namespace mlir
++
++#endif
+diff --git a/include/triton-shared/Transform/SpecializeLaunch/Passes.td b/include/triton-shared/Transform/SpecializeLaunch/Passes.td
+new file mode 100644
+index 0000000..45af2f4
+--- /dev/null
++++ b/include/triton-shared/Transform/SpecializeLaunch/Passes.td
+@@ -0,0 +1,30 @@
++//===----------------------------------------------------------------------===//
++//
++// Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
++// SPDX-License-Identifier: MIT
++//
++//===----------------------------------------------------------------------===//
++
++#ifndef SPECIALIZE_LAUNCH_TRANSFORM_PASSES
++#define SPECIALIZE_LAUNCH_TRANSFORM_PASSES
++
++include "mlir/Pass/PassBase.td"
++
++def SpecializeLaunch : Pass<"triton-specialize-launch", "mlir::ModuleOp"> {
++  let summary = "Specialize a kernel's TTIR for one launch";
++  let description = [{
++    The integer arguments a launch gives become constants, and each program
++    id is bounded by the grid (an arith.minui with the last id), so that
++    integer range analysis knows the offsets the launch's programs compute.
++  }];
++  let options = [
++    ListOption<"argIndices", "arg-indices", "int64_t",
++               "Positions of the arguments the launch gives">,
++    ListOption<"argValues", "arg-values", "int64_t",
++               "Their values, in the same order">,
++    ListOption<"grid", "grid", "int64_t",
++               "The launch's grid: programs along x, y and z">,
++  ];
++}
++
++#endif
+diff --git a/lib/Analysis/CMakeLists.txt b/lib/Analysis/CMakeLists.txt
+index f6acc55..46f1c3d 100644
+--- a/lib/Analysis/CMakeLists.txt
++++ b/lib/Analysis/CMakeLists.txt
+@@ -1,4 +1,5 @@
+ add_triton_library(TritonSharedAnalysis
++  IntRangeModels.cpp
+   MaskAnalysis.cpp
+   OpFoldResultUtils.cpp
+   PtrAnalysis.cpp
+diff --git a/lib/Analysis/IntRangeModels.cpp b/lib/Analysis/IntRangeModels.cpp
+new file mode 100644
+index 0000000..807849d
+--- /dev/null
++++ b/lib/Analysis/IntRangeModels.cpp
+@@ -0,0 +1,79 @@
++//===----------------------------------------------------------------------===//
++//
++// Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
++// SPDX-License-Identifier: MIT
++//
++//===----------------------------------------------------------------------===//
++
++#include "triton-shared/Analysis/IntRangeModels.h"
++
++#include "mlir/IR/DialectRegistry.h"
++#include "mlir/Interfaces/InferIntRangeInterface.h"
++#include "triton/Dialect/Triton/IR/Dialect.h"
++
++using namespace mlir;
++
++namespace {
++
++// (the interface's default here casts the concrete op to the interface,
++// which an external model's op is not until run time)
++void fromOptional(Operation *op, ArrayRef<IntegerValueRange> argRanges,
++                  SetIntLatticeFn setResultRange) {
++  intrange::detail::defaultInferResultRanges(cast<InferIntRangeInterface>(op),
++                                             argRanges, setResultRange);
++}
++
++bool isIntegerResult(Operation *op) {
++  return getElementTypeOrSelf(op->getResult(0).getType()).isSignlessInteger();
++}
++
++// tt.make_range: [start, end - 1].
++struct MakeRangeModel
++    : public InferIntRangeInterface::ExternalModel<MakeRangeModel,
++                                                   triton::MakeRangeOp> {
++  void inferResultRanges(Operation *op, ArrayRef<ConstantIntRanges>,
++                         SetIntRangeFn setResultRange) const {
++    auto range = cast<triton::MakeRangeOp>(op);
++    unsigned width = getElementTypeOrSelf(range.getType()).getIntOrFloatBitWidth();
++    setResultRange(range.getResult(),
++                   ConstantIntRanges::fromSigned(
++                       APInt(width, range.getStart(), /*isSigned=*/true),
++                       APInt(width, range.getEnd() - 1, /*isSigned=*/true)));
++  }
++  void inferResultRangesFromOptional(Operation *op,
++                                     ArrayRef<IntegerValueRange> argRanges,
++                                     SetIntLatticeFn setResultRange) const {
++    fromOptional(op, argRanges, setResultRange);
++  }
++};
++
++// An op whose elements are elements of its first operand: its range.
++template <typename OpTy>
++struct SameRangeModel
++    : public InferIntRangeInterface::ExternalModel<SameRangeModel<OpTy>, OpTy> {
++  void inferResultRanges(Operation *op, ArrayRef<ConstantIntRanges> argRanges,
++                         SetIntRangeFn setResultRange) const {
++    if (isIntegerResult(op))
++      setResultRange(op->getResult(0), argRanges[0]);
++  }
++  void inferResultRangesFromOptional(Operation *op,
++                                     ArrayRef<IntegerValueRange> argRanges,
++                                     SetIntLatticeFn setResultRange) const {
++    fromOptional(op, argRanges, setResultRange);
++  }
++};
++
++} // namespace
++
++void triton::registerIntRangeModels(DialectRegistry &registry) {
++  registry.addExtension(+[](MLIRContext *ctx, triton::TritonDialect *) {
++    triton::MakeRangeOp::attachInterface<MakeRangeModel>(*ctx);
++    triton::SplatOp::attachInterface<SameRangeModel<triton::SplatOp>>(*ctx);
++    triton::BroadcastOp::attachInterface<SameRangeModel<triton::BroadcastOp>>(
++        *ctx);
++    triton::ExpandDimsOp::attachInterface<
++        SameRangeModel<triton::ExpandDimsOp>>(*ctx);
++    triton::ReshapeOp::attachInterface<SameRangeModel<triton::ReshapeOp>>(
++        *ctx);
++  });
++}
 diff --git a/lib/Analysis/PtrAnalysis.cpp b/lib/Analysis/PtrAnalysis.cpp
 index d2e8e77..35a9d88 100644
 --- a/lib/Analysis/PtrAnalysis.cpp
@@ -343,6 +553,120 @@ index 904e6a1..485cb7a 100644
 -endif()
 \ No newline at end of file
 +endif()
+diff --git a/lib/Transform/CMakeLists.txt b/lib/Transform/CMakeLists.txt
+index 3f1a38e..2088828 100644
+--- a/lib/Transform/CMakeLists.txt
++++ b/lib/Transform/CMakeLists.txt
+@@ -1 +1,2 @@
+-add_subdirectory(AddLLVMDebugInfo)
+\ No newline at end of file
++add_subdirectory(AddLLVMDebugInfo)
++add_subdirectory(SpecializeLaunch)
+diff --git a/lib/Transform/SpecializeLaunch/CMakeLists.txt b/lib/Transform/SpecializeLaunch/CMakeLists.txt
+new file mode 100644
+index 0000000..697b17e
+--- /dev/null
++++ b/lib/Transform/SpecializeLaunch/CMakeLists.txt
+@@ -0,0 +1,11 @@
++add_triton_library(SpecializeLaunch
++  SpecializeLaunchPass.cpp
++
++  DEPENDS
++  SpecializeLaunchTransformPassIncGen
++
++  LINK_LIBS PUBLIC
++  MLIRIR
++  MLIRArithDialect
++  TritonIR
++)
+diff --git a/lib/Transform/SpecializeLaunch/SpecializeLaunchPass.cpp b/lib/Transform/SpecializeLaunch/SpecializeLaunchPass.cpp
+new file mode 100644
+index 0000000..1ff1229
+--- /dev/null
++++ b/lib/Transform/SpecializeLaunch/SpecializeLaunchPass.cpp
+@@ -0,0 +1,82 @@
++//===----------------------------------------------------------------------===//
++//
++// Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
++// SPDX-License-Identifier: MIT
++//
++//===----------------------------------------------------------------------===//
++
++#include "triton-shared/Transform/SpecializeLaunch/Passes.h"
++
++#include "mlir/Dialect/Arith/IR/Arith.h"
++#include "triton/Dialect/Triton/IR/Dialect.h"
++
++using namespace mlir;
++
++namespace mlir {
++namespace triton {
++#define GEN_PASS_DEF_SPECIALIZELAUNCH
++#include "triton-shared/Transform/SpecializeLaunch/Passes.h.inc"
++} // namespace triton
++} // namespace mlir
++
++namespace {
++
++struct SpecializeLaunchPass
++    : public triton::impl::SpecializeLaunchBase<SpecializeLaunchPass> {
++  using SpecializeLaunchBase::SpecializeLaunchBase;
++
++  void runOnOperation() override {
++    if (argIndices.size() != argValues.size()) {
++      getOperation().emitError("arg-indices and arg-values differ in length");
++      return signalPassFailure();
++    }
++    getOperation().walk([&](triton::FuncOp func) {
++      if (func.isDeclaration())
++        return;
++      Block &entry = func.getBody().front();
++      OpBuilder b = OpBuilder::atBlockBegin(&entry);
++      for (auto [index, value] : llvm::zip(argIndices, argValues)) {
++        if (index < 0 || index >= (int64_t)entry.getNumArguments())
++          continue;
++        BlockArgument arg = entry.getArgument(index);
++        auto type = dyn_cast<IntegerType>(arg.getType());
++        if (!type)
++          continue;
++        Value c = arith::ConstantOp::create(
++            b, func.getLoc(), b.getIntegerAttr(type, value));
++        arg.replaceAllUsesWith(c);
++      }
++      // Program ids along an axis of the grid lie below its size.
++      func.walk([&](Operation *op) {
++        auto axisOf = [&](triton::ProgramIDDim dim) -> int64_t {
++          return static_cast<int64_t>(dim);
++        };
++        if (auto pid = dyn_cast<triton::GetProgramIdOp>(op)) {
++          int64_t axis = axisOf(pid.getAxis());
++          if (axis >= (int64_t)grid.size() || grid[axis] < 1)
++            return;
++          OpBuilder after(pid);
++          after.setInsertionPointAfter(pid);
++          Value last = arith::ConstantOp::create(
++              after, pid.getLoc(),
++              after.getIntegerAttr(pid.getType(), grid[axis] - 1));
++          Value bounded =
++              arith::MinUIOp::create(after, pid.getLoc(), pid, last);
++          pid.getResult().replaceAllUsesExcept(bounded,
++                                               bounded.getDefiningOp());
++        } else if (auto num = dyn_cast<triton::GetNumProgramsOp>(op)) {
++          int64_t axis = axisOf(num.getAxis());
++          if (axis >= (int64_t)grid.size() || grid[axis] < 1)
++            return;
++          OpBuilder at(num);
++          Value n = arith::ConstantOp::create(
++              at, num.getLoc(), at.getIntegerAttr(num.getType(), grid[axis]));
++          num.getResult().replaceAllUsesWith(n);
++          num.erase();
++        }
++      });
++    });
++  }
++};
++
++} // namespace
 diff --git a/test/Conversion/TritonToStructured/addptr_unit_dim_reshape.mlir b/test/Conversion/TritonToStructured/addptr_unit_dim_reshape.mlir
 new file mode 100644
 index 0000000..efe0d88
@@ -541,3 +865,33 @@ index 0000000..4936e87
 +    tt.return
 +  }
 +}
+diff --git a/tools/triton-shared-opt/RegisterTritonSharedDialects.h b/tools/triton-shared-opt/RegisterTritonSharedDialects.h
+index 343cbe9..271fead 100644
+--- a/tools/triton-shared-opt/RegisterTritonSharedDialects.h
++++ b/tools/triton-shared-opt/RegisterTritonSharedDialects.h
+@@ -27,6 +27,7 @@
+ #include "triton/Dialect/TritonNvidiaGPU/IR/Dialect.h"
+ #include "triton/Dialect/TritonNvidiaGPU/Transforms/Passes.h"
+ 
++#include "triton-shared/Analysis/IntRangeModels.h"
+ #include "triton-shared/Conversion/StructuredToMemref/Passes.h"
+ #include "triton-shared/Conversion/TritonArithToLinalg/Passes.h"
+ #include "triton-shared/Conversion/TritonPtrToMemref/Passes.h"
+@@ -38,6 +39,7 @@
+ #include "triton-shared/Dialect/TritonStructured/IR/TritonStructuredDialect.h"
+ #include "triton-shared/Dialect/TritonTilingExt/IR/TritonTilingExtDialect.h"
+ #include "triton-shared/Transform/AddLLVMDebugInfo/Passes.h"
++#include "triton-shared/Transform/SpecializeLaunch/Passes.h"
+ 
+ #include "mlir/InitAllPasses.h"
+ 
+@@ -53,6 +55,9 @@ inline void registerTritonSharedDialects(mlir::DialectRegistry &registry) {
+   mlir::triton::registerTritonArithToLinalgPasses();
+   mlir::triton::registerStructuredToMemrefPasses();
+   mlir::triton::registerAddLLVMDebugInfoPass();
++  mlir::triton::registerSpecializeLaunch();
++
++  mlir::triton::registerIntRangeModels(registry);
+ 
+   // TODO: register Triton & TritonGPU passes
+   registry.insert<
