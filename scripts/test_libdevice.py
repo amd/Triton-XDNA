@@ -88,6 +88,54 @@ check(
     "a kernel with none: left as it is, unmarked",
 )
 
+import re  # noqa: E402
+
+import air.passmanager  # noqa: E402
+import triton.language as tl  # noqa: E402
+from triton.language.extra import libdevice  # noqa: E402
+
+
+@triton.jit
+def asin_col_sums(X, Y, M, N, BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr):
+    """Each column's sum of asin, in tiles of BLOCK_M rows: a tile schedule
+    with no product (as tutorial 05's dwdb)."""
+    cols = tl.program_id(0) * BLOCK_N + tl.arange(0, BLOCK_N)
+    acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
+    for i in range(0, M, BLOCK_M):
+        rows = i + tl.arange(0, BLOCK_M)
+        mask = (rows[:, None] < M) & (cols[None, :] < N)
+        x = tl.load(X + rows[:, None] * N + cols[None, :], mask=mask, other=0.0)
+        acc += libdevice.asin(x)
+    tl.store(Y + cols, tl.sum(acc, axis=0), mask=cols < N)
+
+
+print("a tile schedule with no product:")
+G, N = 37, 1024
+grid = (triton.cdiv(N, 128), 1, 1)
+k = asin_col_sums.warmup(
+    torch.zeros(G, N), torch.zeros(N), G, N, BLOCK_M=32, BLOCK_N=128, grid=grid
+)
+src = k.asm["ttsharedir"]
+src = src if isinstance(src, bytes) else src.encode()
+src = drv.specialize_kernel(src, {2: G, 3: N}, grid)
+apart = {i: ((i + 1) << 32, 4) for i in range(2)}
+out = drv.distribute_rows(src, grid, apart, 4)
+ctx = Context()
+m = Module.parse(out.decode(), context=ctx) if out else None
+if m is not None:
+    air.passmanager.PassManager.parse(
+        "builtin.module(air-resolve-tensor-opoperand-conflicts,"
+        "air-override-memref-memory-space{scope=func memory-space=1})",
+        context=ctx,
+    ).run(m.operation)
+info = drv._detect_tiles(m) if m is not None else None
+check(info is not None, f"a tile schedule: {info}")
+if info:
+    drv._schedule_tiles(m, ctx, **info)
+    t = str(m)
+    check(not re.search(r"math\.asin.*vector", t), "its vector asin expanded")
+    check(drv._BF16_EMULATION in m.operation.attributes, "marked for bf16 emulation")
+
 if failures:
     print(f"{len(failures)} check(s) failed")
     sys.exit(1)

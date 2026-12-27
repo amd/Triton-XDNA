@@ -2578,7 +2578,8 @@ module attributes {{transform.with_named_sequence}} {{
     %vfolded = transform.air.fold_unit_extent_dims %vfold
         : (!transform.any_op) -> !transform.any_op""")
         _fold_cast_round_trips(module)
-        _expand_vector_math(module)
+    # (in either schedule, a product's or not)
+    _expand_vector_math(module)
 
 
 #: math the vector unit has no form of (its transcendentals are exp2 and
