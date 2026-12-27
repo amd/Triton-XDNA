@@ -2286,8 +2286,9 @@ module attributes {{transform.with_named_sequence}} {{
 
 def _detect_tiles(module):
     """The schedule parameters of a kernel `distribute_rows` put on cores
-    whose body accumulates 2-D tiles in a loop and reduces them along one dim
-    (see _works_on_tiles): {"types": the float element types, "npu_version"};
+    whose body accumulates 2-D tiles in a loop and reduces them along one dim,
+    or accumulates products of them (a persistent program's loops, see
+    _loops_over_products): {"types": the float element types, "npu_version"};
     None otherwise."""
     foralls = [
         o
@@ -2296,7 +2297,7 @@ def _detect_tiles(module):
         and "mapping" in o.attributes
         and str(o.attributes["mapping"]) == _CORES_MAPPING
     ]
-    if not foralls or not all(_works_on_tiles(f) for f in foralls):
+    if not foralls or not all(_works_on_tiles(f, products=True) for f in foralls):
         return None
     # A tile is partial along its rows only: a part of its columns (the last
     # program's, when the columns are not a multiple of the tile) would need
@@ -5097,10 +5098,11 @@ def _whole_tiles(m, func, grid, ctx):
 _TILE_CONTRACTIONS = ("linalg.matmul", "linalg.transpose")
 
 
-def _works_on_tiles(op):
+def _works_on_tiles(op, products=False):
     """Whether the linalg ops in `op` work on 2-D tiles: elementwise ops,
     fills, products and transposes of them, with at least one reduction of a
-    tile along one dim (to a 1-D tensor)."""
+    tile along one dim (to a 1-D tensor), or with `products`, at least one
+    product."""
     reduces = 0
     for o in _walk(op):
         if not o.name.startswith("linalg.") or o.name in _LINALG_BODY_OPS:
@@ -5121,8 +5123,22 @@ def _works_on_tiles(op):
         if any(r > 2 for r in ranks):
             return False
         reduces += o.name == "linalg.reduce" and ranks[:2] == [2, 1]
-        reduces += o.name == "linalg.matmul"
+        reduces += products and o.name == "linalg.matmul"
     return reduces > 0
+
+
+def _loops_over_products(loops):
+    """Whether one of `loops` runs loops that accumulate a product of tiles:
+    a persistent program's loop over its tiles, each a K loop."""
+    for loop in loops:
+        for o in _walk(loop):
+            if o == loop or o.name != "scf.for":
+                continue
+            if any(isinstance(r.type, RankedTensorType) for r in o.results) and any(
+                x.name == "linalg.matmul" for x in _walk(o)
+            ):
+                return True
+    return False
 
 
 def _fill_the_rest(op):
@@ -5942,11 +5958,61 @@ def _uniform_program_loops(func, grid):
             index = arith.AddIOp(lb, k).result
         for u in [u for u in iv.uses if u.owner.operation != k.owner.operation]:
             u.owner.operation.operands[u.operand_number] = index
+        n = counts.pop()
         with InsertionPoint(loop), Location.unknown():
             c = lambda x: arith.ConstantOp(t, IntegerAttr.get(t, x)).result
-            loop.operands[0], loop.operands[1] = c(0), c(counts.pop())
+            loop.operands[0], loop.operands[1] = c(0), c(n)
             loop.operands[2] = c(1)
+        _carried_inductions_computed(loop, n)
     return True
+
+
+def _carried_inductions_computed(loop, n):
+    """In `loop` (from 0 by 1, `n` iterations), compute each integer it
+    carries that each iteration adds a value from outside the loop to (a
+    persistent kernel's second count of its tiles) from the iteration: its
+    initial value plus the iteration times the step. The loop then carries
+    none of them (canonicalize drops them)."""
+    from air.dialects import arith
+
+    body = loop.regions[0].blocks[0]
+    iv = body.arguments[0]
+    yld = list(body.operations)[-1]
+    for k, arg in enumerate(list(body.arguments)[1:]):
+        if not isinstance(arg.type, IntegerType):
+            continue
+        add = _owner(yld.operands[k])
+        if add is None or add.name != "arith.addi":
+            continue
+        if arg not in (add.operands[0], add.operands[1]):
+            continue
+        step = add.operands[1] if add.operands[0] == arg else add.operands[0]
+        if _defined_in(step, loop):
+            continue
+        init = loop.operands[3 + k]
+        if iv.type != arg.type:
+            continue
+        with InsertionPoint.at_block_begin(body), Location.unknown():
+            at = arith.AddIOp(init, arith.MulIOp(iv, step).result).result
+        for u in [u for u in arg.uses if u.owner.operation != at.owner.operation]:
+            u.owner.operation.operands[u.operand_number] = at
+        with InsertionPoint(loop), Location.unknown():
+            count = arith.ConstantOp(arg.type, IntegerAttr.get(arg.type, n)).result
+            end = arith.AddIOp(init, arith.MulIOp(count, step).result).result
+        loop.results[k].replace_all_uses_with(end)
+        yld.operands[k] = arg
+
+
+def _defined_in(v, op):
+    """Whether value `v` is defined in `op` (an op of its regions, or one of
+    their arguments)."""
+    o = _owner(v) if isinstance(v, OpResult) else v.owner.owner
+    while o is not None:
+        if o == op:
+            return True
+        o = o.parent
+        o = o.operation if o is not None else None
+    return False
 
 
 def distribute_rows(asm_src, grid, bases, cores):
@@ -5979,7 +6045,11 @@ def distribute_rows(asm_src, grid, bases, cores):
             if _stored_shifted(func.operation, func, grid, bases):
                 m.operation.attributes[_SHIFTED_IN_PLACE] = UnitAttr.get(ctx)
             return _on_cores(m, func, ctx, grid, bases, cores)
-        if all(len(lp.results) for lp in loops) and _works_on_tiles(func.operation):
+        if all(len(lp.results) for lp in loops) and (
+            _works_on_tiles(func.operation)
+            or _loops_over_products(loops)
+            and _works_on_tiles(func.operation, products=True)
+        ):
             # A loop accumulating tiles (its results), then reductions of them:
             # the program goes on a core as it is, its loop's tiles whole. So
             # do loops one after another accumulating the same tiles (the
