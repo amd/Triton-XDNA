@@ -2955,7 +2955,8 @@ def _pack_tile_contractions(module, run, npu_version):
           : (!transform.any_op) -> (!transform.any_op)
     }}""" + propagate)
     # A block read from memory in the order it lies there (its last dim the
-    # source's contiguous one): the DMA that packs it then moves runs of
+    # source's contiguous one: the last, or the first of a column-major
+    # operand, as tutorial 09's B): the DMA that packs it then moves runs of
     # elements, where the other order would step by one element in an outer
     # dim (a 2-byte step, which a DMA does not take).
     transposes, k = "", 0
@@ -2965,7 +2966,7 @@ def _pack_tile_contractions(module, run, npu_version):
             continue
         dims = [int(d) for d in pack.attributes["inner_dims_pos"]]
         rank = RankedTensorType(pack.operands[0].type).rank
-        if len(dims) != 2 or dims[-1] == rank - 1:
+        if len(dims) != 2 or dims[-1] == _contiguous_dim(src.operands[0], rank):
             continue
         users = [u.owner for u in pack.results[0].uses]
         if len(users) != 1 or users[0].name != "linalg.generic":
@@ -3024,6 +3025,103 @@ def _pack_tile_contractions(module, run, npu_version):
         : (!transform.any_op) -> !transform.any_op
     transform.apply_licm to %fl : !transform.any_op""")
     _merge_alike_packs(module)
+
+
+def _transposed_b_operands(module):
+    """In `module`, a matmul whose B is a tile filled by one copy from a view
+    whose first dim (K) is the contiguous one (a column-major B, as tutorial
+    09's) and only read as a tensor: B filled in the view's order instead,
+    a buffer of the transposed shape (N x K), which the matmul reads
+    transposed (its indexing maps). The DMA filling it then moves runs of
+    elements; into a K x N buffer it would step by one element (a 2-byte
+    step, which a DMA does not take). Whether any was."""
+    from air.dialects import bufferization, memref
+
+    changed = False
+    d = [AffineDimExpr.get(x, module.context) for x in range(3)]
+    maps = lambda b_dims: ArrayAttr.get(  # noqa: E731
+        [
+            AffineMapAttr.get(AffineMap.get(3, 0, [d[0], d[2]])),
+            AffineMapAttr.get(AffineMap.get(3, 0, [d[i] for i in b_dims])),
+            AffineMapAttr.get(AffineMap.get(3, 0, [d[0], d[1]])),
+        ]
+    )
+    for mm in [o for o in _walk(module.operation) if o.name == "linalg.matmul"]:
+        if str(mm.attributes["indexing_maps"]) != str(maps([2, 1])):
+            continue
+        b = _owner(mm.operands[1])
+        if b is None or b.name != "bufferization.to_tensor":
+            continue
+        buf = b.operands[0]
+        a = _owner(buf)
+        if a is None or a.name != "memref.alloc":
+            continue
+        t = MemRefType(buf.type)
+        uses = [u.owner.operation for u in buf.uses]
+        copies = [o for o in uses if o.name == "memref.copy"]
+        if (
+            t.rank != 2
+            or not t.has_static_shape
+            or len(copies) != 1
+            or copies[0].operands[1] != buf
+            or len(uses) != 2
+            or len(list(b.results[0].uses)) != 1
+        ):
+            continue
+        src = _owner(copies[0].operands[0])
+        if src is None or src.name != "memref.reinterpret_cast":
+            continue
+        if _contiguous_dim(src.results[0], 2) != 0:
+            continue
+        (s0, s1), _ = MemRefType(src.results[0].type).get_strides_and_offset()
+        k, n = t.shape
+        offsets = [src.operands[x] for x in _segment(src, 1)]
+        with InsertionPoint(copies[0]), Location.unknown(module.context):
+            src_t = memref.ReinterpretCastOp(
+                MemRefType.get(
+                    [n, k],
+                    t.element_type,
+                    Attribute.parse(f"strided<[{s1}, {s0}], offset: ?>"),
+                ),
+                src.operands[0],
+                offsets,
+                [],
+                [],
+                DenseI64ArrayAttr.get([ShapedType.get_dynamic_size()]),
+                DenseI64ArrayAttr.get([n, k]),
+                DenseI64ArrayAttr.get([s1, s0]),
+            ).result
+            buf_t = memref.AllocOp(
+                MemRefType.get([n, k], t.element_type, memory_space=t.memory_space),
+                [],
+                [],
+            ).result
+            memref.CopyOp(src_t, buf_t)
+            b_t = bufferization.ToTensorOp(
+                RankedTensorType.get([n, k], t.element_type),
+                buf_t,
+                restrict=True,
+                writable=True,
+            ).result
+        mm.attributes["indexing_maps"] = maps([1, 2])
+        mm.operands[1] = b_t
+        copies[0].erase()
+        b.erase()
+        a.erase()
+        changed = True
+    return changed
+
+
+def _contiguous_dim(buf, rank):
+    """The dim of memref `buf` (of `rank` dims) whose elements are next to
+    one another: the one of stride 1, the last when none is known to be."""
+    t = MemRefType(buf.type)
+    try:
+        strides, _ = t.get_strides_and_offset()
+    except ValueError:
+        return rank - 1
+    unit = [d for d, x in enumerate(strides) if x == 1]
+    return unit[0] if len(unit) == 1 else rank - 1
 
 
 def _merge_alike_packs(module):
@@ -6252,6 +6350,12 @@ def _ttshared_to_air(
         )
         air_context = air.ir.Context()
         air_module = Module.parse(mod, context=air_context)
+        if matmul_info is not None:
+            # (the matmul schedule stages its operands in L2 as they are
+            # filled; the tile schedule packs them from the host itself)
+            with air_context:
+                if _transposed_b_operands(air_module):
+                    matmul_info = {**matmul_info, "b_k_contiguous": True}
         pm = air.passmanager.PassManager.parse(pipeline, context=air_context)
         pm.run(air_module.operation)
         # MLIR-AIR compilation step 2: tiling the launch body
