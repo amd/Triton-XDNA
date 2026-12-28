@@ -14,7 +14,15 @@ fixture:
   persistent program); a K loop alone (one tile a program) does not;
 - a kernel clamping a block's rows with tl.where(offs < M, offs, 0) is lowered
   again for a launch keeping every program's rows below M, its loads then
-  blocks; for a launch where they pass M it is not.
+  blocks; for a launch where they pass M it is not;
+- a persistent program's block a core holds is not split; one it does not
+  is split in the fewest parts that fit, the larger dim halved first;
+- the rest of a packed tile the host fills part of is boxes covering exactly
+  the elements outside the part;
+- a tile wholly past the matrix moves back as far as its end passes the
+  edge, a partial one as far as its part falls short, a whole one not;
+- a core buffer copied whole into another, then only read, is read in place
+  when nothing writes the first after the copy; not when something does.
 
 Needs no NPU.
 """
@@ -159,7 +167,12 @@ def relowered(M):
 
     src = triton.compiler.ASTSource(
         fn=clamp_rows,
-        signature={"x_ptr": "*fp32", "y_ptr": "*fp32", "M": "i32", "BLOCK": "constexpr"},
+        signature={
+            "x_ptr": "*fp32",
+            "y_ptr": "*fp32",
+            "M": "i32",
+            "BLOCK": "constexpr",
+        },
         constexprs={"BLOCK": 64},
     )
     target = triton.runtime.driver.active.get_current_target()
@@ -180,6 +193,163 @@ check(before > 0, f"lowered for any M, its loads are gathers ({before})")
 check(after == 0, "M 256 over 4 programs of 64 rows: blocks")
 _, after = relowered(200)
 check(after is None, "M 200: the last program's rows pass M, not lowered again")
+
+
+print("A persistent program's block split among sub-programs:")
+BLOCKS = """
+func.func @k(%a: tensor<{m}x{k}xf16>, %b: tensor<{k}x{n}xf16>, %c: memref<*xf16>,
+             %t: i32) {{
+  %c0 = arith.constant 0 : i32
+  %c1 = arith.constant 1 : i32
+  %z = arith.constant 0.0 : f32
+  %e = tensor.empty() : tensor<{m}x{n}xf32>
+  %f = linalg.fill ins(%z : f32) outs(%e : tensor<{m}x{n}xf32>) -> tensor<{m}x{n}xf32>
+  scf.for %j = %c0 to %t step %c1 : i32 {{
+    %p = scf.for %i = %c0 to %t step %c1 iter_args(%acc = %f) -> (tensor<{m}x{n}xf32>) : i32 {{
+      %q = linalg.matmul ins(%a, %b : tensor<{m}x{k}xf16>, tensor<{k}x{n}xf16>)
+          outs(%acc : tensor<{m}x{n}xf32>) -> tensor<{m}x{n}xf32>
+      scf.yield %q : tensor<{m}x{n}xf32>
+    }}
+    %o = tensor.empty() : tensor<{m}x{n}xf16>
+    %h = linalg.generic {{indexing_maps = [affine_map<(d0, d1) -> (d0, d1)>,
+        affine_map<(d0, d1) -> (d0, d1)>], iterator_types = ["parallel", "parallel"]}}
+        ins(%p : tensor<{m}x{n}xf32>) outs(%o : tensor<{m}x{n}xf16>) {{
+    ^bb0(%x: f32, %y: f16):
+      %r = arith.truncf %x : f32 to f16
+      linalg.yield %r : f16
+    }} -> tensor<{m}x{n}xf16>
+    %v = memref.reinterpret_cast %c to offset: [0], sizes: [{m}, {n}], strides: [{n}, 1]
+        : memref<*xf16> to memref<{m}x{n}xf16, strided<[{n}, 1]>>
+    bufferization.materialize_in_destination %h in writable %v
+        : (tensor<{m}x{n}xf16>, memref<{m}x{n}xf16, strided<[{n}, 1]>>) -> ()
+  }}
+  return
+}}
+"""
+for (m_, n_, k_), want in (
+    ((64, 64, 64), None),
+    ((128, 128, 64), (2, 2)),
+    ((128, 256, 64), (2, 4)),
+):
+    got = drv._block_parts(BLOCKS.format(m=m_, n=n_, k=k_))
+    check(got == want, f"{m_}x{n_}x{k_} f16: {want} ({got})")
+
+print("The rest of a packed tile the host fills part of:")
+
+
+def rest_exact(extents, dims, tiles, perm, shape):
+    import itertools
+
+    import numpy as np
+
+    rank = len(extents)
+    inside = np.zeros(shape, bool)
+    cover = np.zeros(shape, int)
+    for at in itertools.product(*[range(n) for n in shape]):
+        inside[at] = all(
+            at[perm.index(d)] * tiles[dims.index(d)] + at[rank + dims.index(d)]
+            < extents[d]
+            for d in range(rank)
+        )
+    for offs, sizes in drv._packed_rest(extents, dims, tiles, perm, shape):
+        cover[tuple(slice(o, o + z) for o, z in zip(offs, sizes))] += 1
+    return bool(((cover == 1) == ~inside).all() and (cover <= 1).all())
+
+
+for args in (
+    ([48, 64], [0, 1], [8, 8], [0, 1], [8, 8, 8, 8]),
+    ([44, 36], [0, 1], [8, 8], [1, 0], [8, 8, 8, 8]),
+    ([5, 3], [1, 0], [4, 2], [1, 0], [2, 4, 4, 2]),
+    ([64, 64], [0, 1], [8, 8], [0, 1], [8, 8, 8, 8]),
+):
+    check(rest_exact(*args), f"extents {args[0]}: each element outside once")
+
+print("How far a tile passes the matrix's edge:")
+EDGE = """
+func.func @k(%s: index) -> index {
+  %c32 = arith.constant 32 : index
+  %c64 = arith.constant 64 : index
+  %e = arith.addi %s, %c64 : index
+  %lo = arith.minsi %e, %c32 : index
+  %hi = arith.maxsi %lo, %s : index
+  %x = arith.subi %hi, %s : index
+  return %x : index
+}
+"""
+
+
+def past_edge(start):
+    from air.dialects import arith, func as fn
+    from air.ir import InsertionPoint, IntegerAttr, IndexType, Location
+
+    with Context() as ctx, Location.unknown():
+        m = Module.parse(EDGE)
+        f = _kernel_func(m)
+        block = f.regions[0].blocks[0]
+        ret = list(block.operations)[-1]
+        with InsertionPoint(ret):
+            c = arith.ConstantOp(
+                IndexType.get(), IntegerAttr.get(IndexType.get(), start)
+            )
+            block.arguments[0].replace_all_uses_with(c.result)
+            back = drv._past_edge(ret.operands[0], 64)
+        ret.operands[0] = back
+        air.passmanager.PassManager.parse(
+            "builtin.module(canonicalize)", context=ctx
+        ).run(m.operation)
+        cst = [o for o in _kernel_func(m).regions[0].blocks[0].operations][0]
+        return IntegerAttr(cst.attributes["value"]).value
+
+
+for start, want in ((96, 128), (0, 32), (-64, 0)):
+    got = past_edge(start)
+    check(got == want, f"a 64 tile from {start}, edge 32: back {want} ({got})")
+
+print("A core buffer copied whole into another, then only read:")
+SHARE = """
+func.func @k(%h: memref<6x8xbf16>, %n: index) -> vector<8xbf16> {{
+  %c0 = arith.constant 0 : index
+  %c1 = arith.constant 1 : index
+  %z = arith.constant 0.0 : bf16
+  %a = memref.alloc() : memref<8x8xbf16, 2 : i32>
+  %pa = memref.subview %a[0, 0] [6, 8] [1, 1]
+      : memref<8x8xbf16, 2 : i32> to memref<6x8xbf16, strided<[8, 1]>, 2 : i32>
+  %r = scf.for %i = %c0 to %n step %c1 iter_args(%v = %z) -> (bf16) {{
+    memref.copy %h, %pa : memref<6x8xbf16> to memref<6x8xbf16, strided<[8, 1]>, 2 : i32>
+    %b = memref.alloc() : memref<8x8xbf16, 2 : i32>
+    memref.copy %a, %b : memref<8x8xbf16, 2 : i32> to memref<8x8xbf16, 2 : i32>
+    %pb = memref.subview %b[0, 0] [6, 8] [1, 1]
+        : memref<8x8xbf16, 2 : i32> to memref<6x8xbf16, strided<[8, 1]>, 2 : i32>
+    memref.copy %pa, %pb : memref<6x8xbf16, strided<[8, 1]>, 2 : i32>
+        to memref<6x8xbf16, strided<[8, 1]>, 2 : i32>
+    %x = memref.load %b[%c0, %c0] : memref<8x8xbf16, 2 : i32>
+    {after}
+    memref.dealloc %b : memref<8x8xbf16, 2 : i32>
+    scf.yield %x : bf16
+  }}
+  %w = vector.broadcast %r : bf16 to vector<8xbf16>
+  return %w : vector<8xbf16>
+}}
+"""
+
+
+def shared(after):
+    with Context():
+        m = Module.parse(SHARE.format(after=after))
+        drv._share_refilled_tiles(m)
+        return str(m)
+
+
+text = shared("")
+check(
+    text.count("memref.alloc()") == 1 and text.count("memref.copy") == 1,
+    "read in place: the second buffer and both copies gone",
+)
+text = shared("memref.store %z, %a[%c0, %c0] : memref<8x8xbf16, 2 : i32>")
+check(
+    text.count("memref.alloc()") == 2,
+    "the first written after the copy: left as it is",
+)
 
 if failures:
     print(f"{len(failures)} check(s) failed")

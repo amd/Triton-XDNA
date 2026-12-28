@@ -10,8 +10,9 @@ The scalar IR each conversion builds is interpreted here over every f16 value
 (f32 -> f16), against numpy's conversions with the documented exception:
 f16 subnormals become 0 in bf16. Then a module with a contraction over f16
 tiles is rewritten and its tiles checked: bf16 throughout, converted in place
-after their DMA; a tile filled in parts is not, and its conversions go element
-by element.
+after their DMA; a tile a DMA fills a block of (a tile past a boundary) too,
+converting that block alone; a tile filled in parts through views is not, and
+its conversions go element by element.
 
 Runs on the air Python bindings; no NPU. Exits 77 when air is not installed.
 """
@@ -257,6 +258,33 @@ module {
 """
 
 
+# A DMA fills the first 6 of the tile's 8 rows (the rows in a matrix of 6):
+# the tile is converted where the DMA writes, rows 0 to 6, not the rest (which
+# holds what was there: converted again, it would change).
+BLOCK = TILE.replace(
+    "air.dma_memcpy_nd (%a[] [] [], %b[] [] [])",
+    "air.dma_memcpy_nd (%a[0] [48] [1], %b[0] [48] [1])",
+)
+
+
+def check_block_tile():
+    from air.ir import Context, Location, Module
+    from triton.backends.amd_triton_npu import bfp16_rewrite
+
+    print("an f16 tile a DMA fills a block of:")
+    with Context(), Location.unknown():
+        m = Module.parse(BLOCK)
+        n = bfp16_rewrite.emulate_f16(m)
+        text = str(m)
+    check(n == 1, f"one tile converted ({n})")
+    check("xf16, 2>" not in text, "the tile is bf16")
+    loop = text[text.index("scf.for") :].split("\n")[0]
+    check(
+        "%c0" in loop and "%c48" in loop,
+        f"the conversion runs over the block alone ({loop.strip()})",
+    )
+
+
 def check_partial_tile():
     from air.ir import Context, Location, Module
     from triton.backends.amd_triton_npu import bfp16_rewrite
@@ -325,6 +353,7 @@ def main():
         check_f16_to_f32()
         check_f32_to_f16()
     check_tile_rewrite()
+    check_block_tile()
     check_partial_tile()
     if failures:
         print(f"{len(failures)} check(s) failed")
