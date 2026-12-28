@@ -7000,8 +7000,11 @@ def _uniform_program_loops(func, grid, bases):
             _log(e)
             return False
         uneven = len(counts) != 1
+        # (programs with no iteration of it, as a grouped GEMM's programs
+        # past a small group's tiles: they run its last tile instead)
+        idle = uneven and min(counts) < 1
         if uneven and (
-            min(counts) < 1
+            max(counts) < 1
             or len(loop.results)
             or not _program_reruns(func, grid, bases, across=True)
         ):
@@ -7013,7 +7016,7 @@ def _uniform_program_loops(func, grid, bases):
         iv = body.arguments[0]
         with InsertionPoint.at_block_begin(body), Location.unknown():
             trip = iv
-            if uneven:
+            if uneven and not idle:
                 # the program's last iteration: (ub - lb - 1) / step
                 one = arith.ConstantOp(t, IntegerAttr.get(t, 1)).result
                 span = arith.SubIOp(arith.SubIOp(ub, lb).result, one).result
@@ -7021,7 +7024,11 @@ def _uniform_program_loops(func, grid, bases):
                 trip = arith.MinSIOp(iv, last).result
             k = arith.MulIOp(trip, step).result
             index = arith.AddIOp(lb, k).result
-        first = (trip if uneven else k).owner.operation
+            if idle:
+                # past its own: the loop's last index, ub - 1
+                one = arith.ConstantOp(t, IntegerAttr.get(t, 1)).result
+                index = arith.MinSIOp(index, arith.SubIOp(ub, one).result).result
+        first = (trip if uneven and not idle else k).owner.operation
         for u in [u for u in iv.uses if u.owner.operation != first]:
             u.owner.operation.operands[u.operand_number] = index
         n = max(counts)
@@ -8659,9 +8666,122 @@ _relowered_cache = {}
 _windows_cache = {}
 
 
-def _lower_for_launch(ttir, specialized, grid, fp_fusion, parts=None):
+#: the most elements of an integer argument read as a table
+_MAX_TABLE = 4096
+
+
+def _launch_tables(args, params):
+    """The integer tensors of a launch's arguments small enough to give its
+    kernel as tables (`triton-fold-table-loads`): {position among the
+    kernel's parameters: [elements]}. The kernel reads them at the launch's
+    run; given then, the values are the ones it would read."""
+    import torch
+
+    tables = {}
+    for k, i in enumerate(params):
+        arg = args[i]
+        dtype = getattr(arg, "dtype", None)
+        if dtype is None or dtype.is_floating_point or dtype == torch.bool:
+            continue
+        if not hasattr(arg, "numel") or arg.numel() > _MAX_TABLE:
+            continue
+        tables[k] = [int(x) for x in arg.reshape(-1).tolist()]
+    return tables
+
+
+def _extern_args(asm_src, grid, first):
+    """For each argument of the kernel in `asm_src` from position `first`
+    standing for memory the launch does not pass (`triton-extern-buffers`,
+    its address in npu.extern_buffers): (its address, the first and last
+    byte any program over `grid` reads or writes past it, whether one
+    writes, the bytes of its elements). None when an access is not one the
+    driver follows."""
+    text = asm_src.decode() if isinstance(asm_src, bytes) else asm_src
+    found = re.search(r"npu\.extern_buffers = \[([-\d, ]*)\]", text)
+    if not found:
+        return []
+    addresses = [int(x) for x in found.group(1).split(",")]
+    with Context(), Location.unknown():
+        m = Module.parse(text)
+        func = _kernel_func(m)
+        grid_env, programs = grid_programs(func, grid)
+        spans = {k: [None, None, False, 1] for k in range(len(addresses))}
+        for o in _walk(func.operation):
+            if o.name == "memref.copy":
+                accesses = [(o.operands[0], False), (o.operands[1], True)]
+            elif o.name == "bufferization.materialize_in_destination":
+                accesses = [(o.operands[1], True)]
+            else:
+                continue
+            for v, store in accesses:
+                try:
+                    views, arg = _arg_view(v, func)
+                except _Decline:
+                    continue
+                k = arg - first
+                if k not in spans:
+                    continue
+                size = _bits(views[0].results[0].type) // 8
+                span = spans[k]
+
+                def visit(ev, views=views, size=size, span=span):
+                    lo, hi = _span(ev, views)
+                    if lo <= hi:
+                        lo, hi = lo * size, (hi + 1) * size - 1
+                        span[0] = lo if span[0] is None else min(span[0], lo)
+                        span[1] = hi if span[1] is None else max(span[1], hi)
+                    return False
+
+                try:
+                    each_point(
+                        o, func.operation, grid_env, programs, [EVAL_BUDGET], visit
+                    )
+                except (_Decline, _Unknown) as e:
+                    _log(f"an extern buffer's span: {e}")
+                    return None
+                span[2] |= store
+                span[3] = size
+    out = []
+    for k, address in enumerate(addresses):
+        lo, hi, written, size = spans[k]
+        if lo is None:
+            lo, hi = 0, -1
+        if lo < 0:
+            return None
+        out.append((address, lo, hi, written, size))
+    return out
+
+
+def _with_written(written, more):
+    """`written` (`written_pointer_args`) with the positions `more`: None
+    (every argument written) stays None."""
+    return None if written is None else set(written) | set(more)
+
+
+def _extern_tensor(address, nbytes, size):
+    """The `nbytes` bytes of host memory at `address`, as a tensor of
+    `size`-byte integers sharing them (no copy)."""
+    import ctypes
+
+    import torch
+
+    dtype = {1: torch.uint8, 2: torch.int16, 4: torch.int32, 8: torch.int64}[size]
+    if nbytes <= 0:
+        return torch.empty(0, dtype=dtype)
+    return torch.frombuffer(
+        (ctypes.c_uint8 * nbytes).from_address(address), dtype=torch.uint8
+    ).view(dtype)
+
+
+def _tables_key(tables):
+    """A hashable form of `tables`."""
+    return tuple(sorted((k, tuple(v)) for k, v in (tables or {}).items()))
+
+
+def _lower_for_launch(ttir, specialized, grid, fp_fusion, parts=None, tables=None):
     """`ttir` lowered to triton-shared's IR, specialized for a launch (see
-    `relower`); None when that fails."""
+    `relower`), its `tables` ({position: [elements]}) given; None when that
+    fails."""
     from .compiler import (
         _allow_fp_contraction,
         _optimize_ttsharedir,
@@ -8669,7 +8789,7 @@ def _lower_for_launch(ttir, specialized, grid, fp_fusion, parts=None):
     )
 
     try:
-        text = _ttir_to_ttsharedir(ttir, specialize=(specialized, grid, parts))
+        text = _ttir_to_ttsharedir(ttir, specialize=(specialized, grid, parts, tables))
     except subprocess.CalledProcessError:
         return None
     if fp_fusion:
@@ -8677,7 +8797,16 @@ def _lower_for_launch(ttir, specialized, grid, fp_fusion, parts=None):
     return _optimize_ttsharedir(text, {})
 
 
-def relower(ttir, asm_src, specialized, grid, fp_fusion, parts=None, unsplit_grid=None):
+def relower(
+    ttir,
+    asm_src,
+    specialized,
+    grid,
+    fp_fusion,
+    parts=None,
+    unsplit_grid=None,
+    tables=None,
+):
     """`ttir` lowered to triton-shared's IR again, specialized for a launch
     giving the scalars `specialized` ({position: value}) over `grid`, or None
     when that leaves no fewer loads lowered element by element than
@@ -8688,16 +8817,26 @@ def relower(ttir, asm_src, specialized, grid, fp_fusion, parts=None, unsplit_gri
     are blocks again. With `parts` (`_block_parts`), each program's block
     split among that many sub-programs, `grid` theirs (`unsplit_grid` the
     kernel's): None when it could not be, or leaves more gathers. A split
-    kernel is lowered again whatever its gathers."""
+    kernel is lowered again whatever its gathers. With `tables` (the launch's
+    integer tables, `_launch_tables`), a kernel making pointers from what
+    they hold (tptr ops, which the NPU path does not take) is lowered again
+    when no such pointer is left."""
     from .compiler import count_gathers
 
-    text = _lower_for_launch(ttir, specialized, grid, fp_fusion, parts)
+    text = _lower_for_launch(ttir, specialized, grid, fp_fusion, parts, tables)
     if text is None:
         return None
+    src_text = asm_src.decode() if isinstance(asm_src, bytes) else asm_src
+    if tables and "tptr." in src_text:
+        if "tptr." in text:
+            return None
+        return text.encode() if isinstance(asm_src, bytes) else text
     if parts:
         # (the split taken: blocks of the parts' size, and no more gathers
         # than the kernel lowered for the launch unsplit)
-        whole = _lower_for_launch(ttir, specialized, unsplit_grid, fp_fusion)
+        whole = _lower_for_launch(
+            ttir, specialized, unsplit_grid, fp_fusion, tables=tables
+        )
         before, after = _product_blocks(whole), _product_blocks(text)
         if (
             count_gathers(text) > count_gathers(whole)
@@ -8746,10 +8885,18 @@ def _product_blocks(asm_src):
             for o in _walk(func.operation)
             if o.name == "bufferization.materialize_in_destination"
         ]
-        if len(mms) != 1 or len(stores) != 1:
+        # (one product, or one of the same blocks for each part of the work,
+        # as a grouped GEMM's groups)
+        if not mms or len(stores) != len(mms):
+            return None
+        shapes = {
+            tuple(tuple(RankedTensorType(m.operands[i].type).shape) for i in (0, 1))
+            for m in mms
+        }
+        outs = {str(ShapedType(st.operands[0].type).element_type) for st in stores}
+        if len(shapes) != 1 or len(outs) != 1:
             return None
         a, b = (RankedTensorType(mms[0].operands[i].type) for i in (0, 1))
-        out = ShapedType(stores[0].operands[0].type)
         if a.rank != 2 or b.rank != 2:
             return None
         return (
@@ -9070,8 +9217,14 @@ def compile_module(
     on_cache_resolved=None,
     link_profile="xrt",
     signature=None,
+    launcher_for=None,
 ):
     """Lower a kernel and JIT-compile its host launcher shared object.
+
+    ``launcher_for(extra, written)`` gives the launcher's source for the
+    signature with ``extra`` ({position: type}) appended, those in
+    ``written`` copied back: for a kernel given memory it reads through
+    pointers held in its tables (`_extern_args`).
 
     ``link_profile`` selects the runtime the generated launcher links against:
 
@@ -9116,6 +9269,7 @@ def compile_module(
         else None
     )
     aie_test_utils_dir = _get_aie_test_utils_path()
+    launcher_src0, signature0 = launcher_src, signature
 
     def launch(
         gridX,
@@ -9130,6 +9284,7 @@ def compile_module(
         *args,
     ):
         global _global_module_cache, _last_dispatched_module
+        launcher_src, signature = launcher_src0, signature0
         asm_src = cu_function
         kernel_name = kernel_metadata[6]  # see pack_metadata in compiler.py
 
@@ -9143,15 +9298,24 @@ def compile_module(
         launch_tiles = None
         k_tail = None
         specialized = {}
-        static, computed = kernel_static_params(asm_src)
+        # (a kernel making pointers from integers it reads, lowered to
+        # triton-shared's pointer dialect, which only its lowering for a
+        # launch's tables leaves: every integer argument given)
+        ptr_casts = b"tptr." in asm_src
+        static, computed = (
+            (set(), set()) if ptr_casts else kernel_static_params(asm_src)
+        )
+        tables = {}
         if signature is not None:
             params = [i for i, ty in signature.items() if ty != "constexpr"]
             for k, i in enumerate(params):
                 arg = args[i]
                 if type(arg) is float or (type(arg) is int and k in static):
                     specialized[k] = arg
-                elif type(arg) is int and _used_scalar(asm_src, k):
+                elif type(arg) is int and (ptr_casts or _used_scalar(asm_src, k)):
                     specialized[k] = arg
+            if ptr_casts:
+                tables = _launch_tables(args, params)
         grid = (gridX, gridY, gridZ)
         # A kernel whose loads triton-shared lowered element by element is
         # lowered again from its TTIR with this launch's values (relower).
@@ -9169,16 +9333,24 @@ def compile_module(
         ):
             # (of the kernel lowered for this launch: its loops of one step
             # folded away)
-            pkey = (ttir, tuple(sorted(specialized.items())), grid)
+            pkey = (ttir, tuple(sorted(specialized.items())), grid, _tables_key(tables))
             if pkey not in _parts_cache:
-                text = _lower_for_launch(ttir, specialized, grid, kernel_metadata[8])
+                text = _lower_for_launch(
+                    ttir, specialized, grid, kernel_metadata[8], tables=tables
+                )
                 _parts_cache[pkey] = None if text is None else _block_parts(text)
             parts = _parts_cache[pkey]
         if ttir is not None:
             # (split if it can be, else as it is)
             for split in [parts, None] if parts else [None]:
                 split_grid = (grid[0] * split[0] * split[1], 1, 1) if split else grid
-                rkey = (ttir, tuple(sorted(specialized.items())), split_grid, split)
+                rkey = (
+                    ttir,
+                    tuple(sorted(specialized.items())),
+                    split_grid,
+                    split,
+                    _tables_key(tables),
+                )
                 if rkey not in _relowered_cache:
                     _relowered_cache[rkey] = relower(
                         ttir,
@@ -9188,6 +9360,7 @@ def compile_module(
                         kernel_metadata[8],
                         split,
                         grid,
+                        tables,
                     )
                 if _relowered_cache[rkey] is not None:
                     asm_src = _relowered_cache[rkey]
@@ -9197,6 +9370,27 @@ def compile_module(
                     break
                 if split:
                     _log(f"its block not split in {split}")
+        # Memory the kernel reaches through pointers its tables hold (a
+        # grouped GEMM's matrices): arguments of its own, after the
+        # kernel's, each the host memory any program reads or writes there,
+        # passed (and, written, copied back) as any other.
+        if signature is not None and b"npu.extern_buffers" in asm_src:
+            n_params = sum(1 for ty in signature.values() if ty != "constexpr")
+            ext = _extern_args(asm_src, grid, n_params)
+            if ext is None or launcher_for is None:
+                raise RuntimeError(
+                    "a pointer the kernel reads from its arguments reaches "
+                    "memory the NPU launcher cannot work out"
+                )
+            first = len(signature)
+            extra = {first + j: "*u8" for j in range(len(ext))}
+            written = {first + j for j, e in enumerate(ext) if e[3]}
+            args = tuple(args) + tuple(
+                _extern_tensor(a, hi + 1, size) for a, _, hi, _, size in ext
+            )
+            signature = {**signature, **extra}
+            params = [i for i, ty in signature.items() if ty != "constexpr"]
+            launcher_src = launcher_for(extra, written)
         if specialized or computed:
             spec_key = (asm_src, tuple(sorted(specialized.items())), grid)
             if spec_key not in _specialized_cache:
@@ -9676,12 +9870,15 @@ class NPULauncher(object):
             # Detect output format the same way the XRT branch does: ELF for
             # npu2, xclbin for npu1. Both are packed into an hsaco before dispatch.
             self.output_format = _get_output_format(runtime=runtime)
-            launcher_src = _generate_hsa_launcher(
-                constants,
-                signature,
-                self.kernel_placeholder_name,
-                written=written_pointer_args(src),
-            )
+
+            def generate(extra, more_written):
+                return _generate_hsa_launcher(
+                    constants,
+                    {**signature, **extra},
+                    self.kernel_placeholder_name,
+                    written=_with_written(written_pointer_args(src), more_written),
+                )
+
             link_profile = "hsa"
         else:
             # Detect output format: ELF for npu2, xclbin for npu1. Pass the
@@ -9689,27 +9886,36 @@ class NPULauncher(object):
             # runtime rather than the (possibly different) global config.
             self.output_format = _get_output_format(runtime=runtime)
             if self.output_format == "elf":
-                launcher_src = _generate_elf_launcher(
-                    constants,
-                    signature,
-                    self.kernel_placeholder_name,
-                    write_only=(
-                        _write_only_args(src, metadata)
-                        if npu_config.skip_write_only_upload
-                        else ()
-                    ),
-                    written=written_pointer_args(src),
-                )
+
+                def generate(extra, more_written):
+                    return _generate_elf_launcher(
+                        constants,
+                        {**signature, **extra},
+                        self.kernel_placeholder_name,
+                        write_only=(
+                            _write_only_args(src, metadata)
+                            if npu_config.skip_write_only_upload
+                            else ()
+                        ),
+                        written=_with_written(written_pointer_args(src), more_written),
+                    )
+
             else:
-                launcher_src = _generate_launcher(
-                    constants,
-                    signature,
-                    self.kernel_placeholder_name,
-                    written=written_pointer_args(src),
-                )
+
+                def generate(extra, more_written):
+                    return _generate_launcher(
+                        constants,
+                        {**signature, **extra},
+                        self.kernel_placeholder_name,
+                        written=_with_written(written_pointer_args(src), more_written),
+                    )
+
             link_profile = "xrt"
 
-        self._finalize(src, launcher_src, link_profile=link_profile)
+        # (the launcher for the signature with arguments appended: memory
+        # the kernel reaches through pointers in its tables)
+        self._launcher_for = generate
+        self._finalize(src, generate({}, ()), link_profile=link_profile)
 
     def _finalize(self, src, launcher_src: str, link_profile: str = "xrt") -> None:
         """Extract padding sizes, wire the cache-dir callback, and JIT-compile.
@@ -9733,6 +9939,7 @@ class NPULauncher(object):
             on_cache_resolved=_on_cache_resolved,
             link_profile=link_profile,
             signature=extract_signature_and_constants(src)[1],
+            launcher_for=getattr(self, "_launcher_for", None),
         )
 
     def __call__(self, gridX, gridY, gridZ, stream, function, *args):

@@ -106,7 +106,9 @@ def _specialize_passes(specialize):
     """triton-shared-opt's passes specializing TTIR for one launch."""
     if specialize is None:
         return []
-    args, grid, *split = specialize
+    args, grid, *rest = specialize
+    split = rest[:1]
+    tables = rest[1] if len(rest) > 1 else None
     ints = sorted((k, v) for k, v in args.items() if type(v) is int)
     spec = f"grid={','.join(str(g) for g in grid)}"
     if ints:
@@ -129,6 +131,30 @@ def _specialize_passes(specialize):
         # bound, when the store masks those off)
         "--triton-mask-dead-clamps",
         "--canonicalize",
+        *(_table_passes(tables) if tables else []),
+    ]
+
+
+def _table_passes(tables):
+    """The passes folding a launch's integer tables, {position: [elements]}
+    (`triton-fold-table-loads`): reads of them folded, the pointers made from
+    what they hold arguments of their own, a program's while loops over the
+    tiles of each part (each group of a grouped GEMM) made for loops."""
+    order = sorted(tables)
+    spec = (
+        f"table-indices={','.join(map(str, order))}"
+        f" table-sizes={','.join(str(len(tables[k])) for k in order)}"
+        f" table-values={','.join(str(v) for k in order for v in tables[k])}"
+    )
+    return [
+        f"--triton-fold-table-loads={spec}",
+        "--canonicalize",
+        "--triton-extern-buffers",
+        "--triton-uplift-tile-whiles",
+        "--canonicalize",
+        "--int-range-optimizations",
+        "--canonicalize",
+        "--cse",
     ]
 
 
@@ -338,9 +364,10 @@ class NPUBackend(BaseBackend):
 
         def lower(src, metadata):
             text = _superkernel_ttir(src, metadata) or ttsharedir(src, metadata)
-            if count_gathers(text) or "linalg.matmul" in text:
-                # (a launch may make them blocks, or split a block too big
-                # for a core: see relower in driver.py)
+            if count_gathers(text) or "linalg.matmul" in text or "tptr." in text:
+                # (a launch may make them blocks, split a block too big for
+                # a core, or give the tables pointers are read from: see
+                # relower in driver.py)
                 metadata["npu_ttir"] = str(src)
             # The shared memory a program uses, in the GPU's terms: a
             # program's segment spans the array, L2 included (see
