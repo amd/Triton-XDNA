@@ -2685,7 +2685,8 @@ def _unpack_into_copy_destination(module):
         if len(copies) != 1:
             continue
         copy = copies[0]
-        if any(o not in (u, copy, part) and o.name != "memref.dealloc" for o in users):
+        known = [x for x in (u, copy, part) if x is not None]
+        if any(o not in known and o.name != "memref.dealloc" for o in users):
             continue
         # (nothing between the unpack and the copy reading or writing the
         # buffer but the part's view)
