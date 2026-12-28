@@ -49,11 +49,10 @@ import registry  # noqa: E402
 KERNEL_OBJECTS = tuple(f"{n}.o" for n in decode_kernels.KERNELS)
 
 #: What each engine links beyond those. Mirrors
-#: `decode_kernels.ENGINE_KERNELS` in object form: the PLE fork's own `ple.o`,
-#: which the shared engine has no herd for.
+#: `decode_kernels.ENGINE_KERNELS` in object form.
 ENGINE_OBJECTS = {
     "fused_decode": (),
-    "ple": ("ple.o",),
+    "ple": (),
 }
 
 DEFAULT_L = 2048
