@@ -7152,7 +7152,10 @@ def distribute_rows(asm_src, grid, bases, cores):
             if not _whole_tiles(m, func, grid, ctx):
                 return None
             func = _kernel_func(m)
-            if not _uniform_program_loops(func, grid, bases):
+            # (a persistent program's loop over its tiles; a loop whose bounds
+            # differ by program for another reason, as a causal attention's
+            # blocks before its diagonal, stays as it is)
+            if products and not _uniform_program_loops(func, grid, bases):
                 return None
             return _on_cores(m, func, ctx, grid, bases, cores)
         if len(loops) != 1 or len(loops[0].results) or not _works_on_rows(loops[0]):
