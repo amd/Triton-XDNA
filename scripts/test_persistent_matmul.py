@@ -22,7 +22,10 @@ fixture:
 - a tile wholly past the matrix moves back as far as its end passes the
   edge, a partial one as far as its part falls short, a whole one not;
 - a core buffer copied whole into another, then only read, is read in place
-  when nothing writes the first after the copy; not when something does.
+  when nothing writes the first after the copy; not when something does,
+  or when the second is read outside the copy's block;
+- a tile whose values depend on its position or its program (a seed of the
+  program's id, linalg.index) is not moved to another window.
 
 Needs no NPU.
 """
@@ -349,6 +352,98 @@ text = shared("memref.store %z, %a[%c0, %c0] : memref<8x8xbf16, 2 : i32>")
 check(
     text.count("memref.alloc()") == 2,
     "the first written after the copy: left as it is",
+)
+
+# Both buffers outside the loop the copy is in; after the loop, the first is
+# written and the second read: the read wants the copy's snapshot.
+OUTSIDE = """
+func.func @k(%h: memref<8x8xbf16>, %n: index) -> bf16 {
+  %c0 = arith.constant 0 : index
+  %c1 = arith.constant 1 : index
+  %z = arith.constant 0.0 : bf16
+  %a = memref.alloc() : memref<8x8xbf16, 2 : i32>
+  %b = memref.alloc() : memref<8x8xbf16, 2 : i32>
+  scf.for %i = %c0 to %n step %c1 {
+    memref.copy %h, %a : memref<8x8xbf16> to memref<8x8xbf16, 2 : i32>
+    memref.copy %a, %b : memref<8x8xbf16, 2 : i32> to memref<8x8xbf16, 2 : i32>
+  }
+  memref.store %z, %a[%c0, %c0] : memref<8x8xbf16, 2 : i32>
+  %x = memref.load %b[%c0, %c0] : memref<8x8xbf16, 2 : i32>
+  memref.dealloc %b : memref<8x8xbf16, 2 : i32>
+  return %x : bf16
+}
+"""
+with Context():
+    m = Module.parse(OUTSIDE)
+    drv._share_refilled_tiles(m)
+    text = str(m)
+check(
+    text.count("memref.alloc()") == 2,
+    "the second read outside the copy's block: left as it is",
+)
+
+# A tile from a buffer and a seed, added elementwise: SEED is the seed's
+# value, BODY the add's body (its operands %x and %y).
+SEEDED = """
+#m = affine_map<(d0, d1) -> (d0, d1)>
+func.func @k(%nx: i32, %ny: i32, %nz: i32, %px: i32, %py: i32, %pz: i32)
+    -> tensor<4x4xf32> {
+  %buf = memref.alloc() : memref<4x4xf32>
+  %t = bufferization.to_tensor %buf restrict : memref<4x4xf32> to tensor<4x4xf32>
+  %e = tensor.empty() : tensor<4x4xf32>
+  %s = SEED
+  %f = linalg.fill ins(%s : f32) outs(%e : tensor<4x4xf32>) -> tensor<4x4xf32>
+  %g = linalg.generic {indexing_maps = [#m, #m, #m],
+      iterator_types = ["parallel", "parallel"]}
+      ins(%t, %f : tensor<4x4xf32>, tensor<4x4xf32>) outs(%e : tensor<4x4xf32>) {
+  ^bb0(%x: f32, %y: f32, %o: f32):
+    BODY
+  } -> tensor<4x4xf32>
+  return %g : tensor<4x4xf32>
+}
+"""
+
+
+def same_at_each_point(
+    seed, body="%r = arith.addf %x, %y : f32\n    linalg.yield %r : f32"
+):
+    with Context():
+        m = Module.parse(SEEDED.replace("SEED", seed).replace("BODY", body))
+        func = _kernel_func(m)
+        ret = list(func.regions[0].blocks[0].operations)[-1]
+        pids = list(func.regions[0].blocks[0].arguments)[-3:]
+        try:
+            drv._tiles(ret.operands[0], pids)
+            return True
+        except drv._Decline:
+            return False
+
+
+print("A tile's values, the same wherever its window lies:")
+check(same_at_each_point("arith.constant 1.0 : f32"), "a constant seed")
+check(
+    not same_at_each_point("arith.sitofp %px : i32 to f32"),
+    "a seed of the program's id: declined",
+)
+check(
+    not same_at_each_point(
+        "arith.constant 1.0 : f32",
+        "%i = linalg.index 0 : index\n"
+        "    %j = arith.index_cast %i : index to i32\n"
+        "    %k = arith.sitofp %j : i32 to f32\n"
+        "    %r = arith.addf %x, %k : f32\n"
+        "    linalg.yield %r : f32",
+    ),
+    "an add of the element's position: declined",
+)
+check(
+    not same_at_each_point(
+        "arith.constant 1.0 : f32",
+        "%k = arith.sitofp %py : i32 to f32\n"
+        "    %r = arith.addf %x, %k : f32\n"
+        "    linalg.yield %r : f32",
+    ),
+    "an add of the program's id from outside the op: declined",
 )
 
 if failures:

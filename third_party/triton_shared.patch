@@ -1054,10 +1054,10 @@ index 0000000..1ff1229
 +} // namespace
 diff --git a/lib/Transform/SpecializeLaunch/SplitBlocksPass.cpp b/lib/Transform/SpecializeLaunch/SplitBlocksPass.cpp
 new file mode 100644
-index 0000000..3f4bde3
+index 0000000..cbfaa03
 --- /dev/null
 +++ b/lib/Transform/SpecializeLaunch/SplitBlocksPass.cpp
-@@ -0,0 +1,355 @@
+@@ -0,0 +1,359 @@
 +//===----------------------------------------------------------------------===//
 +//
 +// Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
@@ -1290,10 +1290,14 @@ index 0000000..3f4bde3
 +      retyped.push_back(lane);
 +    }
 +    auto classOf = [&](Value v, unsigned d) { return lanes.find(lanes.id(v, d)); };
++    // (a constant split along any of its dims is retyped, which only a
++    // splat's value survives)
 +    for (arith::ConstantOp c : constants) {
-+      auto attr = dyn_cast<SplatElementsAttr>(c.getValue());
-+      if (factor.count(classOf(c.getResult(), 0)) && !attr)
-+        return;
++      if (isa<SplatElementsAttr>(c.getValue()))
++        continue;
++      for (unsigned d = 0; d < ranked(c.getResult()).getRank(); ++d)
++        if (factor.count(classOf(c.getResult(), d)))
++          return;
 +    }
 +    for (triton::MakeRangeOp r : ranges)
 +      if (factor.count(classOf(r.getResult(), 0)) &&
@@ -1783,6 +1787,41 @@ index 0000000..495da08
 +    %yp = tt.splat %y : !tt.ptr<f32> -> tensor<1x128x!tt.ptr<f32>>
 +    %yptr = tt.addptr %yp, %yo : tensor<1x128x!tt.ptr<f32>>, tensor<1x128xi32>
 +    tt.store %yptr, %s2 : tensor<1x128x!tt.ptr<f32>>
++    tt.return
++  }
++}
+diff --git a/test/Transform/SpecializeLaunch/split_blocks_columns.mlir b/test/Transform/SpecializeLaunch/split_blocks_columns.mlir
+new file mode 100644
+index 0000000..5cc947a
+--- /dev/null
++++ b/test/Transform/SpecializeLaunch/split_blocks_columns.mlir
+@@ -0,0 +1,29 @@
++// RUN: triton-shared-opt --triton-split-blocks="parts=1,2" %s | FileCheck %s
++
++// A block added to a constant that is not a splat, split along its columns
++// only: the constant is not one value on every lane of a part, so the kernel
++// is left as it is.
++
++// CHECK-LABEL: tt.func public @plus_constant
++// CHECK-NOT: arith.remui
++// CHECK: tt.make_range {end = 4 : i32, start = 0 : i32} : tensor<4xi32>
++module {
++  tt.func public @plus_constant(%x: !tt.ptr<f32>, %y: !tt.ptr<f32>) {
++    %r = tt.make_range {end = 2 : i32, start = 0 : i32} : tensor<2xi32>
++    %c = tt.make_range {end = 4 : i32, start = 0 : i32} : tensor<4xi32>
++    %r2 = tt.expand_dims %r {axis = 1 : i32} : tensor<2xi32> -> tensor<2x1xi32>
++    %c2 = tt.expand_dims %c {axis = 0 : i32} : tensor<4xi32> -> tensor<1x4xi32>
++    %rb = tt.broadcast %r2 : tensor<2x1xi32> -> tensor<2x4xi32>
++    %cb = tt.broadcast %c2 : tensor<1x4xi32> -> tensor<2x4xi32>
++    %off = arith.addi %rb, %cb : tensor<2x4xi32>
++    %xp = tt.splat %x : !tt.ptr<f32> -> tensor<2x4x!tt.ptr<f32>>
++    %xptr = tt.addptr %xp, %off : tensor<2x4x!tt.ptr<f32>>, tensor<2x4xi32>
++    %v = tt.load %xptr : tensor<2x4x!tt.ptr<f32>>
++    %k = arith.constant dense<[[1.0, 2.0, 3.0, 4.0], [5.0, 6.0, 7.0, 8.0]]> : tensor<2x4xf32>
++    %s = arith.addf %v, %k : tensor<2x4xf32>
++    %yp = tt.splat %y : !tt.ptr<f32> -> tensor<2x4x!tt.ptr<f32>>
++    %yptr = tt.addptr %yp, %off : tensor<2x4x!tt.ptr<f32>>, tensor<2x4xi32>
++    tt.store %yptr, %s : tensor<2x4x!tt.ptr<f32>>
 +    tt.return
 +  }
 +}
