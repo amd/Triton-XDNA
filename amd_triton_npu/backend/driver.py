@@ -7452,20 +7452,28 @@ def _ttshared_to_air(
             # Loops one after another (a causal attention's blocks before its
             # diagonal, then those on it) each read their tiles into buffers
             # of their own; one buffer for each tile, so that a core's memory
-            # holds one set and each channel fills one buffer.
+            # holds one set and each channel fills one buffer. Loops reading
+            # different memory one after another (a grouped GEMM's groups,
+            # each its own matrices) share them too: their transfers go on
+            # one channel in program order (_SEQUENTIAL_LOOPS).
+            across = (
+                " across_sources"
+                if len(_loops_reading_host_blocks(air_module)) > 1
+                else ""
+            )
             run_transform(
                 Module.parse(
-                    """
-module attributes {transform.with_named_sequence} {
+                    f"""
+module attributes {{transform.with_named_sequence}} {{
   transform.named_sequence @__transform_main(
-      %arg1: !transform.any_op {transform.readonly}) {
-    %herds = transform.structured.match ops{["air.herd"]} in %arg1
+      %arg1: !transform.any_op {{transform.readonly}}) {{
+    %herds = transform.structured.match ops{{["air.herd"]}} in %arg1
         : (!transform.any_op) -> !transform.any_op
-    %reused = transform.air.reuse_herd_allocs %herds
+    %reused = transform.air.reuse_herd_allocs %herds{across}
         : (!transform.any_op) -> !transform.any_op
     transform.yield
-  }
-}""",
+  }}
+}}""",
                     context=air_context,
                 ),
                 air_module,
