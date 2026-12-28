@@ -60,7 +60,7 @@ jobs:
             const run = `${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId}`;
             const body = `The nightly run on ${context.sha.slice(0, 7)} failed: ${run}\n\n` +
               'The job summary lists which sections failed.';
-            const { data: open } = await github.rest.issues.listForRepo({
+            const open = await github.paginate(github.rest.issues.listForRepo, {
               ...context.repo, state: 'open', per_page: 100,
             });
             const issue = open.find((i) => i.title === title && !i.pull_request);
