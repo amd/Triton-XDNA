@@ -945,8 +945,8 @@ def _contract_tile(buf):
     retype and the reads, if it is filled whole by each of its DMAs and read
     only into contractions (through views, vector.transfer_read and
     vector.shape_cast into an arith.extf that only vector.contract reads).
-    None otherwise: a DMA that fills part of it would have the rest
-    converted again."""
+    None otherwise. A DMA filling part of it (a block in a corner, a tile
+    past a boundary) is converted on that part alone (`_dst_block`)."""
     dmas, retype, reads, zeros, todo = [], [], [], [], [buf]
     while todo:
         v = todo.pop()
@@ -961,7 +961,10 @@ def _contract_tile(buf):
                 retype.extend(op.results)
                 todo.extend(op.results)
             elif name == "air.dma_memcpy_nd":
-                if v != buf or not _fills_whole(op, use):
+                if v != buf or not (
+                    _fills_whole(op, use)
+                    or (use.operand_number == 0 and _dst_block(op) is not None)
+                ):
                     return None
                 dmas.append(op)
             elif name == "memref.dealloc":
@@ -1051,6 +1054,34 @@ def _fills_whole(dma, use):
         for a in ("static_dst_offsets", "static_dst_sizes", "static_dst_strides")
         if a in dma.attributes
     )
+
+
+def _dst_block(dma):
+    """When synchronous DMA `dma` writes a block of its destination (static
+    offsets and sizes along its dims, its strides the buffer's own):
+    (offsets, sizes), else None."""
+    from air.ir import MemRefType
+
+    seg = [int(x) for x in dma.attributes["operandSegmentSizes"]]
+    if seg[0] or len(dma.results) or any(seg[2:5]):
+        return None
+    t = MemRefType(dma.operands[0].type)
+    vals = [
+        list(dma.attributes[a]) if a in dma.attributes else []
+        for a in ("static_dst_offsets", "static_dst_sizes", "static_dst_strides")
+    ]
+    offs, sizes, strides = vals
+    shape = list(t.shape)
+    if not (len(offs) == len(sizes) == len(strides) == len(shape)):
+        return None
+    own = [1] * len(shape)
+    for i in range(len(shape) - 2, -1, -1):
+        own[i] = own[i + 1] * shape[i + 1]
+    if strides != own or any(
+        o < 0 or z < 1 or o + z > d for o, z, d in zip(offs, sizes, shape)
+    ):
+        return None
+    return offs, sizes
 
 
 def _memory_space(t):
@@ -1162,8 +1193,9 @@ def _new_padding(read):
 
 
 def _convert_buffer_in_place(dma, buf):
-    """After `dma`, convert every element of L1 buffer `buf` (bf16-typed,
-    holding f16 bits) to bf16, with a loop nest of scalar loads and stores."""
+    """After `dma`, convert the elements of L1 buffer `buf` (bf16-typed,
+    holding f16 bits) it writes to bf16, with a loop nest of scalar loads and
+    stores: all of them, or its block (`_dst_block`)."""
     from air.ir import IndexType, InsertionPoint, IntegerAttr, MemRefType
     from air.dialects import arith, memref, scf
 
@@ -1176,19 +1208,22 @@ def _convert_buffer_in_place(dma, buf):
         return arith.ConstantOp(index, IntegerAttr.get(index, v)).result
 
     with ip, dma.location:
-        c0, c1 = const(0), const(1)
+        c1 = const(1)
+        shape = list(MemRefType(buf.type).shape)
+        offs, sizes = _dst_block(dma) or ([0] * len(shape), shape)
 
         def nest(dims, ivs):
             if not dims:
                 x = memref.LoadOp(buf, ivs).result
                 memref.StoreOp(_convert_scalar(_Ops(), x, "f16>bf16"), buf, ivs)
                 return
-            loop = scf.ForOp(c0, const(dims[0]), c1)
+            lo, n = dims[0]
+            loop = scf.ForOp(const(lo), const(lo + n), c1)
             with InsertionPoint(loop.body):
                 nest(dims[1:], ivs + [loop.induction_variable])
                 scf.YieldOp([])
 
-        nest(list(MemRefType(buf.type).shape), [])
+        nest(list(zip(offs, sizes)), [])
 
 
 def emulate_f16(module):

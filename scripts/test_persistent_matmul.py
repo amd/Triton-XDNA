@@ -65,7 +65,7 @@ def uniform(ub):
     programs: (whether it applied, the module's text after canonicalize)."""
     with Context() as ctx:
         m = Module.parse(TILES.format(ub=ub))
-        ok = drv._uniform_program_loops(_kernel_func(m), (4, 1, 1))
+        ok = drv._uniform_program_loops(_kernel_func(m), (4, 1, 1), {})
         air.passmanager.PassManager.parse(
             "builtin.module(canonicalize,cse)", context=ctx
         ).run(m.operation)
