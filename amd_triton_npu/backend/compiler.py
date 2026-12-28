@@ -297,4 +297,7 @@ class NPUBackend(BaseBackend):
 
     # The NPU backend does not use any extra python modules, return an empty dictionary
     def get_module_map(self) -> Dict[str, ModuleType]:
-        return {}
+        # tl.extra.libdevice: what triton-shared lowers to the math dialect
+        from triton.language.extra.npu import libdevice
+
+        return {"triton.language.extra.libdevice": libdevice}
