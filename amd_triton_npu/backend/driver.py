@@ -2468,10 +2468,16 @@ module attributes {{transform.with_named_sequence}} {{
         # vectorized with them, rather than left to a loop of scalar stores
         # LLVM unrolls, which takes the program memory of a block of the
         # core's code)
-        run("""
-    %ffa = transform.structured.match ops{["scf.forall"]} in %arg1
+        # (but a fill of part of a block's rows, `_zero_window_starts`: a
+        # vector of part of a row is no vector the cores store; scalar
+        # stores, few of them)
+        for f in _walk(module.operation):
+            if f.name == "linalg.fill" and not _fills_part_of_rows(f):
+                f.attributes[_VECTOR_FILL] = UnitAttr.get(ctx)
+        run(f"""
+    %ffa = transform.structured.match ops{{["scf.forall"]}} in %arg1
         : (!transform.any_op) -> !transform.any_op
-    %ffi = transform.structured.match ops{["linalg.fill"]} in %ffa
+    %ffi = transform.structured.match ops{{["linalg.fill"]}} attributes{{{_VECTOR_FILL}}} in %ffa
         : (!transform.any_op) -> !transform.any_op
     %ffg = transform.structured.generalize %ffi
         : (!transform.any_op) -> !transform.any_op""")
@@ -2549,6 +2555,10 @@ module attributes {{transform.with_named_sequence}} {{
                     "arith.select": "npu.cast_select",
                 }.get(o.name)
             )
+            if tag == "npu.cast_select" and not isinstance(
+                VectorType(o.results[0].type).element_type, FloatType
+            ):
+                tag = None  # (a select of integers: no float to cast)
             if tag:
                 o.attributes[tag] = UnitAttr.get(ctx)
                 tagged.add(tag)
@@ -2985,6 +2995,7 @@ def _pack_tile_contractions(module, run, npu_version):
         k += 1
     if transposes:
         run(transposes + propagate)
+    _zero_window_starts(module)
     for _ in range(4):
         if not _pack_readers_of_unpacks(module, run):
             break
@@ -6144,13 +6155,13 @@ def _program_reruns(func, grid, bases):
     return True
 
 
-def _peel_program_k_tail(m, func, grid, pm, pack_k):
+def _peel_program_k_tail(m, func, grid, pm):
     """In a persistent program (`_loops_over_products`), peel off the last
     step of the K loop of each tile when its loads are masked along K (K not
     a multiple of the step), as `_peel_k_tail` does for one tile a program:
     every tile's K tail is the same, so the steps before it load whole
-    blocks and the tail its in-bounds part, padded with zeros to a multiple
-    of `pack_k`. Whether there was a tail."""
+    blocks, and the tail a whole block too (`_tail_as_shifted_window`).
+    Whether there was a tail."""
     from air.compiler.util import run_transform
 
     k_loops = [
@@ -6210,8 +6221,141 @@ def _peel_program_k_tail(m, func, grid, pm, pack_k):
     func = _kernel_func(m)
     if fold_uniform(func, grid):
         pm.run(m.operation)
-    _pad_tail(_kernel_func(m), pack_k)
+    _tail_as_shifted_window(_kernel_func(m), step_k)
+    pm.run(m.operation)
     return True
+
+
+#: on a K tail's tile (`_tail_as_shifted_window`): how many of its first
+#: elements along K, its dim `_K_DIM`, to zero
+_ZERO_FIRST_K = "npu.zero_first_k"
+_K_DIM = "npu.k_dim"
+#: the fills a tile schedule vectorizes (_schedule_tiles)
+_VECTOR_FILL = "npu.vector_fill"
+
+
+def _fills_part_of_rows(fill):
+    """Whether linalg.fill `fill` writes part of each innermost row of a
+    buffer (a view of it narrower there)."""
+    out = fill.operands[1]
+    if not isinstance(out.type, MemRefType):
+        return False
+    base = _views(out)[0]
+    return MemRefType(out.type).shape[-1] != MemRefType(base.type).shape[-1]
+
+
+def _zero_window_starts(module):
+    """Zero the first elements along K of each packed tile `_ZERO_FIRST_K`
+    marks (a K tail's window, `_tail_as_shifted_window`): the whole blocks
+    before the mark, and the first elements of the block it falls in, each
+    a part of the tile written with zeros (no arithmetic: a fill of each
+    part)."""
+    from air.dialects import arith, linalg, tensor
+
+    ctx = module.context
+    for pack in [o for o in _walk(module.operation) if o.name == "linalg.pack"]:
+        tt = _owner(pack.operands[0])
+        if tt is None or _ZERO_FIRST_K not in tt.attributes:
+            continue
+        shift = IntegerAttr(tt.attributes[_ZERO_FIRST_K]).value
+        k = IntegerAttr(tt.attributes[_K_DIM]).value
+        dims = [int(x) for x in pack.attributes["inner_dims_pos"]]
+        tiles = [int(x) for x in pack.attributes["static_inner_tiles"]]
+        rank = RankedTensorType(pack.operands[0].type).rank
+        perm = (
+            [int(x) for x in pack.attributes["outer_dims_perm"]]
+            if "outer_dims_perm" in pack.attributes
+            else list(range(rank))
+        )
+        outer, inner, tile = perm.index(k), rank + dims.index(k), tiles[dims.index(k)]
+        t = RankedTensorType(pack.results[0].type)
+        users = [u for u in pack.results[0].uses]
+        # (the whole blocks, then the part of the next)
+        parts = []
+        if shift // tile:
+            offs, sizes = [0] * t.rank, list(t.shape)
+            sizes[outer] = shift // tile
+            parts.append((offs, sizes))
+        if shift % tile:
+            offs, sizes = [0] * t.rank, list(t.shape)
+            offs[outer], sizes[outer], sizes[inner] = shift // tile, 1, shift % tile
+            parts.append((offs, sizes))
+        v = pack.results[0]
+        with InsertionPoint.after(pack), Location.unknown(ctx):
+            e = t.element_type
+            zero = arith.ConstantOp(
+                e, IntegerAttr.get(e, 0) if isinstance(e, IntegerType) else FloatAttr.get(e, 0.0)
+            ).result
+            for offs, sizes in parts:
+                z = linalg.fill(zero, outs=[tensor.EmptyOp(sizes, e).result])
+                v = tensor.InsertSliceOp(
+                    z, v, [], [], [],
+                    DenseI64ArrayAttr.get(offs),
+                    DenseI64ArrayAttr.get(sizes),
+                    DenseI64ArrayAttr.get([1] * t.rank),
+                ).result
+        for u in users:
+            u.owner.operands[u.operand_number] = v
+
+
+def _tail_as_shifted_window(func, step_k):
+    """Make the K tail of a persistent program's tiles (the product after
+    its K loop, `_peel_program_k_tail`) read whole blocks, as the loop's
+    steps do: the last `step_k` of K (a window ending at K, inside the
+    matrix), its part the steps before took (the first `step_k` less the
+    tail's extent) zeroed in both A and B. The cores then take a tail's
+    blocks as they take a step's, on the same channels; a part of a block
+    would take a transfer of its own. Zeroing both keeps a non-finite value
+    there out of the sum (0 * inf is not 0)."""
+    from air.dialects import arith, memref
+
+    mm = [o for o in _walk(func.operation) if o.name == "linalg.matmul"][-1]
+    plans = []
+    for i in (0, 1):
+        tt = _owner(mm.operands[i])
+        alloc = _owner(tt.operands[0]) if tt is not None else None
+        if tt is None or tt.name != "bufferization.to_tensor" or alloc is None:
+            raise _Decline("a K tail tile that is not a loaded buffer")
+        load = _Load(alloc)
+        if len(load.pieces) != 1 or not all(_fills_zero(f) for f in load.fills):
+            raise _Decline("a K tail tile not one part and zeros")
+        copy, sub, view, dest = load.pieces[0]
+        k = 1 - i  # A is M x K, B is K x N
+        box = MemRefType(copy.operands[0].type).shape
+        if any(n == DYNAMIC for n in box) or box[k] >= step_k:
+            raise _Decline("a K tail of computed extent")
+        if any(n != m for d, (n, m) in enumerate(zip(box, load.shape)) if d != k):
+            raise _Decline("a K tail tile partial along another dim")
+        strides = _mixed(view, *STRIDES)
+        if not isinstance(strides[k], int) or len(list(view.results[0].uses)) != 1:
+            raise _Decline("a K tail tile read with a computed stride")
+        plans.append((tt, alloc, load, k, step_k - box[k], strides[k]))
+    for tt, alloc, load, k, shift, stride in plans:
+        copy, sub, view, dest = load.pieces[0]
+        (at,) = _segment(view, 1)  # (its one, computed offset)
+        with InsertionPoint(view), Location.unknown(func.context):
+            back = arith.ConstantOp(IndexType.get(), shift * stride).result
+            view.operands[at] = arith.SubIOp(view.operands[at], back).result
+        with InsertionPoint(copy), Location.unknown(func.context):
+            memref.CopyOp(view.results[0], alloc.results[0])
+        copy.erase()
+        for v in (sub, dest):
+            if v is not None and not list(v.results[0].uses):
+                v.erase()
+        for f in load.fills:
+            guard = f.parent
+            f.erase()
+            if guard.name == "scf.if" and len(
+                list(guard.regions[0].blocks[0].operations)
+            ) == 1:
+                guard.erase()
+        # (the window's first `shift` along K zeroed once the tile is
+        # packed, `_zero_window_starts`: on the 2-D tile, a generic reading
+        # it would be taken for one streaming rows from the host)
+        tt.attributes[_ZERO_FIRST_K] = IntegerAttr.get(
+            IntegerType.get_signless(64), shift
+        )
+        tt.attributes[_K_DIM] = IntegerAttr.get(IntegerType.get_signless(64), k)
 
 
 def _uniform_program_loops(func, grid):
@@ -6357,7 +6501,7 @@ def distribute_rows(asm_src, grid, bases, cores):
             try:
                 if _loops_over_products(loops):
                     pm = air.passmanager.PassManager.parse(_PIPELINE, context=ctx)
-                    _peel_program_k_tail(m, func, grid, pm, _PACK_K)
+                    _peel_program_k_tail(m, func, grid, pm)
                     func = _kernel_func(m)
             except (_Decline, _Unknown) as e:
                 _log(e)
@@ -6592,6 +6736,20 @@ def _ttshared_to_air(
                 ).run(air_module.operation)
         if tiles_info:
             _schedule_tiles(air_module, air_context, **tiles_info)
+            # A K loop before a tail taking its blocks into the loop's
+            # buffers, on its channels (`_tail_as_shifted_window`): buffers
+            # alternating between the steps would leave the tail's in the
+            # other buffer every other tile, as the steps are odd or even.
+            # (and the tail's transfers on the loop's channels, which the
+            # buffers are filled through: aircc --fuse-sequential-loops)
+            for lp in _walk(air_module.operation):
+                if lp.name == "scf.for" and "k_tail_loop" in lp.attributes:
+                    lp.attributes["air.disable_ping_pong"] = UnitAttr.get(
+                        air_context
+                    )
+                    air_module.operation.attributes[_SEQUENTIAL_LOOPS] = (
+                        UnitAttr.get(air_context)
+                    )
         else:
             transform_ir_string = _get_transform_ir_string(
                 matmul_info=matmul_info,
