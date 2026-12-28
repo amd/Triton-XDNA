@@ -5631,8 +5631,13 @@ def _works_on_tiles(op, products=False):
 
 def _loops_over_products(loops):
     """Whether one of `loops` runs loops that accumulate a product of tiles:
-    a persistent program's loop over its tiles, each a K loop."""
+    a persistent program's loop over its tiles, each a K loop; or, carrying
+    no tile, computes a product (each tile's K one step)."""
     for loop in loops:
+        if not any(isinstance(r.type, RankedTensorType) for r in loop.results) and any(
+            x.name == "linalg.matmul" for x in _walk(loop)
+        ):
+            return True
         for o in _walk(loop):
             if o == loop or o.name != "scf.for":
                 continue
@@ -6568,6 +6573,36 @@ def _boundary_tiles_as_windows(func, grid, bases):
     return True
 
 
+def _k_shorter_than_a_step(func):
+    """Whether the tile `func` stores (or a slice of it) is a product of
+    tiles that are part of a block along K, with no loop over K (K shorter
+    than a step): the padding path's schedule takes a K loop, or K whole."""
+    if any(o.name == "scf.for" for o in _walk(func.operation)):
+        return False
+    st = [
+        o
+        for o in _walk(func.operation)
+        if o.name == "bufferization.materialize_in_destination"
+    ]
+    if len(st) != 1:
+        return False
+    tile = st[0].operands[0]
+    if _owner(tile) is not None and _owner(tile).name == "tensor.extract_slice":
+        tile = _owner(tile).operands[0]
+    if len(RankedTensorType(tile.type).shape) != 2:
+        return False
+    for alloc, dims in _tiles(tile).items():
+        load = _Load(alloc)
+        copy = load.first[0]
+        box = MemRefType(copy.operands[0].type).shape
+        if any(
+            d is None and n != DYNAMIC and n < m
+            for d, n, m in zip(dims, box, load.shape)
+        ):
+            return True
+    return False
+
+
 def windows_for_column_major_b(asm_src, grid, bases):
     """`asm_src` (specialized) with its boundary tiles made whole windows
     (`_boundary_tiles_as_windows`) when its B lies column by column (as a
@@ -6575,14 +6610,18 @@ def windows_for_column_major_b(asm_src, grid, bases):
     tile: the padding path pads B along its second dim, which is K for such
     a B. When no tile can be a window (the matrix narrower than a tile),
     `asm_src` marked _PRODUCTS_ON_CORES instead: the program goes on a core
-    with its tiles' static parts (`distribute_rows`). None otherwise, or
-    when the tiles cannot be windows."""
+    with its tiles' static parts (`distribute_rows`). So is a program whose
+    K is shorter than a step (`_k_shorter_than_a_step`), its B either way.
+    None otherwise, or when the tiles cannot be windows."""
     with Context() as ctx, Location.unknown():
         m = Module.parse(asm_src.decode("utf-8"))
         func = _kernel_func(m)
         if func is None:
             return None
         try:
+            if _k_shorter_than_a_step(func):
+                m.operation.attributes[_PRODUCTS_ON_CORES] = UnitAttr.get(ctx)
+                return str(m).encode("utf-8")
             st, part, dest, view = _store(func)
             sizes = _mixed(part, *SIZES)
             tile = RankedTensorType(part.operands[0].type).shape
