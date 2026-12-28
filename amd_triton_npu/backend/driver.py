@@ -6191,7 +6191,7 @@ def _view_moved_back(view, back, ip):
         ).result
 
 
-def _boundary_tiles_as_windows(func, loop, grid, bases):
+def _boundary_tiles_as_windows(func, grid, bases):
     """Make each tile of a persistent program (`loop`'s iteration) whole: a
     tile that passes the matrix's last row (or column) is the window of
     whole rows ending there instead, its loads read whole and its store
@@ -6305,6 +6305,41 @@ def _boundary_tiles_as_windows(func, loop, grid, bases):
         if not list(v.results[0].uses):
             v.erase()
     return True
+
+
+def windows_for_column_major_b(asm_src, grid, bases):
+    """`asm_src` (specialized) with its boundary tiles made whole windows
+    (`_boundary_tiles_as_windows`) when its B lies column by column (as a
+    transposed view gives) and its output's last columns are a part of a
+    tile: the padding path pads B along its second dim, which is K for such
+    a B. None otherwise, or when the tiles cannot be windows."""
+    with Context() as ctx, Location.unknown():
+        m = Module.parse(asm_src.decode("utf-8"))
+        func = _kernel_func(m)
+        if func is None:
+            return None
+        try:
+            st, part, dest, view = _store(func)
+            sizes = _mixed(part, *SIZES)
+            tile = RankedTensorType(part.operands[0].type).shape
+            if len(tile) != 2 or sizes[1] == tile[1]:
+                return None
+            b = [
+                load
+                for load, dims in (
+                    (_Load(a), d) for a, d in _tiles(part.operands[0]).items()
+                )
+                if tuple(dims) == (None, 1)
+            ]
+            if len(b) != 1 or _contiguous_dim(b[0].first[2].results[0], 2) != 0:
+                return None
+            if not _boundary_tiles_as_windows(func, grid, bases):
+                return None
+        except (_Decline, _Unknown) as e:
+            _log(e)
+            return None
+        air.passmanager.PassManager.parse(_PIPELINE, context=ctx).run(m.operation)
+        return str(m).encode("utf-8")
 
 
 def _peel_program_k_tail(m, func, grid, pm):
@@ -6654,7 +6689,7 @@ def distribute_rows(asm_src, grid, bases, cores):
             try:
                 if _loops_over_products(loops):
                     pm = air.passmanager.PassManager.parse(_PIPELINE, context=ctx)
-                    if _boundary_tiles_as_windows(func, loops[0], grid, bases):
+                    if _boundary_tiles_as_windows(func, grid, bases):
                         pm.run(m.operation)
                         func = _kernel_func(m)
                     _peel_program_k_tail(m, func, grid, pm)
@@ -8043,6 +8078,9 @@ def _aircc_compile(
 #: relower's results, by (TTIR, the launch's scalars, grid)
 _relowered_cache = {}
 
+#: windows_for_column_major_b's results, by (source, grid, argument bases)
+_windows_cache = {}
+
 
 def relower(ttir, asm_src, specialized, grid, fp_fusion):
     """`ttir` lowered to triton-shared's IR again, specialized for a launch
@@ -8460,6 +8498,22 @@ def compile_module(
         # to the padding path. The grid may become the grid of tile
         # coordinates. (Also for a kernel whose scalars are all constexpr,
         # with nothing to specialize.)
+        if launch_sizes is None and signature is not None:
+            # (a column-major B's last columns: whole windows, not padded)
+            wbases = {
+                k: (args[i].data_ptr(), args[i].dtype.itemsize)
+                for k, i in enumerate(
+                    i for i, ty in signature.items() if ty != "constexpr"
+                )
+                if hasattr(args[i], "data_ptr")
+            }
+            wkey = (asm_src, grid, tuple(sorted(wbases.items())))
+            if wkey not in _windows_cache:
+                _windows_cache[wkey] = windows_for_column_major_b(
+                    asm_src, grid, wbases
+                )
+            if _windows_cache[wkey] is not None:
+                asm_src = _windows_cache[wkey]
         if launch_sizes is None:
             bkey = (asm_src, grid)
             if bkey not in _boundary_cache:
