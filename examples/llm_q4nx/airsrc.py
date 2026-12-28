@@ -54,8 +54,9 @@ def fused_decode_dir(engine="fused_decode"):
     it cannot drift apart.
 
     The kernel *sources* stay in the shared engine's directory either way: the
-    fork ships only its own `ple.cc` and compiles the other four out of its
-    parent's `kernels/`, which is `decode_kernels`' business, not this one's.
+    fork has no kernel of its own (its PLE cores are air.api programs) and
+    takes `proj_qmm` from its parent's `kernels/`, which is `decode_kernels`'
+    business, not this one's.
     """
     from triton.language.extra.npu import ENGINES
 

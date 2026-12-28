@@ -2594,36 +2594,67 @@ module attributes {{transform.with_named_sequence}} {{
     %vfolded = transform.air.fold_unit_extent_dims %vfold
         : (!transform.any_op) -> !transform.any_op""")
         _fold_cast_round_trips(module)
-        if any(
-            o.name in _SCALAR_MATH and isinstance(o.results[0].type, VectorType)
-            for o in _walk(module.operation)
-        ):
-            # A log, which the vector unit has no form of, as a polynomial
-            # in f32 vector arithmetic (its exponent taken from the bits as
-            # integers), expanded after the casts above so that its ops stay
-            # f32: aircc's bf16 emulation then runs its multiplies on bf16
-            # inputs and keeps its sums in f32, rather than the scalar unit,
-            # which has no float arithmetic, calling a library function for
-            # each operation.
-            run("""
-    %lf = transform.structured.match ops{["func.func"]} in %arg1
-        : (!transform.any_op) -> !transform.any_op
-    transform.apply_patterns to %lf {
-      transform.apply_patterns.math.polynomial_approximation
-    } : !transform.any_op""")
-            # (its fused multiply-adds as vector.fma, the form bf16 emulation
-            # takes: bf16 inputs, an f32 accumulator; math.fma's is the same
-            # operation, which the cores have no f32 form of)
-            from air.dialects import vector
+    # (in either schedule, a product's or not)
+    _expand_vector_math(module)
 
-            for f in [o for o in _walk(module.operation) if o.name == "math.fma"]:
-                if not isinstance(f.results[0].type, VectorType):
-                    continue
-                with InsertionPoint(f), Location.unknown(ctx):
-                    v = vector.FMAOp(*f.operands).result
-                f.results[0].replace_all_uses_with(v)
-                f.erase()
-            module.operation.attributes[_BF16_EMULATION] = UnitAttr.get(ctx)
+
+#: math the vector unit has no form of (its transcendentals are exp2 and
+#: tanh) that MLIR expands as polynomials in f32 vector arithmetic
+_POLYNOMIAL_MATH = (
+    "math.log",
+    "math.log2",
+    "math.log1p",
+    "math.asin",
+    "math.acos",
+    "math.atan",
+    "math.atan2",
+    "math.cbrt",
+    "math.erfc",
+    "math.expm1",
+)
+
+
+def _expand_vector_math(module):
+    """Expand `module`'s vector math of _POLYNOMIAL_MATH (a log, an asin) as
+    polynomials in f32 vector arithmetic, and mark the module for aircc's bf16
+    emulation, which runs their multiplies on bf16 inputs and keeps their sums
+    in f32. Left as it is, such an op reaches the backend, which has no form of
+    it (G_FASIN), or (scalarized) the core's scalar unit, which has no float
+    arithmetic and calls a library function for each operation. Run after the
+    casts of the bf16-only ops, so that the expansion's ops stay f32."""
+    if not any(
+        o.name in _POLYNOMIAL_MATH and isinstance(o.results[0].type, VectorType)
+        for o in _walk(module.operation)
+    ):
+        return
+    ctx = module.context
+    script = """
+module attributes {transform.with_named_sequence} {
+  transform.named_sequence @__transform_main(
+      %arg1: !transform.any_op {transform.readonly}) {
+    %f = transform.structured.match ops{["func.func"]} in %arg1
+        : (!transform.any_op) -> !transform.any_op
+    transform.apply_patterns to %f {
+      transform.apply_patterns.math.polynomial_approximation
+    } : !transform.any_op
+    transform.yield
+  }
+}
+"""
+    run_transform(Module.parse(script, context=ctx), module)
+    # (its fused multiply-adds as vector.fma, the form bf16 emulation takes:
+    # bf16 inputs, an f32 accumulator; math.fma's is the same operation, which
+    # the cores have no f32 form of)
+    from air.dialects import vector
+
+    for f in [o for o in _walk(module.operation) if o.name == "math.fma"]:
+        if not isinstance(f.results[0].type, VectorType):
+            continue
+        with InsertionPoint(f), Location.unknown(ctx):
+            v = vector.FMAOp(*f.operands).result
+        f.results[0].replace_all_uses_with(v)
+        f.erase()
+    module.operation.attributes[_BF16_EMULATION] = UnitAttr.get(ctx)
 
 
 def _fold_cast_round_trips(module):
@@ -2689,12 +2720,18 @@ def _unpack_into_copy_destination(module):
         if any(o not in known and o.name != "memref.dealloc" for o in users):
             continue
         # (nothing between the unpack and the copy reading or writing the
-        # buffer but the part's view)
+        # buffer but the part's view, nor touching the packed buffer, which
+        # the copy reads in the unpack's place: a write or a dealloc of it
+        # there would change what the copy reads)
         ops = [o.operation for o in u.block.operations]
         if copy not in ops or ops.index(copy) < ops.index(u):
             continue
         between = ops[ops.index(u) + 1 : ops.index(copy)]
-        if any(o != part and _uses_value(o, dest) for o in between):
+        if any(
+            ((part is None or o != part) and _uses_value(o, dest))
+            or _uses_value(o, u.operands[0])
+            for o in between
+        ):
             continue
         target = copy.operands[1]
         tt = MemRefType(target.type)
@@ -2806,7 +2843,6 @@ def _loop_sizes(g):
 #: are vectorized first
 _VEC_CONTRACT = "npu.vec_contract"
 _VEC_FIRST = "npu.vec_first"
-#: marks an op of _SCALAR_MATH run on the scalar unit
 #: marks a module whose f32 vector arithmetic runs on bf16 inputs (aircc
 #: --bf16-emulation)
 _BF16_EMULATION = "npu.bf16_emulation"
@@ -4365,10 +4401,35 @@ def _scalar_of_arguments(v):
     return True
 
 
-def _tiles(tile):
+def _reaches(v, args):
+    """Whether value `v` is computed (through any ops' operands) from one of
+    block arguments `args`."""
+    seen = set()
+    todo = [v]
+    while todo:
+        x = todo.pop()
+        if x in seen:
+            continue
+        seen.add(x)
+        if x in args:
+            return True
+        o = _owner(x)
+        if o is not None:
+            todo.extend(o.operands)
+    return False
+
+
+def _tiles(tile, pids=None):
     """The tile buffers the stored output tile `tile` is computed from: {alloc
     op: dims}, where dims gives, for each dim of the buffer, the dim of the
-    output tile it is indexed with (None for a reduction)."""
+    output tile it is indexed with (None for a reduction).
+
+    With `pids` (the kernel's program id arguments), raises _Decline unless
+    each element is computed from the elements at its own coordinate alone:
+    no seed computed from a program id, no constant that is not a splat, and
+    no elementwise op reading its position (linalg.index) or a value from
+    outside it that is not a scalar of the kernel's arguments. A tile moved
+    to another window then stores the values any tile stores there."""
     found = {}
     seen = set()
     todo = [(tile, tuple(range(len(RankedTensorType(tile.type).shape))))]
@@ -4395,6 +4456,16 @@ def _tiles(tile):
             # scalar arguments (a seed) depends on none.
             if not _scalar_of_arguments(o.operands[0]):
                 raise _Decline("a fill of a computed value")
+            if pids is not None and _reaches(o.operands[0], pids):
+                raise _Decline("a fill of a program's own value")
+            continue
+        if name == "arith.constant" and pids is not None:
+            value = o.attributes["value"]
+            if not (
+                DenseElementsAttr.isinstance(value)
+                and DenseElementsAttr(value).is_splat
+            ):
+                raise _Decline("a tile of a constant that is not a splat")
             continue
         if name in ("tensor.empty", "arith.constant"):
             continue
@@ -4407,6 +4478,18 @@ def _tiles(tile):
         if name == "linalg.generic":
             if not _is_identity_elementwise(o):
                 raise _Decline("a generic that is not elementwise")
+            if pids is not None:
+                body = list(_walk(o))[1:]
+                if any(b.name == "linalg.index" for b in body):
+                    raise _Decline("an elementwise op reading its position")
+                inner = {r for b in body for r in b.results}
+                inner |= {a for r in o.regions for k in r.blocks for a in k.arguments}
+                for b in body:
+                    for x in b.operands:
+                        if x not in inner and (
+                            not _scalar_of_arguments(x) or _reaches(x, pids)
+                        ):
+                            raise _Decline("an elementwise op of a program's value")
             for x in o.operands:
                 todo.append((x, dims))
             continue
@@ -6519,7 +6602,8 @@ def _boundary_tiles_as_windows(func, grid, bases):
         return False
     if not _program_reruns(func, grid, bases, across=True):
         raise _Decline("a store that reaches what a load reads")
-    loads = [(_Load(a), dims) for a, dims in _tiles(part.operands[0]).items()]
+    pids = list(func.regions[0].blocks[0].arguments)[-GRID_ARGS // 2 :]
+    loads = [(_Load(a), dims) for a, dims in _tiles(part.operands[0], pids).items()]
     idx = IndexType.get()
     for load, dims in loads:
         copy, sub, src, dst = load.first
@@ -7409,6 +7493,7 @@ def _ttshared_to_air(
             )
             transform_ir = Module.parse(transform_ir_string, context=air_context)
             run_transform(transform_ir, air_module)
+            _expand_vector_math(air_module)
         if rows_info or tiles_info:
             _exact_f32_max(air_module)
         if rows_info and "valid" in rows_info:
@@ -7585,6 +7670,21 @@ def _share_refilled_tiles(module):
             aliases = views(a.results[0])
             after = list(cp.block.operations)
             after = after[[o.operation for o in after].index(cp) + 1 :]
+
+            def in_after(op):
+                return any(op == x.operation or _defined_in_op(op, x) for x in after)
+
+            # (b used only after the copy in its block, where the check
+            # below covers what writes a: a read elsewhere, as after the
+            # loop the copy is in, sees writes to a that check does not)
+            if any(
+                u.owner.operation != cp
+                and u.owner.operation.name != "memref.dealloc"
+                and not in_after(u.owner.operation)
+                for v in views(b.results[0])
+                for u in v.uses
+            ):
+                continue
             if any(
                 u.owner.operation != cp
                 and not reads(u)
@@ -8667,10 +8767,12 @@ def _aircc_compile(
     return {"bin_path": bin_path, "insts_path": insts_path}
 
 
-#: relower's results, by (TTIR, the launch's scalars, grid)
+#: relower's results, by (TTIR, the launch's scalars, grid, the block split,
+#: whether multiplies and adds fuse, the launch's tables)
 _relowered_cache = {}
 
-#: windows_for_column_major_b's results, by (source, grid, argument bases)
+#: windows_for_column_major_b's results, by (source, grid, where the
+#: arguments lie relative to each other); at most _ROWS_CACHE_SIZE of them
 _windows_cache = {}
 
 
@@ -8865,7 +8967,8 @@ _CORE_BLOCK_BYTES = 56 * 1024
 #: the smallest part of a block's rows or columns a sub-program takes
 _MIN_BLOCK_PART = 16
 
-# `_block_parts` of a kernel's IR
+# `_block_parts` of a kernel lowered for a launch, by (TTIR, the launch's
+# scalars, grid, whether multiplies and adds fuse, the launch's tables)
 _parts_cache = {}
 
 
@@ -9341,7 +9444,13 @@ def compile_module(
         ):
             # (of the kernel lowered for this launch: its loops of one step
             # folded away)
-            pkey = (ttir, tuple(sorted(specialized.items())), grid, _tables_key(tables))
+            pkey = (
+                ttir,
+                tuple(sorted(specialized.items())),
+                grid,
+                kernel_metadata[8],
+                _tables_key(tables),
+            )
             if pkey not in _parts_cache:
                 text = _lower_for_launch(
                     ttir, specialized, grid, kernel_metadata[8], tables=tables
@@ -9357,6 +9466,7 @@ def compile_module(
                     tuple(sorted(specialized.items())),
                     split_grid,
                     split,
+                    kernel_metadata[8],
                     _tables_key(tables),
                 )
                 if rkey not in _relowered_cache:
@@ -9412,15 +9522,19 @@ def compile_module(
         # with nothing to specialize.)
         if launch_sizes is None and signature is not None:
             # (a column-major B's last columns: whole windows, not padded)
-            wbases = {
-                k: (args[i].data_ptr(), args[i].dtype.itemsize)
-                for k, i in enumerate(
-                    i for i, ty in signature.items() if ty != "constexpr"
-                )
-                if hasattr(args[i], "data_ptr")
-            }
-            wkey = (asm_src, grid, tuple(sorted(wbases.items())))
+            wbases, wspans = {}, {}
+            for k, i in enumerate(
+                i for i, ty in signature.items() if ty != "constexpr"
+            ):
+                if hasattr(args[i], "data_ptr"):
+                    wbases[k] = (args[i].data_ptr(), args[i].dtype.itemsize)
+                    wspans[k] = _storage_span(args[i])
+            # (keyed as _rows_cache is: by where the arguments lie relative
+            # to each other, the oldest dropped first)
+            wkey = (asm_src, grid, _alias_layout(wbases, wspans))
             if wkey not in _windows_cache:
+                if len(_windows_cache) >= _ROWS_CACHE_SIZE:
+                    _windows_cache.pop(next(iter(_windows_cache)))
                 _windows_cache[wkey] = windows_for_column_major_b(asm_src, grid, wbases)
             if _windows_cache[wkey] is not None:
                 asm_src = _windows_cache[wkey]

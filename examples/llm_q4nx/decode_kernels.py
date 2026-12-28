@@ -2,9 +2,9 @@
 # SPDX-License-Identifier: MIT
 """Compile the fused decode's AIE kernels with Peano.
 
-The decode links one hand-written AIE kernel, `proj_qmm.cc` -- two on the PLE
-engine, which adds its own `ple.cc`; the rest of the decode (attention, GLU,
-norms, rope) is vector ops in the AIR program. mlir-air's Makefile builds them and this used to shell
+The decode links one hand-written AIE kernel, `proj_qmm.cc`; the rest of the
+decode (attention, GLU, norms, rope, and the PLE engine's PLE) is vector ops in
+the AIR program. mlir-air's Makefile builds them and this used to shell
 out to it; doing the compiler invocations here instead means `FusedDecodeOp`
 needs mlir-air's *sources* rather than its build system, and everything else
 the compile needs -- Peano and the aie_api headers -- already comes from wheels
@@ -36,11 +36,11 @@ import registry  # noqa: E402
 KERNELS = ("proj_qmm",)
 
 #: Kernels an engine adds to those, compiled out of its OWN `kernels/` at the
-#: same level. The PLE fork's `ple.cc` is the only one: it takes `proj_qmm` from
-#: its parent's directory and adds this. See `fused_decode_ple/Makefile`.
+#: same level. None at present: the PLE fork's cores are air.api programs
+#: (`fused_decode_ple/ple_core.py`), and it takes `proj_qmm` from its parent.
 ENGINE_KERNELS = {
     "fused_decode": (),
-    "ple": ("ple",),
+    "ple": (),
 }
 
 BASE_FLAGS = (
