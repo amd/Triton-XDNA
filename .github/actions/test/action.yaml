@@ -300,6 +300,10 @@ runs:
         # host feeds kept in program order. Fixtures; no NPU.
         python3 scripts/test_attention_rewrites.py
 
+        # tl.extra.libdevice on the NPU (tutorial 07's asin), and the vector
+        # math the cores have no form of expanded as polynomials. No NPU.
+        python3 scripts/test_libdevice.py
+
         # The TTIR loop-invariant code motion: what leaves a loop and what
         # stays. No NPU.
         python3 scripts/test_npu_licm.py
