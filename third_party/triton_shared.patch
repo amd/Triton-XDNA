@@ -704,10 +704,10 @@ index 0000000..f63e594
 +} // namespace
 diff --git a/lib/Transform/SpecializeLaunch/MaskDeadClampsPass.cpp b/lib/Transform/SpecializeLaunch/MaskDeadClampsPass.cpp
 new file mode 100644
-index 0000000..071f44e
+index 0000000..443b9f3
 --- /dev/null
 +++ b/lib/Transform/SpecializeLaunch/MaskDeadClampsPass.cpp
-@@ -0,0 +1,256 @@
+@@ -0,0 +1,254 @@
 +//===----------------------------------------------------------------------===//
 +//
 +// Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
@@ -952,12 +952,10 @@ index 0000000..071f44e
 +      Value other = load.getOther();
 +      if (!other)
 +        other = arith::ConstantOp::create(b, loc, b.getZeroAttr(type));
-+      auto masked = triton::LoadOp::create(b, loc, load.getPtr(), mask, other,
-+                                           load.getIsVolatile());
-+      if (auto policy = load.getCachePolicyAttr())
-+        masked.setCachePolicyAttr(policy);
-+      load.getResult().replaceAllUsesWith(masked.getResult());
-+      load.erase();
++      // (the load as it was, its attributes kept, with the mask and the
++      // value of the masked-off lanes)
++      load.getMaskMutable().assign(mask);
++      load.getOtherMutable().assign(other);
 +    }
 +    clamp.select.erase();
 +  }
