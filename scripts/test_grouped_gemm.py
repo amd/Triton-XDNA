@@ -12,7 +12,8 @@
   one writes;
 - a program computing a product in each of two K loops one after the other
   (a tile of each of two groups) goes on the cores, as a persistent
-  program's loop over its tiles does; one K loop alone does not.
+  program's loop over its tiles does; one K loop alone does not, nor do
+  loops carrying other state besides (an attention's).
 
 Needs no NPU.
 """
@@ -138,6 +139,31 @@ def over_products(n):
 
 check(over_products(2), "two K loops one after the other: on the cores")
 check(not over_products(1), "one K loop: left to the matmul schedule")
+
+# Two loops carrying a product and other state besides (an attention's
+# blocks before the diagonal and on it, with row maxima): not such products.
+STATEFUL = """
+    %r{n}:2 = scf.for %k{n} = %c0 to %c2 step %c1 iter_args(%acc = %z, %mx = %z) -> (tensor<8x8xf32>, tensor<8x8xf32>) {{
+      %m = linalg.matmul ins(%a, %b : tensor<8x8xbf16>, tensor<8x8xbf16>)
+          outs(%acc : tensor<8x8xf32>) -> tensor<8x8xf32>
+      %x = arith.maximumf %mx, %m : tensor<8x8xf32>
+      scf.yield %m, %x : tensor<8x8xf32>, tensor<8x8xf32>
+    }}
+"""
+with Context():
+    m = Module.parse(
+        PROGRAM.format(loops="".join(STATEFUL.format(n=i) for i in range(2)))
+    )
+    func = m.body.operations[0]
+    loops = [
+        o.operation
+        for o in func.regions[0].blocks[0].operations
+        if o.operation.name == "scf.for"
+    ]
+    check(
+        not drv._loops_over_products(loops),
+        "two loops carrying a product and a row maximum: not on the cores so",
+    )
 
 if failures:
     print(f"{len(failures)} check(s) failed")

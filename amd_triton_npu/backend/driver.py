@@ -5731,13 +5731,17 @@ def _loops_over_products(loops):
     `loops`, one after the other, each accumulate a product (K loops): a
     program computing a tile of each of several products in turn, as one of
     a grouped GEMM does when each group gives it one tile."""
-    accumulating = [
-        loop
-        for loop in loops
-        if any(isinstance(r.type, RankedTensorType) for r in loop.results)
-        and any(x.name == "linalg.matmul" for x in _walk(loop))
-    ]
-    if len(accumulating) > 1:
+
+    def accumulates(loop):
+        # (every value it carries a matmul's: no other state, as an
+        # attention's row maxima and sums)
+        body = loop.regions[0].blocks[0]
+        yielded = list(body.operations)[-1].operands
+        return len(yielded) > 0 and all(
+            _owner(v) is not None and _owner(v).name == "linalg.matmul" for v in yielded
+        )
+
+    if sum(1 for loop in loops if accumulates(loop)) > 1:
         return True
     for loop in loops:
         if not any(isinstance(r.type, RankedTensorType) for r in loop.results) and any(
