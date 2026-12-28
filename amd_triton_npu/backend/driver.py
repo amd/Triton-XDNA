@@ -5727,7 +5727,18 @@ def _works_on_tiles(op, products=False):
 def _loops_over_products(loops):
     """Whether one of `loops` runs loops that accumulate a product of tiles:
     a persistent program's loop over its tiles, each a K loop; or, carrying
-    no tile, computes a product (each tile's K one step)."""
+    no tile, computes a product (each tile's K one step). Or whether two of
+    `loops`, one after the other, each accumulate a product (K loops): a
+    program computing a tile of each of several products in turn, as one of
+    a grouped GEMM does when each group gives it one tile."""
+    accumulating = [
+        loop
+        for loop in loops
+        if any(isinstance(r.type, RankedTensorType) for r in loop.results)
+        and any(x.name == "linalg.matmul" for x in _walk(loop))
+    ]
+    if len(accumulating) > 1:
+        return True
     for loop in loops:
         if not any(isinstance(r.type, RankedTensorType) for r in loop.results) and any(
             x.name == "linalg.matmul" for x in _walk(loop)
