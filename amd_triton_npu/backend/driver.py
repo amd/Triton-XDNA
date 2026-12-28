@@ -5192,7 +5192,8 @@ def _arg_view(v, func):
 
 def _span(ev, views):
     """The first and last element of the argument that the last of `views`
-    (as `_arg_view` gives them) covers."""
+    (as `_arg_view` gives them) covers; the last before the first when it
+    covers none (a tile wholly past the matrix)."""
     off = _ints(ev, views[0], OFFSETS)[0]
     sizes = _ints(ev, views[0], SIZES)
     strides = _ints(ev, views[0], STRIDES)
@@ -5207,6 +5208,8 @@ def _span(ev, views):
         sizes = sub_sizes
     if any(st < 0 for st in strides):
         raise _Decline("a negative stride")
+    if 0 in sizes:
+        return off, off - 1
     return off, off + sum((n - 1) * st for n, st in zip(sizes, strides))
 
 
@@ -5258,9 +5261,15 @@ def _independent(loop, func, grid, bases, rerun=False):
 
             def visit(ev, views=views, base=base, size=size, store=store):
                 first, last = _span(ev, views)
-                spans.append(
-                    (base + first * size, base + (last + 1) * size - 1, ev(iv), store)
-                )
+                if first <= last:
+                    spans.append(
+                        (
+                            base + first * size,
+                            base + (last + 1) * size - 1,
+                            ev(iv),
+                            store,
+                        )
+                    )
                 return False
 
             each_point(op, func.operation, grid_env, [program], [EVAL_BUDGET], visit)
@@ -5307,9 +5316,10 @@ def _stored_shifted(scope, func, grid, bases):
                 def visit(ev, views=views, base=base, size=size, store=store):
                     first, last = _span(ev, views)
                     it = ev(iv) if iv is not None else 0
-                    spans.setdefault(it, []).append(
-                        (base + first * size, base + (last + 1) * size - 1, store)
-                    )
+                    if first <= last:
+                        spans.setdefault(it, []).append(
+                            (base + first * size, base + (last + 1) * size - 1, store)
+                        )
                     return False
 
                 each_point(
@@ -5441,7 +5451,8 @@ def _stores_miss(src, first, last, func, grid, bases, at=None):
 
         def visit(ev):
             lo, hi = _span(ev, views)
-            out.append((base + lo * size, base + (hi + 1) * size - 1))
+            if lo <= hi:
+                out.append((base + lo * size, base + (hi + 1) * size - 1))
             return False
 
         each_point(op, func.operation, grid_env, [program], [EVAL_BUDGET], visit)
@@ -6409,7 +6420,8 @@ def _program_reruns(func, grid, bases, across=False):
 
                     def visit(ev, views=views, base=base, size=size, out=out):
                         lo, hi = _span(ev, views)
-                        out.append((base + lo * size, base + (hi + 1) * size - 1))
+                        if lo <= hi:
+                            out.append((base + lo * size, base + (hi + 1) * size - 1))
                         return False
 
                     each_point(
@@ -6489,7 +6501,18 @@ def _boundary_tiles_as_windows(func, grid, bases):
     # tile) stays that part, static; a dim of whole tiles and a part needs
     # the windows, and a whole tile to end one at.
     moved = [len(e) > 1 for e in extents]
-    if any(m and max(e) != n for m, e, n in zip(moved, extents, tile)):
+    # (a dim with tiles wholly past the matrix, as a block split among
+    # sub-programs leaves: their windows end at the matrix's edge too, moved
+    # back by how far the tile's end passes it)
+    past = [0 in e for e in extents]
+    # (the window along a dim moved: a whole tile, or, of a matrix narrower
+    # than a tile, the one part every tile in it is, which tiles wholly past
+    # it take too)
+    window = [max(e) for e in extents]
+    if any(
+        m and w != n and e - {0} != {w}
+        for m, e, n, w in zip(moved, extents, tile, window)
+    ):
         raise _Decline("a dim of tiles of several parts, none whole")
     if not any(moved):
         return False
@@ -6510,13 +6533,17 @@ def _boundary_tiles_as_windows(func, grid, bases):
             for i, d in enumerate(dims):
                 if d is None or size[i] == load.shape[i] or not moved[d]:
                     continue
-                full = arith.ConstantOp(idx, load.shape[i]).result
+                full = arith.ConstantOp(idx, window[d]).result
                 ext = (
                     sub.operands[size[i][0]]
                     if isinstance(size[i], tuple)
                     else arith.ConstantOp(idx, size[i]).result
                 )
-                shift = arith.SubIOp(full, ext).result
+                shift = (
+                    _past_edge(ext, window[d])
+                    if past[d]
+                    else arith.SubIOp(full, ext).result
+                )
                 step = arith.MulIOp(
                     shift, arith.ConstantOp(idx, strides[i]).result
                 ).result
@@ -6528,14 +6555,12 @@ def _boundary_tiles_as_windows(func, grid, bases):
         sub.operands[0] = whole
         if not list(src.results[0].uses):
             src.erase()
-        shape = [
-            n if d is not None and moved[d] else None for n, d in zip(load.shape, dims)
-        ]
+        shape = [window[d] if d is not None and moved[d] else None for d in dims]
         _set_sizes(sub, SIZES, shape)
         if dst is not None:
             _set_sizes(dst, SIZES, shape)
         if any(
-            (d is None or not moved[d]) and size[i] != load.shape[i]
+            (window[d] if d is not None and moved[d] else size[i]) != load.shape[i]
             for i, d in enumerate(dims)
         ):
             continue  # (a K tail's zeros, or a static part: its fills stay)
@@ -6561,13 +6586,17 @@ def _boundary_tiles_as_windows(func, grid, bases):
                 if isinstance(dsizes[d], tuple)
                 else arith.ConstantOp(idx, dsizes[d]).result
             )
-            shift = arith.SubIOp(arith.ConstantOp(idx, tile[d]).result, ext).result
+            shift = (
+                _past_edge(ext, window[d])
+                if past[d]
+                else arith.SubIOp(arith.ConstantOp(idx, window[d]).result, ext).result
+            )
             step = arith.MulIOp(shift, arith.ConstantOp(idx, strides[d]).result).result
             back = step if back is None else arith.AddIOp(back, step).result
     dest.operands[0] = _view_moved_back(view, back, InsertionPoint(dest))
     if not list(view.results[0].uses):
         view.erase()
-    shape = [tile[d] if moved[d] else None for d in (0, 1)]
+    shape = [window[d] if moved[d] else None for d in (0, 1)]
     _set_sizes(part, SIZES, shape)
     _set_sizes(dest, SIZES, shape)
     return True
@@ -6601,6 +6630,42 @@ def _k_shorter_than_a_step(func):
         ):
             return True
     return False
+
+
+def _past_edge(ext, full):
+    """How far a tile of `full` elements from its start passes the matrix's
+    edge, max(start + full - edge, 0), from `ext`, the extent of it in the
+    matrix as triton-shared computes it from a mask `offs < edge`:
+    max(min(end, edge), start) - start (min(end, edge) folded to the edge
+    when the end is known past it), bounded by `full` or not. Raises
+    _Decline for another form."""
+    from air.dialects import arith
+
+    def op(v, name):
+        o = _owner(v)
+        if o is None or o.name != name:
+            raise _Decline("a tile's extent not of a mask's form")
+        return o
+
+    sub = _owner(ext)
+    if sub is not None and sub.name == "arith.minsi":
+        sub = _owner(sub.operands[0])  # (the bound by `full`, when kept)
+    sub = op(sub.results[0] if sub is not None else ext, "arith.subi")
+    start = sub.operands[1]
+    hi = op(sub.operands[0], "arith.maxsi")
+    if start not in (hi.operands[0], hi.operands[1]):
+        raise _Decline("a tile's extent not of a mask's form")
+    other = hi.operands[1] if hi.operands[0] == start else hi.operands[0]
+    # (min(end, edge), or the edge alone when the end is known past it)
+    bound = _owner(other)
+    edge = other if bound is not None and bound.name == "arith.constant" else None
+    if edge is None:
+        edge = op(other, "arith.minsi").operands[1]
+    idx = IndexType.get()
+    end = arith.AddIOp(start, arith.ConstantOp(idx, full).result).result
+    return arith.MaxSIOp(
+        arith.SubIOp(end, edge).result, arith.ConstantOp(idx, 0).result
+    ).result
 
 
 def windows_for_column_major_b(asm_src, grid, bases):
@@ -7039,6 +7104,17 @@ def distribute_rows(asm_src, grid, bases, cores):
             ):
                 # tiles reduced with no loop (a loop of one iteration,
                 # folded away): the program on a core, its tiles whole
+                # (a product's tiles past the matrix windows inside it)
+                if alone:
+                    try:
+                        if _boundary_tiles_as_windows(func, grid, bases):
+                            air.passmanager.PassManager.parse(
+                                _PIPELINE, context=ctx
+                            ).run(m.operation)
+                            func = _kernel_func(m)
+                    except (_Decline, _Unknown) as e:
+                        _log(e)
+                        return None
                 if not _whole_tiles(m, func, grid, ctx):
                     return None
                 func = _kernel_func(m)
@@ -8579,7 +8655,25 @@ _relowered_cache = {}
 _windows_cache = {}
 
 
-def relower(ttir, asm_src, specialized, grid, fp_fusion):
+def _lower_for_launch(ttir, specialized, grid, fp_fusion, parts=None):
+    """`ttir` lowered to triton-shared's IR, specialized for a launch (see
+    `relower`); None when that fails."""
+    from .compiler import (
+        _allow_fp_contraction,
+        _optimize_ttsharedir,
+        _ttir_to_ttsharedir,
+    )
+
+    try:
+        text = _ttir_to_ttsharedir(ttir, specialize=(specialized, grid, parts))
+    except subprocess.CalledProcessError:
+        return None
+    if fp_fusion:
+        text = _allow_fp_contraction(text)
+    return _optimize_ttsharedir(text, {})
+
+
+def relower(ttir, asm_src, specialized, grid, fp_fusion, parts=None, unsplit_grid=None):
     """`ttir` lowered to triton-shared's IR again, specialized for a launch
     giving the scalars `specialized` ({position: value}) over `grid`, or None
     when that leaves no fewer loads lowered element by element than
@@ -8587,24 +8681,107 @@ def relower(ttir, asm_src, specialized, grid, fp_fusion):
     offs, 0) (Triton's persistent matmul tutorial) has its loads lowered as
     gathers until M and the programs' ids are known; for a launch whose
     programs keep the offsets in bounds, the clamp folds away and the loads
-    are blocks again."""
-    from .compiler import (
-        _allow_fp_contraction,
-        _optimize_ttsharedir,
-        _ttir_to_ttsharedir,
-        count_gathers,
-    )
+    are blocks again. With `parts` (`_block_parts`), each program's block
+    split among that many sub-programs, `grid` theirs (`unsplit_grid` the
+    kernel's): None when it could not be, or leaves more gathers. A split
+    kernel is lowered again whatever its gathers."""
+    from .compiler import count_gathers
 
-    try:
-        text = _ttir_to_ttsharedir(ttir, specialize=(specialized, grid))
-    except subprocess.CalledProcessError:
+    text = _lower_for_launch(ttir, specialized, grid, fp_fusion, parts)
+    if text is None:
         return None
-    if fp_fusion:
-        text = _allow_fp_contraction(text)
-    text = _optimize_ttsharedir(text, {})
-    if count_gathers(text) >= count_gathers(asm_src):
+    if parts:
+        # (the split taken: blocks of the parts' size, and no more gathers
+        # than the kernel lowered for the launch unsplit)
+        whole = _lower_for_launch(ttir, specialized, unsplit_grid, fp_fusion)
+        before, after = _product_blocks(whole), _product_blocks(text)
+        if (
+            count_gathers(text) > count_gathers(whole)
+            or before is None
+            or after is None
+            or (after[0] * parts[0], after[1] * parts[1]) != before[:2]
+        ):
+            return None
+    elif count_gathers(text) >= count_gathers(asm_src):
         return None
     return text.encode() if isinstance(asm_src, bytes) else text
+
+
+#: the most a core's buffers of one program's block of a product may take:
+#: its A and B blocks twice (one filled while the other is read), its f32
+#: accumulator and its output block, as a 64x64x64 bf16 block's take
+_CORE_BLOCK_BYTES = 56 * 1024
+#: the smallest part of a block's rows or columns a sub-program takes
+_MIN_BLOCK_PART = 16
+
+# `_block_parts` of a kernel's IR
+_parts_cache = {}
+
+
+def _product_blocks(asm_src):
+    """The blocks of the product a program of `asm_src` the cores run whole
+    accumulates, (rows, columns, K, input element bytes, output element
+    bytes): a persistent program (`_loops_over_products`), or one with no
+    loop (K one step, or shorter: `_k_shorter_than_a_step`). None for
+    another kernel."""
+    with Context(), Location.unknown():
+        m = Module.parse(asm_src.decode() if isinstance(asm_src, bytes) else asm_src)
+        func = _kernel_func(m)
+        if func is None:
+            return None
+        top = [
+            o.operation
+            for o in func.regions[0].blocks[0].operations
+            if o.operation.name == "scf.for"
+        ]
+        if top and not _loops_over_products(top):
+            return None
+        mms = [o for o in _walk(func.operation) if o.name == "linalg.matmul"]
+        stores = [
+            o
+            for o in _walk(func.operation)
+            if o.name == "bufferization.materialize_in_destination"
+        ]
+        if len(mms) != 1 or len(stores) != 1:
+            return None
+        a, b = (RankedTensorType(mms[0].operands[i].type) for i in (0, 1))
+        out = ShapedType(stores[0].operands[0].type)
+        if a.rank != 2 or b.rank != 2:
+            return None
+        return (
+            a.shape[0],
+            b.shape[1],
+            a.shape[1],
+            (_bits(mms[0].operands[0].type) + 7) // 8,
+            (_bits(stores[0].operands[0].type) + 7) // 8,
+        )
+
+
+def _block_bytes(rows, cols, k, in_bytes, out_bytes):
+    """What a core's buffers of a program's block take (_CORE_BLOCK_BYTES)."""
+    return 2 * (rows * k + k * cols) * in_bytes + rows * cols * (4 + out_bytes)
+
+
+def _block_parts(asm_src):
+    """For a persistent program of `asm_src` (`_product_blocks`) whose block
+    a core's memory does not hold: the parts of its rows and of its columns
+    that each take a sub-program, (rows, columns), the fewest that fit (the
+    larger halved first); None when it fits whole, or no parts do."""
+    blocks = _product_blocks(asm_src)
+    if blocks is None:
+        return None
+    rows, cols, k, in_bytes, out_bytes = blocks
+    parts = [1, 1]
+    while (
+        _block_bytes(rows // parts[0], cols // parts[1], k, in_bytes, out_bytes)
+        > _CORE_BLOCK_BYTES
+    ):
+        d = 0 if rows // parts[0] >= cols // parts[1] else 1
+        n = (rows, cols)[d] // parts[d]
+        if n % 2 or n // 2 < _MIN_BLOCK_PART:
+            return None
+        parts[d] *= 2
+    return tuple(parts) if parts != [1, 1] else None
 
 
 # Global cache: maps input hash -> (loaded .pyd module, launch function)
@@ -8974,16 +9151,48 @@ def compile_module(
         grid = (gridX, gridY, gridZ)
         # A kernel whose loads triton-shared lowered element by element is
         # lowered again from its TTIR with this launch's values (relower).
+        # So is one whose programs go on cores (a persistent program's loop
+        # over its tiles) with a block too big for a core's memory: each
+        # program's block split among sub-programs (`_block_parts`), a
+        # program of the launch for each.
         ttir = kernel_metadata[7] if len(kernel_metadata) > 7 else None
+        parts = None
+        if (
+            ttir is not None
+            and signature is not None
+            and not npu_config.transform_tiling_script
+            and grid[1] == grid[2] == 1
+        ):
+            # (of the kernel lowered for this launch: its loops of one step
+            # folded away)
+            pkey = (ttir, tuple(sorted(specialized.items())), grid)
+            if pkey not in _parts_cache:
+                text = _lower_for_launch(ttir, specialized, grid, kernel_metadata[8])
+                _parts_cache[pkey] = None if text is None else _block_parts(text)
+            parts = _parts_cache[pkey]
         if ttir is not None:
-            rkey = (ttir, tuple(sorted(specialized.items())), grid)
-            if rkey not in _relowered_cache:
-                _relowered_cache[rkey] = relower(
-                    ttir, asm_src, specialized, grid, kernel_metadata[8]
-                )
-            if _relowered_cache[rkey] is not None:
-                asm_src = _relowered_cache[rkey]
-                static, computed = kernel_static_params(asm_src)
+            # (split if it can be, else as it is)
+            for split in [parts, None] if parts else [None]:
+                split_grid = (grid[0] * split[0] * split[1], 1, 1) if split else grid
+                rkey = (ttir, tuple(sorted(specialized.items())), split_grid, split)
+                if rkey not in _relowered_cache:
+                    _relowered_cache[rkey] = relower(
+                        ttir,
+                        asm_src,
+                        specialized,
+                        split_grid,
+                        kernel_metadata[8],
+                        split,
+                        grid,
+                    )
+                if _relowered_cache[rkey] is not None:
+                    asm_src = _relowered_cache[rkey]
+                    static, computed = kernel_static_params(asm_src)
+                    grid = split_grid
+                    gridX, gridY, gridZ = grid
+                    break
+                if split:
+                    _log(f"its block not split in {split}")
         if specialized or computed:
             spec_key = (asm_src, tuple(sorted(specialized.items())), grid)
             if spec_key not in _specialized_cache:

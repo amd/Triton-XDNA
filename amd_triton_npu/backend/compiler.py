@@ -106,13 +106,16 @@ def _specialize_passes(specialize):
     """triton-shared-opt's passes specializing TTIR for one launch."""
     if specialize is None:
         return []
-    args, grid = specialize
+    args, grid, *split = specialize
     ints = sorted((k, v) for k, v in args.items() if type(v) is int)
     spec = f"grid={','.join(str(g) for g in grid)}"
     if ints:
         spec += f" arg-indices={','.join(str(k) for k, _ in ints)}"
         spec += f" arg-values={','.join(str(v) for _, v in ints)}"
+    # (each program's block split among sub-programs, `grid` theirs)
+    parts = split[0] if split and split[0] else None
     return [
+        *([f"--triton-split-blocks=parts={parts[0]},{parts[1]}"] if parts else []),
         f"--triton-specialize-launch={spec}",
         "--canonicalize",
         # (a count of the tiles a persistent program carries, before the
@@ -335,8 +338,9 @@ class NPUBackend(BaseBackend):
 
         def lower(src, metadata):
             text = _superkernel_ttir(src, metadata) or ttsharedir(src, metadata)
-            if count_gathers(text):
-                # (a launch may make them blocks: see relower in driver.py)
+            if count_gathers(text) or "linalg.matmul" in text:
+                # (a launch may make them blocks, or split a block too big
+                # for a core: see relower in driver.py)
                 metadata["npu_ttir"] = str(src)
             # The shared memory a program uses, in the GPU's terms: a
             # program's segment spans the array, L2 included (see
