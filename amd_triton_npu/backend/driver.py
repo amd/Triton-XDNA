@@ -4555,7 +4555,20 @@ def _erase_overwritten_fills(func):
     """Erase each fill of a buffer of `func` that one copy then overwrites
     whole, with an scf.if that holds only it: the padding of a partial tile
     whose copy the tile's rows (or columns) were made whole for, in the K
-    steps before the tail (whose fill, padding K, stays)."""
+    steps before the tail (whose fill, padding K, stays). Nothing may use
+    the buffer between the fill and the copy."""
+
+    def untouched_between(op, later, buf):
+        ops = [o.operation for o in op.block.operations]
+        if op not in ops or later not in ops:
+            return False
+        i, j = ops.index(op), ops.index(later)
+        return i < j and not any(
+            u.owner.operation in ops[i + 1 : j]
+            or any(x == u.owner.operation for o in ops[i + 1 : j] for x in _walk(o))
+            for u in buf.uses
+        )
+
     for a in [o for o in _walk(func.operation) if o.name == "memref.alloc"]:
         buf = a.results[0]
         uses = [u.owner.operation for u in buf.uses]
@@ -4574,11 +4587,11 @@ def _erase_overwritten_fills(func):
                     or guard.parent != whole[0].parent
                     or len(guard.regions[1].blocks)
                     or len(list(guard.regions[0].blocks[0].operations)) != 2
-                    or not _right_after(guard, whole[0])
+                    or not untouched_between(guard, whole[0], buf)
                 ):
                     continue
                 guard.erase()
-            elif _right_after(fill, whole[0]):
+            elif untouched_between(fill, whole[0], buf):
                 fill.erase()
 
 
@@ -6103,9 +6116,10 @@ def _cores_streams_allow(func):
 _PROGRAMS_PER_LAUNCH = "npu.programs_per_launch"
 
 
-def _program_reruns(func, grid, bases):
+def _program_reruns(func, grid, bases, across=False):
     """Whether a program of `func` over `grid` may run again with the same
-    result: it loads nothing it stores to. `bases` as for `_independent`."""
+    result: it loads nothing it stores to. With `across`, whether no program
+    loads what any stores to. `bases` as for `_independent`."""
     grid_env, programs = grid_programs(func, grid)
     loads, stores = [], []
     for o in _walk(func.operation):
@@ -6126,8 +6140,10 @@ def _program_reruns(func, grid, bases):
             if root is None or root.name != "memref.alloc":
                 return False  # (one element of an argument: not traced)
     try:
+        spans = {}
         for program in programs:
-            spans = {}
+            if not across:
+                spans = {}
             for kind, lst in (("load", loads), ("store", stores)):
                 out = spans.setdefault(kind, [])
                 for op, views, arg in lst:
@@ -6152,6 +6168,142 @@ def _program_reruns(func, grid, bases):
     except (_Decline, _Unknown) as e:
         _log(e)
         return False
+    return True
+
+
+def _view_moved_back(view, back, ip):
+    """A copy of host view `view` (a reinterpret_cast with one computed
+    offset), at `ip`, `back` elements (an index value) before it."""
+    from air.dialects import arith, memref
+
+    (at,) = _segment(view, 1)
+    with ip, Location.unknown(view.context):
+        off = arith.SubIOp(view.operands[at], back).result
+        return memref.ReinterpretCastOp(
+            view.results[0].type,
+            view.operands[0],
+            [off],
+            [view.operands[i] for i in _segment(view, 2)],
+            [view.operands[i] for i in _segment(view, 3)],
+            view.attributes["static_offsets"],
+            view.attributes["static_sizes"],
+            view.attributes["static_strides"],
+        ).result
+
+
+def _boundary_tiles_as_windows(func, loop, grid, bases):
+    """Make each tile of a persistent program (`loop`'s iteration) whole: a
+    tile that passes the matrix's last row (or column) is the window of
+    whole rows ending there instead, its loads read whole and its store
+    written whole. The rows it then repeats are another tile's, computed
+    from the same rows of A and columns of B in the same order: the values
+    stored again are the ones stored there. The cores then move whole tiles
+    only, of one size (a part of one is a transfer of another size, which a
+    core's descriptors do not take). Whether there was a partial tile;
+    raises _Decline when the matrix is smaller than a tile, or the tiles
+    are not independent (as when the output overlaps an input)."""
+    from air.dialects import arith, bufferization, memref
+
+    st = next(
+        o
+        for o in _walk(func.operation)
+        if o.name == "bufferization.materialize_in_destination"
+    )
+    if _owner(st.operands[0]) is None or _owner(st.operands[0]).name != (
+        "tensor.extract_slice"
+    ):
+        return False  # (whole tiles stored)
+    st, part, dest, view = _store(func)
+    tile = RankedTensorType(part.operands[0].type).shape
+    if len(tile) != 2:
+        raise _Decline("an output tile that is not 2-D")
+    sizes = _mixed(part, *SIZES)
+    if all(isinstance(s, int) and s == n for s, n in zip(sizes, tile)):
+        return False
+    grid_env, programs = grid_programs(func, grid)
+    widest = [0, 0]
+
+    def visit(ev):
+        for d in (0, 1):
+            widest[d] = max(widest[d], _ints(ev, part, SIZES)[d])
+        return False
+
+    each_point(st, func.operation, grid_env, programs, [EVAL_BUDGET], visit)
+    if widest != list(tile):
+        raise _Decline("a matrix smaller than a tile")
+    if not _program_reruns(func, grid, bases, across=True):
+        raise _Decline("a store that reaches what a load reads")
+    loads = [(_Load(a), dims) for a, dims in _tiles(part.operands[0]).items()]
+    idx = IndexType.get()
+    for load, dims in loads:
+        copy, sub, src, dst = load.first
+        if sub is None:
+            continue  # (whole along every dim)
+        if len(load.pieces) != 1:
+            raise _Decline("a tile not loaded as one part")
+        strides = _mixed(src, *STRIDES)
+        size = _mixed(sub, *SIZES)
+        back = None
+        with InsertionPoint(sub), Location.unknown(func.context):
+            for i, d in enumerate(dims):
+                if d is None or size[i] == load.shape[i]:
+                    continue
+                full = arith.ConstantOp(idx, load.shape[i]).result
+                ext = (
+                    sub.operands[size[i][0]]
+                    if isinstance(size[i], tuple)
+                    else arith.ConstantOp(idx, size[i]).result
+                )
+                shift = arith.SubIOp(full, ext).result
+                step = arith.MulIOp(
+                    shift, arith.ConstantOp(idx, strides[i]).result
+                ).result
+                back = step if back is None else arith.AddIOp(back, step).result
+        if back is None:
+            continue
+        whole = _view_moved_back(src, back, InsertionPoint(sub))
+        # (whole along the output's dims; along K, a K tail's part)
+        sub.operands[0] = whole
+        if not list(src.results[0].uses):
+            src.erase()
+        shape = [n if d is not None else None for n, d in zip(load.shape, dims)]
+        _set_sizes(sub, SIZES, shape)
+        if dst is not None:
+            _set_sizes(dst, SIZES, shape)
+        if any(d is None and size[i] != load.shape[i] for i, d in enumerate(dims)):
+            continue  # (a K tail's zeros: its fills stay)
+        for f in load.fills:
+            guard = f.parent
+            f.erase()
+            if guard.name == "scf.if" and len(
+                list(guard.regions[0].blocks[0].operations)
+            ) == 1:
+                guard.erase()
+    # The store: the whole tile, its window moved back as its loads'.
+    strides = _mixed(view, *STRIDES)
+    back = None
+    with InsertionPoint(st), Location.unknown(func.context):
+        for d in (0, 1):
+            s = sizes[d]
+            if isinstance(s, int) and s == tile[d]:
+                continue
+            ext = (
+                part.operands[s[0]]
+                if isinstance(s, tuple)
+                else arith.ConstantOp(idx, s).result
+            )
+            shift = arith.SubIOp(arith.ConstantOp(idx, tile[d]).result, ext).result
+            step = arith.MulIOp(shift, arith.ConstantOp(idx, strides[d]).result).result
+            back = step if back is None else arith.AddIOp(back, step).result
+    whole = _view_moved_back(view, back, InsertionPoint(st))
+    with InsertionPoint(st), Location.unknown(func.context):
+        bufferization.MaterializeInDestinationOp(
+            None, part.operands[0], whole, restrict=False, writable=True
+        )
+    st.erase()
+    for v in (part, dest):
+        if not list(v.results[0].uses):
+            v.erase()
     return True
 
 
@@ -6221,6 +6373,7 @@ def _peel_program_k_tail(m, func, grid, pm):
     func = _kernel_func(m)
     if fold_uniform(func, grid):
         pm.run(m.operation)
+    _erase_overwritten_fills(_kernel_func(m))
     _tail_as_shifted_window(_kernel_func(m), step_k)
     pm.run(m.operation)
     return True
@@ -6501,6 +6654,9 @@ def distribute_rows(asm_src, grid, bases, cores):
             try:
                 if _loops_over_products(loops):
                     pm = air.passmanager.PassManager.parse(_PIPELINE, context=ctx)
+                    if _boundary_tiles_as_windows(func, loops[0], grid, bases):
+                        pm.run(m.operation)
+                        func = _kernel_func(m)
                     _peel_program_k_tail(m, func, grid, pm)
                     func = _kernel_func(m)
             except (_Decline, _Unknown) as e:
