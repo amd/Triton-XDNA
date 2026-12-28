@@ -6554,14 +6554,17 @@ def _tail_as_shifted_window(func, step_k):
         tt.attributes[_K_DIM] = IntegerAttr.get(IntegerType.get_signless(64), k)
 
 
-def _uniform_program_loops(func, grid):
+def _uniform_program_loops(func, grid, bases):
     """Make each loop of the body of `func` whose bounds depend on the
     program run from 0 by 1, its index then computed from its iteration: a
     persistent program's loop over its tiles, from the program's first by the
     number of programs. A core's transfers in it then depend on the core
     through their offsets, not only through the loop's bounds (which hoisting
-    them out of the herd loses). Whether every such loop runs as many
-    iterations in every program of `grid`."""
+    them out of the herd loses). Programs running fewer iterations than
+    others (tiles not a multiple of the programs) run their last one again
+    instead, which must then give the same result (no program loads what one
+    stores, `_program_reruns`). Whether every such loop could be made so.
+    `bases` as for `_independent`."""
     from air.dialects import arith
 
     grid_env, programs = grid_programs(func, grid)
@@ -6583,19 +6586,32 @@ def _uniform_program_loops(func, grid):
         except (_Decline, _Unknown) as e:
             _log(e)
             return False
-        if len(counts) != 1:
+        uneven = len(counts) != 1
+        if uneven and (
+            min(counts) < 1
+            or len(loop.results)
+            or not _program_reruns(func, grid, bases, across=True)
+        ):
             _log("programs running different numbers of iterations of a loop")
             return False
         t = loop.operands[0].type
-        lb, step = loop.operands[0], loop.operands[2]
+        lb, ub, step = loop.operands[0], loop.operands[1], loop.operands[2]
         body = loop.regions[0].blocks[0]
         iv = body.arguments[0]
         with InsertionPoint.at_block_begin(body), Location.unknown():
-            k = arith.MulIOp(iv, step).result
+            trip = iv
+            if uneven:
+                # the program's last iteration: (ub - lb - 1) / step
+                one = arith.ConstantOp(t, IntegerAttr.get(t, 1)).result
+                span = arith.SubIOp(arith.SubIOp(ub, lb).result, one).result
+                last = arith.DivSIOp(span, step).result
+                trip = arith.MinSIOp(iv, last).result
+            k = arith.MulIOp(trip, step).result
             index = arith.AddIOp(lb, k).result
-        for u in [u for u in iv.uses if u.owner.operation != k.owner.operation]:
+        first = (trip if uneven else k).owner.operation
+        for u in [u for u in iv.uses if u.owner.operation != first]:
             u.owner.operation.operands[u.operand_number] = index
-        n = counts.pop()
+        n = max(counts)
         with InsertionPoint(loop), Location.unknown():
             c = lambda x: arith.ConstantOp(t, IntegerAttr.get(t, x)).result
             loop.operands[0], loop.operands[1] = c(0), c(n)
@@ -6708,7 +6724,7 @@ def distribute_rows(asm_src, grid, bases, cores):
             if not _whole_tiles(m, func, grid, ctx):
                 return None
             func = _kernel_func(m)
-            if not _uniform_program_loops(func, grid):
+            if not _uniform_program_loops(func, grid, bases):
                 return None
             return _on_cores(m, func, ctx, grid, bases, cores)
         if len(loops) != 1 or len(loops[0].results) or not _works_on_rows(loops[0]):
