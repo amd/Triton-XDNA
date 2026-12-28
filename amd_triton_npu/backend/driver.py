@@ -3120,7 +3120,7 @@ def _column_major_b(mm):
     def visit(buf):
         for u in buf.uses:
             o = u.owner.operation
-            if o == tt:
+            if o == tt or o.name == "memref.dealloc":
                 continue
             if o.name == "memref.copy" and u.operand_number == 1:
                 copies.append(o)
@@ -3164,6 +3164,11 @@ def _transpose_b(chain):
             [],
             [],
         ).result
+    # (the K tail's marks: the schedule gives the loop and the tail one
+    # staging buffer each, L2_MARKS)
+    for mark in L2_MARKS.values():
+        if mark in a.attributes:
+            _owner(buf_t).attributes[mark] = UnitAttr.get()
     new = {a.results[0]: buf_t}
     for v in chain["views"]:
         offs, sizes, _ = _static_view(v)
@@ -3205,6 +3210,9 @@ def _transpose_b(chain):
             )
         shape = RankedTensorType(pad.results[0].type).shape
         pad.results[0].set_type(RankedTensorType.get(swap(shape), t.element_type))
+    for u in list(a.results[0].uses):
+        if u.owner.operation.name == "memref.dealloc":
+            u.owner.operation.operands[0] = buf_t
     for v in reversed(chain["views"]):
         v.erase()
     a.erase()
