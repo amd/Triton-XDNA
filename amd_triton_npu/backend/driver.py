@@ -6482,6 +6482,27 @@ def _cores_streams_allow(func):
 _PROGRAMS_PER_LAUNCH = "npu.programs_per_launch"
 
 
+def _stores_program_free(loop, func):
+    """Whether every tile `loop` stores is computed from the tiles it loads
+    alone (`_tiles` with the program ids): no seed of a program's id, no
+    position read. A program running another's tile then stores the values
+    that one stores."""
+    pids = list(func.regions[0].blocks[0].arguments)[-GRID_ARGS // 2 :]
+    try:
+        for st in _walk(loop):
+            if st.name != "bufferization.materialize_in_destination":
+                continue
+            tile = st.operands[0]
+            o = _owner(tile)
+            if o is not None and o.name == "tensor.extract_slice":
+                tile = o.operands[0]
+            _tiles(tile, pids)
+    except (_Decline, _Unknown) as e:
+        _log(e)
+        return False
+    return True
+
+
 def _program_reruns(func, grid, bases, across=False):
     """Whether a program of `func` over `grid` may run again with the same
     result: it loads nothing it stores to. With `across`, whether no program
@@ -7075,7 +7096,10 @@ def _uniform_program_loops(func, grid, bases):
     them out of the herd loses). Programs running fewer iterations than
     others (tiles not a multiple of the programs) run their last one again
     instead, which must then give the same result (no program loads what one
-    stores, `_program_reruns`). Whether every such loop could be made so.
+    stores, `_program_reruns`); programs with no iteration run the loop's last
+    one, another program's, whose stored values must not depend on the
+    program (`_stores_program_free`). Whether every such loop could be made
+    so.
     `bases` as for `_independent`."""
     from air.dialects import arith
 
@@ -7106,6 +7130,7 @@ def _uniform_program_loops(func, grid, bases):
             max(counts) < 1
             or len(loop.results)
             or not _program_reruns(func, grid, bases, across=True)
+            or (idle and not _stores_program_free(loop, func))
         ):
             _log("programs running different numbers of iterations of a loop")
             return False
@@ -8810,6 +8835,10 @@ def _launch_tables(args, params):
             continue
         if not hasattr(arg, "numel") or arg.numel() > _MAX_TABLE:
             continue
+        # (the kernel reads its elements at consecutive addresses from the
+        # first: their order in memory, which a strided view's is not)
+        if not arg.is_contiguous():
+            continue
         tables[k] = [int(x) for x in arg.reshape(-1).tolist()]
     return tables
 
@@ -8820,7 +8849,7 @@ def _extern_args(asm_src, grid, first):
     its address in npu.extern_buffers): (its address, the first and last
     byte any program over `grid` reads or writes past it, whether one
     writes, the bytes of its elements). None when an access is not one the
-    driver follows."""
+    driver follows, as one element read or written alone."""
     text = asm_src.decode() if isinstance(asm_src, bytes) else asm_src
     found = re.search(r"npu\.extern_buffers = \[([-\d, ]*)\]", text)
     if not found:
@@ -8836,6 +8865,26 @@ def _extern_args(asm_src, grid, first):
                 accesses = [(o.operands[0], False), (o.operands[1], True)]
             elif o.name == "bufferization.materialize_in_destination":
                 accesses = [(o.operands[1], True)]
+            elif o.name in (
+                "memref.load",
+                "affine.load",
+                "memref.store",
+                "affine.store",
+            ):
+                # (one element of an extern buffer: its span not followed)
+                mem = o.operands[1] if o.name.endswith("store") else o.operands[0]
+                args = args_of(func)
+                if mem in args:
+                    arg = args.index(mem)
+                else:
+                    try:
+                        _, arg = _arg_view(mem, func)
+                    except _Decline:
+                        continue
+                if arg - first in spans:
+                    _log("an element of an extern buffer read or written alone")
+                    return None
+                continue
             else:
                 continue
             for v, store in accesses:
@@ -8875,6 +8924,22 @@ def _extern_args(asm_src, grid, first):
             return None
         out.append((address, lo, hi, written, size))
     return out
+
+
+def _without_extern_buffers(asm_src):
+    """`asm_src` without its module's npu.extern_buffers attribute (the
+    addresses its extern arguments had at one launch)."""
+    text = asm_src.decode() if isinstance(asm_src, bytes) else asm_src
+    found = re.search(r"module attributes \{(.*?)\} \{", text)
+    if found and "npu.extern_buffers" in found.group(1):
+        attrs = [
+            a
+            for a in re.split(r", (?![^\[]*\])", found.group(1))
+            if not a.startswith("npu.extern_buffers")
+        ]
+        head = f"module attributes {{{', '.join(attrs)}}} {{" if attrs else "module {"
+        text = text[: found.start()] + head + text[found.end() :]
+    return text.encode() if isinstance(asm_src, bytes) else text
 
 
 def _with_written(written, more):
@@ -9524,6 +9589,9 @@ def compile_module(
             signature = {**signature, **extra}
             params = [i for i, ty in signature.items() if ty != "constexpr"]
             launcher_src = launcher_for(extra, written)
+            # (the addresses are this launch's arguments now: kept in the
+            # module, they would key its compilation to the allocations)
+            asm_src = _without_extern_buffers(asm_src)
         if specialized or computed:
             spec_key = (asm_src, tuple(sorted(specialized.items())), grid)
             if spec_key not in _specialized_cache:
