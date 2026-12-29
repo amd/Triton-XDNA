@@ -25,7 +25,6 @@ jobs:
         with:
           fetch-depth: 2
           submodules: recursive
-          token: ${{ secrets.RUNNER_PAT }}
 
       - name: Build
         uses: ./.github/actions/build
