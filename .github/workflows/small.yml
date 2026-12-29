@@ -3,13 +3,23 @@
 
 name: Build and Test on NPU
 
+# The pr scope of the test suite: a representative subset of KernelBench and of
+# the LLM gates. nightly-llm.yml runs all of it. No run on pushes to main: the
+# merge queue has already run this on the commit that lands.
+#
+# For the whole suite before merging, label the PR `ci:full` and push (the
+# label is read when a run starts), or dispatch this workflow on the branch
+# with scope=nightly.
 on:
- push:
-  branches:
-   - main
  pull_request:
  merge_group:
  workflow_dispatch:
+  inputs:
+   scope:
+    description: "Test scope: pr (the subset) or nightly (everything)"
+    type: choice
+    options: [pr, nightly]
+    default: pr
 
 # VJUNG: Introduce concurrency groups named with branch refs.
 # VJUNG: If one pushes 5 times on its branch only the most recent commit will trigger CI.
@@ -96,7 +106,6 @@ jobs:
         with:
           fetch-depth: 2
           submodules: recursive
-          token: ${{ secrets.RUNNER_PAT }}
 
       - name: Download wheel
         uses: actions/download-artifact@v4
@@ -116,6 +125,7 @@ jobs:
         uses: ./.github/actions/test
         with:
           env_name: ci_env
+          scope: ${{ inputs.scope || (contains(github.event.pull_request.labels.*.name, 'ci:full') && 'nightly') || 'pr' }}
 
       - name: Mark workflow as failed if tests failed
         if: steps.test.outcome == 'failure'
