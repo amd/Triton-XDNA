@@ -16,9 +16,12 @@ both calls and the launcher ignores the flag.
 
 The unit test runs `add` on the NPU through the normal compiler path, with no
 transform script, with and without PDL, over the tutorial's length and
-lengths that are and are not a multiple of the block, and checks each result
-equals torch's. It also runs two launches back to back, the second reading
-what the first wrote, as PDL is meant for.
+lengths that are and are not a multiple of the block. It also runs two
+launches back to back, the second reading what the first wrote, as PDL is
+meant for. Each result must equal `npu_sum`'s exactly: the cores add f32 in
+their accumulators, which first round the smaller operand to the larger one's
+precision. For the first add (`torch.rand`'s values are multiples of 2**-24)
+that rounding is exact and the result is torch's.
 """
 
 import os
@@ -100,12 +103,25 @@ CASES = [
 ]
 
 
+def npu_sum(x, y):
+    """x + y as the cores' f32 add computes it: the operand of smaller
+    magnitude rounded (to nearest, ties to even) to a multiple of the larger
+    one's unit in the last place, then the sum rounded to f32. Matches the
+    NPU's result bit for bit; torch's when the first rounding is exact."""
+    big = torch.where(x.abs() >= y.abs(), x, y).double()
+    small = torch.where(x.abs() >= y.abs(), y, x).double()
+    _, e = torch.frexp(big.float())
+    ulp = torch.ldexp(torch.ones_like(big), e.long() - 24)
+    return (big + torch.round(small / ulp) * ulp).float()
+
+
 def run(size, launch_pdl):
-    """The largest difference between torch's sum and the NPU's."""
+    """The largest difference between the cores' sum and the NPU's."""
     torch.manual_seed(0)
     x = torch.rand(size, device=DEVICE, dtype=torch.float32)
     y = torch.rand(size, device=DEVICE, dtype=torch.float32)
-    return float((add(x, y, launch_pdl) - (x + y)).abs().max())
+    assert torch.equal(npu_sum(x, y), x + y)
+    return float((add(x, y, launch_pdl) - npu_sum(x, y)).abs().max())
 
 
 def run_chained(size):
@@ -113,7 +129,7 @@ def run_chained(size):
     torch.manual_seed(1)
     x = torch.rand(size, device=DEVICE, dtype=torch.float32)
     y = torch.rand(size, device=DEVICE, dtype=torch.float32)
-    return float((add(add(x, y), y) - ((x + y) + y)).abs().max())
+    return float((add(add(x, y), y) - npu_sum(npu_sum(x, y), y)).abs().max())
 
 
 if __name__ == "__main__":
