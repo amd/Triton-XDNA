@@ -106,7 +106,6 @@ jobs:
         with:
           fetch-depth: 2
           submodules: recursive
-          token: ${{ secrets.RUNNER_PAT }}
 
       - name: Download wheel
         uses: actions/download-artifact@v4
