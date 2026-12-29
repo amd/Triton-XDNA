@@ -337,6 +337,10 @@ runs:
           # (tutorial 02's softmax). No NPU.
           python3 scripts/test_distribute_rows.py
           python3 scripts/test_f16_emulation.py
+          # Tutorial 09's persistent programs: their tile loop on a core, a
+          # launch's clamps folded, a block too big for a core split, boundary
+          # windows and partial tiles. No NPU.
+          python3 scripts/test_persistent_matmul.py
 
           # The npu3 (AIE4) target: its selection, output format and runtime,
           # and a vector add cross-compiled for it. No NPU.

@@ -49,6 +49,7 @@ def generate_matmul_transform(
     k_loop: bool = False,
     epilogue: bool = False,
     k_tail: Optional[int] = None,
+    b_k_contiguous: bool = False,
 ) -> str:
     """Generate a matmul transform dialect MLIR script.
 
@@ -106,11 +107,16 @@ def generate_matmul_transform(
             pack size (by its packs). It accumulates onto the loop's result
             and is packed, tiled and mapped like the loop's contraction, with
             its own K tiling. Requires k_loop.
+        b_k_contiguous: B lies in memory column by column (its K dim
+            contiguous, as a transposed view gives). Its blocks are then kept
+            in that order, K innermost, so that the DMAs filling them move
+            runs of elements; the contraction reads them transposed.
 
     Returns:
         Complete MLIR module string with transform.with_named_sequence.
     """
     pack_m, pack_n, pack_k = pack_sizes
+    b_inner_perm = "" if b_k_contiguous else " inner_perm = [1, 0]"
 
     # bf16_emulation is shorthand for contract_input_type="bf16"
     if bf16_emulation and contract_input_type is None:
@@ -177,7 +183,7 @@ def generate_matmul_transform(
           : (!transform.any_op) -> (!transform.any_op)
         %packed_b_t, %pack_b_t, %empty_unpack_b_t =
           transform.structured.pack_transpose %pack_producer_b_t with_compute_op(%packed_a_t)
-          outer_perm = [1, 0] inner_perm = [1, 0] : (!transform.any_op, !transform.any_op)
+          outer_perm = [1, 0]{b_inner_perm} : (!transform.any_op, !transform.any_op)
           -> (!transform.any_op, !transform.any_op, !transform.any_op)
         %unpack_t = transform.get_consumers_of_result %packed_b_t[0]
           : (!transform.any_op) -> (!transform.any_op)
@@ -526,12 +532,13 @@ module attributes {{transform.with_named_sequence}} {{
           outer_perm = [1, 0] : (!transform.any_op, !transform.any_op)
           -> (!transform.any_op, !transform.any_op, !transform.any_op)
 
-        // Transpose B: outer_perm [1,0] + inner_perm [1,0]
+        // Transpose B: outer_perm [1,0], and inner_perm [1,0] unless its K is
+        // contiguous
         %pack_producer_b = transform.get_producer_of_operand %packed_a[1]
           : (!transform.any_op) -> (!transform.any_op)
         %packed_b, %pack_b, %empty_unpack_b =
           transform.structured.pack_transpose %pack_producer_b with_compute_op(%packed_a)
-          outer_perm = [1, 0] inner_perm = [1, 0] : (!transform.any_op, !transform.any_op)
+          outer_perm = [1, 0]{b_inner_perm} : (!transform.any_op, !transform.any_op)
           -> (!transform.any_op, !transform.any_op, !transform.any_op)
 
         // Transpose C: outer_perm [1,0]

@@ -1,3 +1,6 @@
+diff --git a/.patches_applied b/.patches_applied
+new file mode 100644
+index 0000000..e69de29
 diff --git a/CMakeLists.txt b/CMakeLists.txt
 index 5c256d4..9a8d96e 100644
 --- a/CMakeLists.txt
@@ -118,6 +121,38 @@ index a4ac9ef..b382d69 100644
  
      def get_active_torch_device(self):
          import torch
+diff --git a/include/triton-shared/Analysis/IntRangeModels.h b/include/triton-shared/Analysis/IntRangeModels.h
+new file mode 100644
+index 0000000..95022cf
+--- /dev/null
++++ b/include/triton-shared/Analysis/IntRangeModels.h
+@@ -0,0 +1,26 @@
++//===----------------------------------------------------------------------===//
++//
++// Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
++// SPDX-License-Identifier: MIT
++//
++//===----------------------------------------------------------------------===//
++
++#ifndef TRITON_SHARED_ANALYSIS_INTRANGEMODELS_H
++#define TRITON_SHARED_ANALYSIS_INTRANGEMODELS_H
++
++namespace mlir {
++class DialectRegistry;
++namespace triton {
++
++// Integer value ranges for the Triton ops that build index tensors
++// (tt.make_range, tt.splat, tt.broadcast, tt.expand_dims, tt.reshape), so
++// that MLIR's integer range analysis follows a block's offsets through them:
++// with the scalars a launch gives, `offs < M` of a block known to lie inside
++// M folds (int-range-optimizations), and a load whose offsets were clamped
++// with tl.where(offs < M, offs, 0) is a block again.
++void registerIntRangeModels(DialectRegistry &registry);
++
++} // namespace triton
++} // namespace mlir
++
++#endif
 diff --git a/include/triton-shared/Analysis/UseAnalysis.h b/include/triton-shared/Analysis/UseAnalysis.h
 index d4e6675..98a8034 100644
 --- a/include/triton-shared/Analysis/UseAnalysis.h
@@ -156,6 +191,230 @@ index f8e066a..3f84013 100644
  struct SplitConverter : public OpConversionPattern<triton::SplitOp> {
    using OpConversionPattern<triton::SplitOp>::OpConversionPattern;
  
+diff --git a/include/triton-shared/Transform/CMakeLists.txt b/include/triton-shared/Transform/CMakeLists.txt
+index 3f1a38e..2088828 100644
+--- a/include/triton-shared/Transform/CMakeLists.txt
++++ b/include/triton-shared/Transform/CMakeLists.txt
+@@ -1 +1,2 @@
+-add_subdirectory(AddLLVMDebugInfo)
+\ No newline at end of file
++add_subdirectory(AddLLVMDebugInfo)
++add_subdirectory(SpecializeLaunch)
+diff --git a/include/triton-shared/Transform/SpecializeLaunch/CMakeLists.txt b/include/triton-shared/Transform/SpecializeLaunch/CMakeLists.txt
+new file mode 100644
+index 0000000..159f110
+--- /dev/null
++++ b/include/triton-shared/Transform/SpecializeLaunch/CMakeLists.txt
+@@ -0,0 +1,3 @@
++set(LLVM_TARGET_DEFINITIONS Passes.td)
++mlir_tablegen(Passes.h.inc -gen-pass-decls --name SpecializeLaunch)
++add_public_tablegen_target(SpecializeLaunchTransformPassIncGen)
+diff --git a/include/triton-shared/Transform/SpecializeLaunch/Passes.h b/include/triton-shared/Transform/SpecializeLaunch/Passes.h
+new file mode 100644
+index 0000000..76863db
+--- /dev/null
++++ b/include/triton-shared/Transform/SpecializeLaunch/Passes.h
+@@ -0,0 +1,23 @@
++//===----------------------------------------------------------------------===//
++//
++// Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
++// SPDX-License-Identifier: MIT
++//
++//===----------------------------------------------------------------------===//
++
++#ifndef SPECIALIZE_LAUNCH_TRANSFORM_PASSES_H
++#define SPECIALIZE_LAUNCH_TRANSFORM_PASSES_H
++
++#include "mlir/Pass/Pass.h"
++
++namespace mlir {
++namespace triton {
++
++#define GEN_PASS_DECL
++#define GEN_PASS_REGISTRATION
++#include "triton-shared/Transform/SpecializeLaunch/Passes.h.inc"
++
++} // namespace triton
++} // namespace mlir
++
++#endif
+diff --git a/include/triton-shared/Transform/SpecializeLaunch/Passes.td b/include/triton-shared/Transform/SpecializeLaunch/Passes.td
+new file mode 100644
+index 0000000..9c435b7
+--- /dev/null
++++ b/include/triton-shared/Transform/SpecializeLaunch/Passes.td
+@@ -0,0 +1,76 @@
++//===----------------------------------------------------------------------===//
++//
++// Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
++// SPDX-License-Identifier: MIT
++//
++//===----------------------------------------------------------------------===//
++
++#ifndef SPECIALIZE_LAUNCH_TRANSFORM_PASSES
++#define SPECIALIZE_LAUNCH_TRANSFORM_PASSES
++
++include "mlir/Pass/PassBase.td"
++
++def SpecializeLaunch : Pass<"triton-specialize-launch", "mlir::ModuleOp"> {
++  let summary = "Specialize a kernel's TTIR for one launch";
++  let description = [{
++    The integer arguments a launch gives become constants, and each program
++    id is bounded by the grid (an arith.minui with the last id), so that
++    integer range analysis knows the offsets the launch's programs compute.
++  }];
++  let options = [
++    ListOption<"argIndices", "arg-indices", "int64_t",
++               "Positions of the arguments the launch gives">,
++    ListOption<"argValues", "arg-values", "int64_t",
++               "Their values, in the same order">,
++    ListOption<"grid", "grid", "int64_t",
++               "The launch's grid: programs along x, y and z">,
++  ];
++}
++
++def MaskDeadClamps : Pass<"triton-mask-dead-clamps", "mlir::ModuleOp"> {
++  let summary = "Load clamped lanes under a mask when no store keeps them";
++  let description = [{
++    A block's offsets clamped into bounds, `where(offs < M, offs, k)` (as
++    Triton's persistent matmul tutorial clamps its rows to row 0), only make
++    the lanes past M read something. When each value loaded through such
++    offsets reaches only stores masked off on those lanes (through
++    elementwise ops, tl.dot along its rows or columns, and loops carrying
++    it), what those lanes read is never stored: the loads take the offsets
++    as they are, masked by `offs < M` (other 0). Triton-shared lowers such a
++    load to a block, where the clamped offsets made it a gather.
++  }];
++}
++
++def ComputeCarriedCounts : Pass<"triton-compute-carried-counts", "mlir::ModuleOp"> {
++  let summary = "Compute from the loop index a count a loop carries in step";
++  let description = [{
++    An integer an scf.for carries that starts a step below the loop's lower
++    bound and adds the loop's step each iteration (Triton's persistent
++    matmul tutorial counts its tiles twice, `tile_id_c`) is the loop index
++    less a step at the top of each iteration: its uses read `iv - step`,
++    and the loop carries it no further. Two such counts are then one value
++    once canonicalized and CSE'd, and so is what each computes.
++  }];
++}
++
++def SplitBlocks : Pass<"triton-split-blocks", "mlir::ModuleOp"> {
++  let summary = "Split each program's block among sub-programs";
++  let description = [{
++    The block a program stores (2-D), its rows split in `parts[0]` and its
++    columns in `parts[1]`: the launch then runs parts[0] * parts[1]
++    programs for each of the kernel's, program p computing part p % k of
++    the block of program p / k (k the two multiplied). Each sub-program
++    takes its part's lanes of every tensor whose lanes run along the rows
++    (or columns) the block's do, as computed from the ranges they start
++    from: a range of the block's rows becomes the part's rows. Only when
++    every op on such lanes keeps them apart (elementwise ops, broadcasts,
++    loads, stores, tl.dot along its rows or columns, and loops carrying
++    them); otherwise the kernel is left as it is.
++  }];
++  let options = [
++    ListOption<"parts", "parts", "int64_t",
++               "The parts of the block's rows and of its columns">,
++  ];
++}
++
++#endif
+diff --git a/lib/Analysis/CMakeLists.txt b/lib/Analysis/CMakeLists.txt
+index f6acc55..46f1c3d 100644
+--- a/lib/Analysis/CMakeLists.txt
++++ b/lib/Analysis/CMakeLists.txt
+@@ -1,4 +1,5 @@
+ add_triton_library(TritonSharedAnalysis
++  IntRangeModels.cpp
+   MaskAnalysis.cpp
+   OpFoldResultUtils.cpp
+   PtrAnalysis.cpp
+diff --git a/lib/Analysis/IntRangeModels.cpp b/lib/Analysis/IntRangeModels.cpp
+new file mode 100644
+index 0000000..807849d
+--- /dev/null
++++ b/lib/Analysis/IntRangeModels.cpp
+@@ -0,0 +1,79 @@
++//===----------------------------------------------------------------------===//
++//
++// Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
++// SPDX-License-Identifier: MIT
++//
++//===----------------------------------------------------------------------===//
++
++#include "triton-shared/Analysis/IntRangeModels.h"
++
++#include "mlir/IR/DialectRegistry.h"
++#include "mlir/Interfaces/InferIntRangeInterface.h"
++#include "triton/Dialect/Triton/IR/Dialect.h"
++
++using namespace mlir;
++
++namespace {
++
++// (the interface's default here casts the concrete op to the interface,
++// which an external model's op is not until run time)
++void fromOptional(Operation *op, ArrayRef<IntegerValueRange> argRanges,
++                  SetIntLatticeFn setResultRange) {
++  intrange::detail::defaultInferResultRanges(cast<InferIntRangeInterface>(op),
++                                             argRanges, setResultRange);
++}
++
++bool isIntegerResult(Operation *op) {
++  return getElementTypeOrSelf(op->getResult(0).getType()).isSignlessInteger();
++}
++
++// tt.make_range: [start, end - 1].
++struct MakeRangeModel
++    : public InferIntRangeInterface::ExternalModel<MakeRangeModel,
++                                                   triton::MakeRangeOp> {
++  void inferResultRanges(Operation *op, ArrayRef<ConstantIntRanges>,
++                         SetIntRangeFn setResultRange) const {
++    auto range = cast<triton::MakeRangeOp>(op);
++    unsigned width = getElementTypeOrSelf(range.getType()).getIntOrFloatBitWidth();
++    setResultRange(range.getResult(),
++                   ConstantIntRanges::fromSigned(
++                       APInt(width, range.getStart(), /*isSigned=*/true),
++                       APInt(width, range.getEnd() - 1, /*isSigned=*/true)));
++  }
++  void inferResultRangesFromOptional(Operation *op,
++                                     ArrayRef<IntegerValueRange> argRanges,
++                                     SetIntLatticeFn setResultRange) const {
++    fromOptional(op, argRanges, setResultRange);
++  }
++};
++
++// An op whose elements are elements of its first operand: its range.
++template <typename OpTy>
++struct SameRangeModel
++    : public InferIntRangeInterface::ExternalModel<SameRangeModel<OpTy>, OpTy> {
++  void inferResultRanges(Operation *op, ArrayRef<ConstantIntRanges> argRanges,
++                         SetIntRangeFn setResultRange) const {
++    if (isIntegerResult(op))
++      setResultRange(op->getResult(0), argRanges[0]);
++  }
++  void inferResultRangesFromOptional(Operation *op,
++                                     ArrayRef<IntegerValueRange> argRanges,
++                                     SetIntLatticeFn setResultRange) const {
++    fromOptional(op, argRanges, setResultRange);
++  }
++};
++
++} // namespace
++
++void triton::registerIntRangeModels(DialectRegistry &registry) {
++  registry.addExtension(+[](MLIRContext *ctx, triton::TritonDialect *) {
++    triton::MakeRangeOp::attachInterface<MakeRangeModel>(*ctx);
++    triton::SplatOp::attachInterface<SameRangeModel<triton::SplatOp>>(*ctx);
++    triton::BroadcastOp::attachInterface<SameRangeModel<triton::BroadcastOp>>(
++        *ctx);
++    triton::ExpandDimsOp::attachInterface<
++        SameRangeModel<triton::ExpandDimsOp>>(*ctx);
++    triton::ReshapeOp::attachInterface<SameRangeModel<triton::ReshapeOp>>(
++        *ctx);
++  });
++}
 diff --git a/lib/Analysis/PtrAnalysis.cpp b/lib/Analysis/PtrAnalysis.cpp
 index d2e8e77..35a9d88 100644
 --- a/lib/Analysis/PtrAnalysis.cpp
@@ -343,6 +602,819 @@ index 904e6a1..485cb7a 100644
 -endif()
 \ No newline at end of file
 +endif()
+diff --git a/lib/Transform/CMakeLists.txt b/lib/Transform/CMakeLists.txt
+index 3f1a38e..2088828 100644
+--- a/lib/Transform/CMakeLists.txt
++++ b/lib/Transform/CMakeLists.txt
+@@ -1 +1,2 @@
+-add_subdirectory(AddLLVMDebugInfo)
+\ No newline at end of file
++add_subdirectory(AddLLVMDebugInfo)
++add_subdirectory(SpecializeLaunch)
+diff --git a/lib/Transform/SpecializeLaunch/CMakeLists.txt b/lib/Transform/SpecializeLaunch/CMakeLists.txt
+new file mode 100644
+index 0000000..fc8c7f9
+--- /dev/null
++++ b/lib/Transform/SpecializeLaunch/CMakeLists.txt
+@@ -0,0 +1,15 @@
++add_triton_library(SpecializeLaunch
++  ComputeCarriedCountsPass.cpp
++  MaskDeadClampsPass.cpp
++  SpecializeLaunchPass.cpp
++  SplitBlocksPass.cpp
++
++  DEPENDS
++  SpecializeLaunchTransformPassIncGen
++
++  LINK_LIBS PUBLIC
++  MLIRIR
++  MLIRArithDialect
++  MLIRSCFDialect
++  TritonIR
++)
+diff --git a/lib/Transform/SpecializeLaunch/ComputeCarriedCountsPass.cpp b/lib/Transform/SpecializeLaunch/ComputeCarriedCountsPass.cpp
+new file mode 100644
+index 0000000..f63e594
+--- /dev/null
++++ b/lib/Transform/SpecializeLaunch/ComputeCarriedCountsPass.cpp
+@@ -0,0 +1,64 @@
++//===----------------------------------------------------------------------===//
++//
++// Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
++// SPDX-License-Identifier: MIT
++//
++//===----------------------------------------------------------------------===//
++
++#include "triton-shared/Transform/SpecializeLaunch/Passes.h"
++
++#include "mlir/Dialect/Arith/IR/Arith.h"
++#include "mlir/Dialect/SCF/IR/SCF.h"
++#include "mlir/IR/Matchers.h"
++
++using namespace mlir;
++
++namespace mlir {
++namespace triton {
++#define GEN_PASS_DEF_COMPUTECARRIEDCOUNTS
++#include "triton-shared/Transform/SpecializeLaunch/Passes.h.inc"
++} // namespace triton
++} // namespace mlir
++
++namespace {
++
++// Whether `a` and `b` are the same value, or constants equal to each other.
++bool same(Value a, Value b) {
++  if (a == b)
++    return true;
++  APInt x, y;
++  return matchPattern(a, m_ConstantInt(&x)) &&
++         matchPattern(b, m_ConstantInt(&y)) && x == y;
++}
++
++struct ComputeCarriedCountsPass
++    : public triton::impl::ComputeCarriedCountsBase<
++          ComputeCarriedCountsPass> {
++  void runOnOperation() override {
++    getOperation().walk([](scf::ForOp loop) {
++      Value lb = loop.getLowerBound(), step = loop.getStep();
++      auto yield = cast<scf::YieldOp>(loop.getBody()->getTerminator());
++      for (auto [k, arg] : llvm::enumerate(loop.getRegionIterArgs())) {
++        if (arg.getType() != loop.getInductionVar().getType())
++          continue;
++        // Starts a step below the lower bound ...
++        auto init = loop.getInitArgs()[k].getDefiningOp<arith::SubIOp>();
++        if (!init || init.getLhs() != lb || !same(init.getRhs(), step))
++          continue;
++        // ... and adds the step each iteration.
++        auto next = yield.getOperand(k).getDefiningOp<arith::AddIOp>();
++        if (!next || next.getLhs() != arg || !same(next.getRhs(), step) ||
++            !loop.getResult(k).use_empty())
++          continue;
++        OpBuilder b = OpBuilder::atBlockBegin(loop.getBody());
++        Value count =
++            arith::SubIOp::create(b, loop.getLoc(), loop.getInductionVar(), step);
++        arg.replaceAllUsesWith(count);
++        // (carried no further: the loop yields what it was given)
++        yield->setOperand(k, arg);
++      }
++    });
++  }
++};
++
++} // namespace
+diff --git a/lib/Transform/SpecializeLaunch/MaskDeadClampsPass.cpp b/lib/Transform/SpecializeLaunch/MaskDeadClampsPass.cpp
+new file mode 100644
+index 0000000..443b9f3
+--- /dev/null
++++ b/lib/Transform/SpecializeLaunch/MaskDeadClampsPass.cpp
+@@ -0,0 +1,254 @@
++//===----------------------------------------------------------------------===//
++//
++// Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
++// SPDX-License-Identifier: MIT
++//
++//===----------------------------------------------------------------------===//
++
++#include "triton-shared/Transform/SpecializeLaunch/Passes.h"
++
++#include "mlir/Dialect/Arith/IR/Arith.h"
++#include "mlir/Dialect/SCF/IR/SCF.h"
++#include "mlir/IR/Matchers.h"
++#include "mlir/IR/OpDefinition.h"
++#include "triton/Dialect/Triton/IR/Dialect.h"
++#include "llvm/ADT/MapVector.h"
++#include "llvm/ADT/SetVector.h"
++
++#include <variant>
++
++using namespace mlir;
++
++namespace mlir {
++namespace triton {
++#define GEN_PASS_DEF_MASKDEADCLAMPS
++#include "triton-shared/Transform/SpecializeLaunch/Passes.h.inc"
++} // namespace triton
++} // namespace mlir
++
++namespace {
++
++// What a tensor of one value holds: the scalar it splats, or the constant.
++using Splat = std::variant<Value, APInt>;
++
++std::optional<Splat> getSplat(Value v) {
++  if (auto s = v.getDefiningOp<triton::SplatOp>())
++    return Splat(s.getSrc());
++  DenseIntElementsAttr c;
++  if (matchPattern(v, m_Constant(&c)) && c.isSplat())
++    return Splat(c.getSplatValue<APInt>());
++  return std::nullopt;
++}
++
++// Offsets `x` clamped by `select(x < bound, x, k)`: the lanes past `bound`
++// read at k.
++struct Clamp {
++  arith::SelectOp select;
++  Value x, inBounds;
++  Splat bound;
++};
++
++std::optional<Clamp> getClamp(arith::SelectOp select) {
++  auto type = dyn_cast<RankedTensorType>(select.getType());
++  if (!type || type.getRank() != 1 ||
++      !isa<IntegerType>(type.getElementType()))
++    return std::nullopt;
++  auto cmp = select.getCondition().getDefiningOp<arith::CmpIOp>();
++  if (!cmp || cmp.getLhs() != select.getTrueValue() ||
++      (cmp.getPredicate() != arith::CmpIPredicate::slt &&
++       cmp.getPredicate() != arith::CmpIPredicate::ult))
++    return std::nullopt;
++  std::optional<Splat> bound = getSplat(cmp.getRhs());
++  if (!bound || !matchPattern(select.getFalseValue(), m_Constant()))
++    return std::nullopt;
++  return Clamp{select, select.getTrueValue(), cmp.getResult(), *bound};
++}
++
++// The values derived from a clamp's lanes, each with the dims its lanes run
++// along (a bit each); failure when a value mixes lanes, or is used by an op
++// whose lanes are not followed.
++class Lanes {
++public:
++  using Dims = unsigned;
++
++  // Follow `v`, whose lanes run along `dims`, to every use. Returns false
++  // when a use is not followed.
++  bool follow(Value v, Dims dims) {
++    Dims &known = lanes[v];
++    if ((known | dims) == known)
++      return true;
++    known |= dims;
++    Dims all = known;
++    for (OpOperand &use : v.getUses())
++      if (!visit(use, all))
++        return false;
++    return true;
++  }
++
++  Dims of(Value v) const { return lanes.lookup(v); }
++
++  llvm::MapVector<Value, Dims> lanes;
++  // Loads through the clamped offsets; stores of values loaded through them.
++  llvm::SetVector<triton::LoadOp> loads;
++  llvm::SetVector<triton::StoreOp> stores;
++  // Whether the values followed are addresses (before a load) or loaded
++  // data (after it).
++  bool data = false;
++
++private:
++  bool visit(OpOperand &use, Dims dims) {
++    Operation *op = use.getOwner();
++    unsigned n = use.getOperandNumber();
++    if (auto e = dyn_cast<triton::ExpandDimsOp>(op)) {
++      Dims low = dims & ((1u << e.getAxis()) - 1);
++      return follow(e.getResult(), low | ((dims & ~low) << 1));
++    }
++    if (isa<triton::BroadcastOp>(op))
++      return follow(op->getResult(0), dims);
++    if (auto load = dyn_cast<triton::LoadOp>(op)) {
++      if (data || n != 0)
++        return false;
++      loads.insert(load);
++      return true;
++    }
++    if (auto store = dyn_cast<triton::StoreOp>(op)) {
++      if (!data || use.get() != store.getValue())
++        return false;
++      stores.insert(store);
++      return true;
++    }
++    if (auto dot = dyn_cast<triton::DotOp>(op)) {
++      // A's rows are C's rows, B's columns C's columns; along K they mix.
++      if (!data || (n == 0 && dims != 1) || (n == 1 && dims != 2))
++        return false;
++      return follow(dot.getResult(), dims);
++    }
++    if (auto loop = dyn_cast<scf::ForOp>(op)) {
++      if (n < loop.getNumControlOperands())
++        return false;
++      unsigned k = n - loop.getNumControlOperands();
++      return follow(loop.getRegionIterArgs()[k], dims) &&
++             follow(loop.getResult(k), dims);
++    }
++    if (auto yield = dyn_cast<scf::YieldOp>(op)) {
++      auto loop = dyn_cast<scf::ForOp>(yield->getParentOp());
++      return loop && follow(loop.getRegionIterArgs()[n], dims) &&
++             follow(loop.getResult(n), dims);
++    }
++    // Elementwise: each lane from the same lanes of its operands. An address
++    // is offset (addptr, integer arithmetic), a value computed with.
++    bool elementwise = op->hasTrait<OpTrait::Elementwise>() ||
++                       isa<triton::AddPtrOp, triton::FpToFpOp>(op);
++    if (!elementwise || op->getNumResults() != 1)
++      return false;
++    auto in = dyn_cast<ShapedType>(use.get().getType());
++    auto out = dyn_cast<ShapedType>(op->getResult(0).getType());
++    if (!in || !out || in.getShape() != out.getShape())
++      return false;
++    return follow(op->getResult(0), dims);
++  }
++};
++
++// Whether `mask` is false wherever `clamp` clamps along `dim`: it is the
++// clamp's `x < bound`, expanded to `dim` and broadcast, or a conjunction
++// with it.
++bool masksClamped(Value mask, const Clamp &clamp, int64_t dim) {
++  if (!mask)
++    return false;
++  if (auto andi = mask.getDefiningOp<arith::AndIOp>())
++    return masksClamped(andi.getLhs(), clamp, dim) ||
++           masksClamped(andi.getRhs(), clamp, dim);
++  if (auto b = mask.getDefiningOp<triton::BroadcastOp>())
++    return masksClamped(b.getSrc(), clamp, dim);
++  auto type = cast<RankedTensorType>(mask.getType());
++  if (type.getRank() == 1)
++    return dim == 0 && mask == clamp.inBounds;
++  auto cmp = mask.getDefiningOp<arith::CmpIOp>();
++  if (!cmp || cmp.getPredicate() !=
++                  cast<arith::CmpIOp>(clamp.inBounds.getDefiningOp())
++                      .getPredicate())
++    return false;
++  auto e = cmp.getLhs().getDefiningOp<triton::ExpandDimsOp>();
++  if (!e || e.getSrc() != clamp.x || getSplat(cmp.getRhs()) != clamp.bound)
++    return false;
++  // (the one dim of the expanded offsets that is not the new unit one)
++  return type.getRank() == 2 && (int64_t)e.getAxis() == 1 - dim;
++}
++
++// `inBounds` (1-D) expanded and broadcast to `type` along `dim`.
++Value laneMask(OpBuilder &b, Location loc, Value inBounds,
++               RankedTensorType type, int64_t dim) {
++  if (type.getRank() == 1)
++    return inBounds;
++  auto expanded = triton::ExpandDimsOp::create(b, loc, inBounds, 1 - dim);
++  auto shape = llvm::to_vector(type.getShape());
++  auto i1 = RankedTensorType::get(shape, b.getI1Type(), type.getEncoding());
++  return triton::BroadcastOp::create(b, loc, i1, expanded);
++}
++
++struct MaskDeadClampsPass
++    : public triton::impl::MaskDeadClampsBase<MaskDeadClampsPass> {
++  void runOnOperation() override {
++    SmallVector<Clamp> clamps;
++    getOperation().walk([&](arith::SelectOp s) {
++      if (auto c = getClamp(s))
++        clamps.push_back(*c);
++    });
++    for (Clamp &clamp : clamps)
++      maskIfDead(clamp);
++  }
++
++  void maskIfDead(Clamp &clamp) {
++    Lanes addresses;
++    if (!addresses.follow(clamp.select.getResult(), 1) ||
++        addresses.loads.empty())
++      return;
++    // (the lanes of a block of at most two dims: rows, columns)
++    auto twoDims = [](Value v, Lanes::Dims dims) {
++      return cast<RankedTensorType>(v.getType()).getRank() <= 2 &&
++             (dims & ~3u) == 0;
++    };
++    Lanes values;
++    values.data = true;
++    for (triton::LoadOp load : addresses.loads) {
++      Lanes::Dims dims = addresses.of(load.getPtr());
++      if (!twoDims(load.getResult(), dims) ||
++          !values.follow(load.getResult(), dims))
++        return;
++    }
++    if (values.stores.empty())
++      return;
++    for (triton::StoreOp store : values.stores) {
++      if (!twoDims(store.getValue(), values.of(store.getValue())))
++        return;
++      for (int64_t dim = 0; dim < 2; ++dim)
++        if ((values.of(store.getValue()) >> dim & 1) &&
++            !masksClamped(store.getMask(), clamp, dim))
++          return;
++    }
++    // A clamped lane's value is never stored: read it masked instead.
++    clamp.select.getResult().replaceAllUsesWith(clamp.x);
++    for (triton::LoadOp load : addresses.loads) {
++      OpBuilder b(load);
++      Location loc = load.getLoc();
++      auto type = cast<RankedTensorType>(load.getType());
++      Value mask = load.getMask();
++      for (int64_t dim = 0; dim < 2; ++dim) {
++        if (!(addresses.of(load.getPtr()) >> dim & 1))
++          continue;
++        Value lanes = laneMask(b, loc, clamp.inBounds, type, dim);
++        mask = mask ? arith::AndIOp::create(b, loc, mask, lanes) : lanes;
++      }
++      Value other = load.getOther();
++      if (!other)
++        other = arith::ConstantOp::create(b, loc, b.getZeroAttr(type));
++      // (the load as it was, its attributes kept, with the mask and the
++      // value of the masked-off lanes)
++      load.getMaskMutable().assign(mask);
++      load.getOtherMutable().assign(other);
++    }
++    clamp.select.erase();
++  }
++};
++
++} // namespace
+diff --git a/lib/Transform/SpecializeLaunch/SpecializeLaunchPass.cpp b/lib/Transform/SpecializeLaunch/SpecializeLaunchPass.cpp
+new file mode 100644
+index 0000000..1ff1229
+--- /dev/null
++++ b/lib/Transform/SpecializeLaunch/SpecializeLaunchPass.cpp
+@@ -0,0 +1,82 @@
++//===----------------------------------------------------------------------===//
++//
++// Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
++// SPDX-License-Identifier: MIT
++//
++//===----------------------------------------------------------------------===//
++
++#include "triton-shared/Transform/SpecializeLaunch/Passes.h"
++
++#include "mlir/Dialect/Arith/IR/Arith.h"
++#include "triton/Dialect/Triton/IR/Dialect.h"
++
++using namespace mlir;
++
++namespace mlir {
++namespace triton {
++#define GEN_PASS_DEF_SPECIALIZELAUNCH
++#include "triton-shared/Transform/SpecializeLaunch/Passes.h.inc"
++} // namespace triton
++} // namespace mlir
++
++namespace {
++
++struct SpecializeLaunchPass
++    : public triton::impl::SpecializeLaunchBase<SpecializeLaunchPass> {
++  using SpecializeLaunchBase::SpecializeLaunchBase;
++
++  void runOnOperation() override {
++    if (argIndices.size() != argValues.size()) {
++      getOperation().emitError("arg-indices and arg-values differ in length");
++      return signalPassFailure();
++    }
++    getOperation().walk([&](triton::FuncOp func) {
++      if (func.isDeclaration())
++        return;
++      Block &entry = func.getBody().front();
++      OpBuilder b = OpBuilder::atBlockBegin(&entry);
++      for (auto [index, value] : llvm::zip(argIndices, argValues)) {
++        if (index < 0 || index >= (int64_t)entry.getNumArguments())
++          continue;
++        BlockArgument arg = entry.getArgument(index);
++        auto type = dyn_cast<IntegerType>(arg.getType());
++        if (!type)
++          continue;
++        Value c = arith::ConstantOp::create(
++            b, func.getLoc(), b.getIntegerAttr(type, value));
++        arg.replaceAllUsesWith(c);
++      }
++      // Program ids along an axis of the grid lie below its size.
++      func.walk([&](Operation *op) {
++        auto axisOf = [&](triton::ProgramIDDim dim) -> int64_t {
++          return static_cast<int64_t>(dim);
++        };
++        if (auto pid = dyn_cast<triton::GetProgramIdOp>(op)) {
++          int64_t axis = axisOf(pid.getAxis());
++          if (axis >= (int64_t)grid.size() || grid[axis] < 1)
++            return;
++          OpBuilder after(pid);
++          after.setInsertionPointAfter(pid);
++          Value last = arith::ConstantOp::create(
++              after, pid.getLoc(),
++              after.getIntegerAttr(pid.getType(), grid[axis] - 1));
++          Value bounded =
++              arith::MinUIOp::create(after, pid.getLoc(), pid, last);
++          pid.getResult().replaceAllUsesExcept(bounded,
++                                               bounded.getDefiningOp());
++        } else if (auto num = dyn_cast<triton::GetNumProgramsOp>(op)) {
++          int64_t axis = axisOf(num.getAxis());
++          if (axis >= (int64_t)grid.size() || grid[axis] < 1)
++            return;
++          OpBuilder at(num);
++          Value n = arith::ConstantOp::create(
++              at, num.getLoc(), at.getIntegerAttr(num.getType(), grid[axis]));
++          num.getResult().replaceAllUsesWith(n);
++          num.erase();
++        }
++      });
++    });
++  }
++};
++
++} // namespace
+diff --git a/lib/Transform/SpecializeLaunch/SplitBlocksPass.cpp b/lib/Transform/SpecializeLaunch/SplitBlocksPass.cpp
+new file mode 100644
+index 0000000..cbfaa03
+--- /dev/null
++++ b/lib/Transform/SpecializeLaunch/SplitBlocksPass.cpp
+@@ -0,0 +1,359 @@
++//===----------------------------------------------------------------------===//
++//
++// Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
++// SPDX-License-Identifier: MIT
++//
++//===----------------------------------------------------------------------===//
++
++#include "triton-shared/Transform/SpecializeLaunch/Passes.h"
++
++#include "mlir/Dialect/Arith/IR/Arith.h"
++#include "mlir/Dialect/SCF/IR/SCF.h"
++#include "mlir/IR/Matchers.h"
++#include "triton/Dialect/Triton/IR/Dialect.h"
++#include "llvm/ADT/DenseMap.h"
++
++#include <numeric>
++
++using namespace mlir;
++
++namespace mlir {
++namespace triton {
++#define GEN_PASS_DEF_SPLITBLOCKS
++#include "triton-shared/Transform/SpecializeLaunch/Passes.h.inc"
++} // namespace triton
++} // namespace mlir
++
++namespace {
++
++RankedTensorType ranked(Value v) {
++  return dyn_cast<RankedTensorType>(v.getType());
++}
++
++// The dims of tensor values that run along the same lanes, as a union-find:
++// a dim is one of a value's, (value, dim). A class is mixed when some op
++// combines its lanes (a reduction along it, tl.dot along K, an op not
++// followed).
++class Lanes {
++public:
++  unsigned id(Value v, unsigned d) {
++    auto [it, inserted] = ids.try_emplace({v, d}, parent.size());
++    if (inserted) {
++      parent.push_back(parent.size());
++      mixed.push_back(false);
++    }
++    return find(it->second);
++  }
++  unsigned find(unsigned x) {
++    while (parent[x] != x)
++      x = parent[x] = parent[parent[x]];
++    return x;
++  }
++  void unite(Value a, unsigned da, Value b, unsigned db) {
++    unsigned x = id(a, da), y = id(b, db);
++    if (x == y)
++      return;
++    parent[y] = x;
++    mixed[x] = mixed[x] || mixed[y];
++  }
++  void mix(Value v, unsigned d) { mixed[id(v, d)] = true; }
++  void mixAll(Value v) {
++    if (auto t = ranked(v))
++      for (unsigned d = 0; d < t.getRank(); ++d)
++        mix(v, d);
++  }
++  // The dims of `vs` (tensors of one shape) run along the same lanes; of
++  // tensors of different shapes, none is followed.
++  void uniteAll(ArrayRef<Value> vs) {
++    SmallVector<Value> ts;
++    for (Value v : vs)
++      if (v && ranked(v))
++        ts.push_back(v);
++    for (Value v : ts)
++      if (ranked(v).getShape() != ranked(ts[0]).getShape()) {
++        for (Value w : ts)
++          mixAll(w);
++        return;
++      }
++    for (Value v : ts)
++      for (unsigned d = 0; d < ranked(v).getRank(); ++d)
++        unite(ts[0], d, v, d);
++  }
++  bool isMixed(unsigned c) { return mixed[find(c)]; }
++
++  DenseMap<std::pair<Value, unsigned>, unsigned> ids;
++
++private:
++  SmallVector<unsigned> parent;
++  SmallVector<bool> mixed;
++};
++
++// Whether `op` only makes a tensor from nothing per lane (a range, a
++// constant, a splat of a scalar): one copy for each use then keeps the
++// lanes of its uses apart.
++bool isSource(Operation *op) {
++  if (isa<triton::MakeRangeOp, triton::SplatOp>(op))
++    return true;
++  auto c = dyn_cast<arith::ConstantOp>(op);
++  return c && ranked(c.getResult());
++}
++
++struct SplitBlocksPass : public triton::impl::SplitBlocksBase<SplitBlocksPass> {
++  using SplitBlocksBase::SplitBlocksBase;
++
++  void runOnOperation() override {
++    if (parts.size() != 2 || parts[0] < 1 || parts[1] < 1) {
++      getOperation().emitError("parts takes two positive counts");
++      return signalPassFailure();
++    }
++    if (parts[0] * parts[1] == 1)
++      return;
++    getOperation().walk([&](triton::FuncOp func) {
++      if (!func.isDeclaration())
++        split(func);
++    });
++  }
++
++  void split(triton::FuncOp func) {
++    // A copy of each source for each of its uses.
++    SmallVector<Operation *> sources;
++    func.walk([&](Operation *op) {
++      if (isSource(op) && !op->getResult(0).hasOneUse())
++        sources.push_back(op);
++    });
++    for (Operation *op : sources) {
++      SmallVector<OpOperand *> uses;
++      for (OpOperand &use : op->getResult(0).getUses())
++        uses.push_back(&use);
++      for (OpOperand *use : llvm::drop_begin(uses)) {
++        OpBuilder b(op);
++        use->set(b.clone(*op)->getResult(0));
++      }
++    }
++
++    Lanes lanes;
++    SmallVector<triton::MakeRangeOp> ranges;
++    SmallVector<arith::ConstantOp> constants;
++    SmallVector<triton::StoreOp> stores;
++    func.walk([&](Operation *op) {
++      if (auto r = dyn_cast<triton::MakeRangeOp>(op)) {
++        lanes.id(r.getResult(), 0);
++        ranges.push_back(r);
++      } else if (auto c = dyn_cast<arith::ConstantOp>(op)) {
++        if (ranked(c.getResult())) {
++          lanes.id(c.getResult(), 0);
++          constants.push_back(c);
++        }
++      } else if (isa<triton::SplatOp>(op)) {
++        // (the same scalar on every lane)
++      } else if (auto bc = dyn_cast<triton::BroadcastOp>(op)) {
++        auto from = ranked(bc.getSrc()), to = ranked(bc.getResult());
++        for (unsigned d = 0; d < to.getRank(); ++d)
++          if (from.getDimSize(d) == to.getDimSize(d))
++            lanes.unite(bc.getSrc(), d, bc.getResult(), d);
++      } else if (auto e = dyn_cast<triton::ExpandDimsOp>(op)) {
++        unsigned axis = e.getAxis();
++        for (unsigned d = 0; d < ranked(e.getSrc()).getRank(); ++d)
++          lanes.unite(e.getSrc(), d, e.getResult(), d < axis ? d : d + 1);
++      } else if (auto dot = dyn_cast<triton::DotOp>(op)) {
++        // A's rows are C's, B's columns C's; along K they are summed.
++        lanes.unite(dot.getA(), 0, dot.getC(), 0);
++        lanes.unite(dot.getB(), 1, dot.getC(), 1);
++        lanes.unite(dot.getA(), 1, dot.getB(), 0);
++        lanes.mix(dot.getA(), 1);
++        lanes.uniteAll({dot.getC(), dot.getResult()});
++      } else if (auto load = dyn_cast<triton::LoadOp>(op)) {
++        lanes.uniteAll(
++            {load.getPtr(), load.getMask(), load.getOther(), load.getResult()});
++      } else if (auto store = dyn_cast<triton::StoreOp>(op)) {
++        lanes.uniteAll({store.getPtr(), store.getValue(), store.getMask()});
++        stores.push_back(store);
++      } else if (auto loop = dyn_cast<scf::ForOp>(op)) {
++        auto yield = cast<scf::YieldOp>(loop.getBody()->getTerminator());
++        for (unsigned i = 0; i < loop.getNumResults(); ++i)
++          lanes.uniteAll({loop.getInitArgs()[i], loop.getRegionIterArgs()[i],
++                          loop.getResult(i), yield.getOperand(i)});
++      } else if (auto branch = dyn_cast<scf::IfOp>(op)) {
++        for (unsigned i = 0; i < branch.getNumResults(); ++i) {
++          SmallVector<Value> vs{branch.getResult(i)};
++          for (Region *r : {&branch.getThenRegion(), &branch.getElseRegion()})
++            if (!r->empty())
++              vs.push_back(r->front().getTerminator()->getOperand(i));
++          lanes.uniteAll(vs);
++        }
++      } else if (isa<scf::YieldOp>(op)) {
++        // (its loop's or branch's)
++      } else if (op->hasTrait<OpTrait::Elementwise>() ||
++                 isa<triton::AddPtrOp, triton::FpToFpOp, triton::BitcastOp,
++                     triton::IntToPtrOp, triton::PtrToIntOp>(op)) {
++        SmallVector<Value> vs(op->getOperands());
++        llvm::append_range(vs, op->getResults());
++        lanes.uniteAll(vs);
++      } else {
++        for (Value v : op->getOperands())
++          lanes.mixAll(v);
++        for (Value v : op->getResults())
++          lanes.mixAll(v);
++      }
++    });
++
++    // The block stored: its rows' and its columns' lanes.
++    if (stores.size() != 1 || ranked(stores[0].getValue()).getRank() != 2)
++      return;
++    Value block = stores[0].getValue();
++    DenseMap<unsigned, int64_t> factor;
++    unsigned along[2];
++    for (unsigned d = 0; d < 2; ++d) {
++      along[d] = lanes.id(block, d);
++      if (parts[d] > 1)
++        factor[along[d]] = parts[d];
++    }
++    if (factor.size() != (parts[0] > 1) + (parts[1] > 1))
++      return; // (rows and columns along the same lanes)
++
++    // Each class split: its lanes kept apart, every dim along it the same
++    // size, a multiple of its parts, the ranges it starts from that size,
++    // its constants splats.
++    DenseMap<unsigned, int64_t> size;
++    SmallVector<std::pair<Value, unsigned>> retyped;
++    for (auto &[lane, c] : lanes.ids) {
++      unsigned cls = lanes.find(c);
++      auto f = factor.find(cls);
++      if (f == factor.end())
++        continue;
++      if (lanes.isMixed(cls))
++        return;
++      int64_t n = ranked(lane.first).getDimSize(lane.second);
++      auto [it, inserted] = size.try_emplace(cls, n);
++      if (it->second != n || n % f->second)
++        return;
++      retyped.push_back(lane);
++    }
++    auto classOf = [&](Value v, unsigned d) { return lanes.find(lanes.id(v, d)); };
++    // (a constant split along any of its dims is retyped, which only a
++    // splat's value survives)
++    for (arith::ConstantOp c : constants) {
++      if (isa<SplatElementsAttr>(c.getValue()))
++        continue;
++      for (unsigned d = 0; d < ranked(c.getResult()).getRank(); ++d)
++        if (factor.count(classOf(c.getResult(), d)))
++          return;
++    }
++    for (triton::MakeRangeOp r : ranges)
++      if (factor.count(classOf(r.getResult(), 0)) &&
++          (int64_t)(r.getEnd() - r.getStart()) != size[classOf(r.getResult(), 0)])
++        return;
++
++    // Program p: part p % k of program p / k's block, its rows' part
++    // (p % k) / parts[1], its columns' (p % k) % parts[1].
++    int64_t k = parts[0] * parts[1];
++    OpBuilder b = OpBuilder::atBlockBegin(&func.getBody().front());
++    Location loc = func.getLoc();
++    auto i32 = b.getI32Type();
++    auto cst = [&](int64_t v) {
++      return arith::ConstantOp::create(b, loc, b.getIntegerAttr(i32, v));
++    };
++    Value pid = triton::GetProgramIdOp::create(b, loc, i32,
++                                               triton::ProgramIDDim::X);
++    Value program = arith::DivUIOp::create(b, loc, pid, cst(k));
++    Value part = arith::RemUIOp::create(b, loc, pid, cst(k));
++    Value partOf[2] = {arith::DivUIOp::create(b, loc, part, cst(parts[1])),
++                       arith::RemUIOp::create(b, loc, part, cst(parts[1]))};
++    SmallVector<Operation *> erase;
++    func.walk([&](Operation *op) {
++      if (auto id = dyn_cast<triton::GetProgramIdOp>(op)) {
++        if (id.getResult() != pid &&
++            id.getAxis() == triton::ProgramIDDim::X) {
++          id.getResult().replaceAllUsesWith(program);
++          erase.push_back(op);
++        }
++      } else if (auto num = dyn_cast<triton::GetNumProgramsOp>(op)) {
++        if (num.getAxis() == triton::ProgramIDDim::X) {
++          OpBuilder after(op);
++          after.setInsertionPointAfter(op);
++          Value n = arith::DivUIOp::create(
++              after, loc, num.getResult(),
++              arith::ConstantOp::create(after, loc,
++                                        after.getIntegerAttr(i32, k)));
++          num.getResult().replaceAllUsesExcept(n, n.getDefiningOp());
++        }
++      }
++    });
++
++    // The new types, then the ranges and constants made anew.
++    auto newType = [&](Value v) {
++      auto t = ranked(v);
++      SmallVector<int64_t> shape(t.getShape());
++      for (unsigned d = 0; d < t.getRank(); ++d) {
++        auto f = factor.find(classOf(v, d));
++        if (f != factor.end())
++          shape[d] /= f->second;
++      }
++      return RankedTensorType::get(shape, t.getElementType(), t.getEncoding());
++    };
++    DenseMap<Value, RankedTensorType> types;
++    for (auto &[v, d] : retyped)
++      types.try_emplace(v, newType(v));
++    for (triton::MakeRangeOp r : ranges) {
++      unsigned cls = classOf(r.getResult(), 0);
++      if (!factor.count(cls))
++        continue;
++      unsigned d = cls == along[0] ? 0 : 1;
++      RankedTensorType t = types.lookup(r.getResult());
++      int64_t n = t.getDimSize(0);
++      OpBuilder at(r);
++      Value own = triton::MakeRangeOp::create(at, r.getLoc(), t, 0, n);
++      Value first = arith::AddIOp::create(
++          at, r.getLoc(),
++          arith::MulIOp::create(at, r.getLoc(), partOf[d],
++                                arith::ConstantOp::create(
++                                    at, r.getLoc(), at.getIntegerAttr(i32, n))),
++          arith::ConstantOp::create(at, r.getLoc(),
++                                    at.getIntegerAttr(i32, r.getStart())));
++      Value starts = triton::SplatOp::create(at, r.getLoc(), t, first);
++      r.getResult().replaceAllUsesWith(
++          arith::AddIOp::create(at, r.getLoc(), own, starts));
++      types.erase(r.getResult());
++      erase.push_back(r);
++    }
++    for (arith::ConstantOp c : constants) {
++      auto t = types.lookup(c.getResult());
++      if (!t)
++        continue;
++      auto attr = cast<SplatElementsAttr>(c.getValue());
++      OpBuilder at(c);
++      Value v = arith::ConstantOp::create(
++          at, c.getLoc(),
++          DenseElementsAttr::get(t, attr.getSplatValue<Attribute>()));
++      c.getResult().replaceAllUsesWith(v);
++      types.erase(c.getResult());
++      erase.push_back(c);
++    }
++    for (auto &[v, t] : types) {
++      v.setType(t);
++      // (the hints of the lanes along a split dim: of the part's)
++      Operation *def = v.getDefiningOp();
++      if (!def)
++        continue;
++      for (StringRef name : {"tt.contiguity", "tt.divisibility",
++                             "tt.constancy"}) {
++        auto hint = def->getAttrOfType<DenseIntElementsAttr>(name);
++        if (!hint || hint.getNumElements() != t.getRank())
++          continue;
++        SmallVector<int32_t> vals;
++        for (auto [d, x] : llvm::enumerate(hint.getValues<APInt>())) {
++          int64_t n = x.getSExtValue();
++          if (factor.count(classOf(v, d)))
++            n = name == "tt.divisibility" ? std::gcd(n, t.getDimSize(d))
++                                         : std::min(n, t.getDimSize(d));
++          vals.push_back(n);
++        }
++        def->setAttr(name, DenseIntElementsAttr::get(hint.getType(), vals));
++      }
++    }
++    for (Operation *op : erase)
++      op->erase();
++  }
++};
++
++} // namespace
 diff --git a/test/Conversion/TritonToStructured/addptr_unit_dim_reshape.mlir b/test/Conversion/TritonToStructured/addptr_unit_dim_reshape.mlir
 new file mode 100644
 index 0000000..efe0d88
@@ -541,3 +1613,246 @@ index 0000000..4936e87
 +    tt.return
 +  }
 +}
+diff --git a/test/Transform/SpecializeLaunch/specialize_launch.mlir b/test/Transform/SpecializeLaunch/specialize_launch.mlir
+new file mode 100644
+index 0000000..ff1aae2
+--- /dev/null
++++ b/test/Transform/SpecializeLaunch/specialize_launch.mlir
+@@ -0,0 +1,73 @@
++// RUN: triton-shared-opt --triton-specialize-launch="arg-indices=1 arg-values=256 grid=4,1,1" %s | FileCheck %s --check-prefix=SPEC
++// RUN: triton-shared-opt --triton-specialize-launch="arg-indices=1 arg-values=256 grid=4,1,1" --canonicalize --int-range-optimizations --canonicalize %s | FileCheck %s --check-prefix=FOLD
++// RUN: triton-shared-opt --triton-specialize-launch="arg-indices=1 arg-values=200 grid=4,1,1" --canonicalize --int-range-optimizations --canonicalize %s | FileCheck %s --check-prefix=KEEP
++
++// A program's 64 rows, clamped to row 0 past M (as tutorial 09 does):
++// offs = pid * 64 + arange(64); where(offs < M, offs, 0). Launched with M
++// as 256 over 4 programs, no program's rows pass M and the clamp folds away;
++// with M as 200 the last program's do, and it stays.
++
++// SPEC-LABEL: tt.func public @clamp_rows
++// SPEC: %[[M:.*]] = arith.constant 256 : i32
++// SPEC: %[[PID:.*]] = tt.get_program_id x : i32
++// SPEC: %[[LAST:.*]] = arith.constant 3 : i32
++// SPEC: arith.minui %[[PID]], %[[LAST]] : i32
++// SPEC: %[[N:.*]] = arith.constant 4 : i32
++// SPEC-NOT: tt.get_num_programs
++// SPEC: tt.splat %[[M]]
++// SPEC: tt.splat %[[N]]
++
++// FOLD-LABEL: tt.func public @clamp_rows
++// FOLD-NOT: arith.cmpi
++// FOLD-NOT: arith.select
++// FOLD: tt.addptr
++// FOLD: tt.store
++
++// KEEP-LABEL: tt.func public @clamp_rows
++// KEEP: arith.cmpi slt
++// KEEP: arith.select
++
++// FOLD-LABEL: tt.func public @range_bound
++// FOLD-NOT: arith.cmpi
++// FOLD-NOT: arith.select
++// FOLD: tt.store
++
++module {
++  tt.func public @clamp_rows(%ptr: !tt.ptr<f32>, %M: i32, %out: !tt.ptr<i32>) {
++    %pid = tt.get_program_id x : i32
++    %n = tt.get_num_programs x : i32
++    %c64 = arith.constant 64 : i32
++    %start = arith.muli %pid, %c64 : i32
++    %r = tt.make_range {end = 64 : i32, start = 0 : i32} : tensor<64xi32>
++    %s = tt.splat %start : i32 -> tensor<64xi32>
++    %offs = arith.addi %s, %r : tensor<64xi32>
++    %Ms = tt.splat %M : i32 -> tensor<64xi32>
++    %in = arith.cmpi slt, %offs, %Ms : tensor<64xi32>
++    %z = arith.constant dense<0> : tensor<64xi32>
++    %rows = arith.select %in, %offs, %z : tensor<64xi1>, tensor<64xi32>
++    %p = tt.splat %ptr : !tt.ptr<f32> -> tensor<64x!tt.ptr<f32>>
++    %pp = tt.addptr %p, %rows : tensor<64x!tt.ptr<f32>>, tensor<64xi32>
++    %v = tt.load %pp : tensor<64x!tt.ptr<f32>>
++    tt.store %pp, %v : tensor<64x!tt.ptr<f32>>
++    %ns = tt.splat %n : i32 -> tensor<64xi32>
++    %o = tt.splat %out : !tt.ptr<i32> -> tensor<64x!tt.ptr<i32>>
++    %oo = tt.addptr %o, %r : tensor<64x!tt.ptr<i32>>, tensor<64xi32>
++    tt.store %oo, %ns : tensor<64x!tt.ptr<i32>>
++    tt.return
++  }
++
++  // The range of a make_range alone, broadcast and expanded: every element
++  // of arange(64)[:, None] is below 64.
++  tt.func public @range_bound(%out: !tt.ptr<i32>) {
++    %r = tt.make_range {end = 64 : i32, start = 0 : i32} : tensor<64xi32>
++    %e = tt.expand_dims %r {axis = 1 : i32} : tensor<64xi32> -> tensor<64x1xi32>
++    %b = tt.broadcast %e : tensor<64x1xi32> -> tensor<64x8xi32>
++    %c = arith.constant dense<64> : tensor<64x8xi32>
++    %in = arith.cmpi slt, %b, %c : tensor<64x8xi32>
++    %z = arith.constant dense<0> : tensor<64x8xi32>
++    %v = arith.select %in, %b, %z : tensor<64x8xi1>, tensor<64x8xi32>
++    %o = tt.splat %out : !tt.ptr<i32> -> tensor<64x8x!tt.ptr<i32>>
++    tt.store %o, %v : tensor<64x8x!tt.ptr<i32>>
++    tt.return
++  }
++}
+diff --git a/test/Transform/SpecializeLaunch/split_blocks.mlir b/test/Transform/SpecializeLaunch/split_blocks.mlir
+new file mode 100644
+index 0000000..495da08
+--- /dev/null
++++ b/test/Transform/SpecializeLaunch/split_blocks.mlir
+@@ -0,0 +1,90 @@
++// RUN: triton-shared-opt --split-input-file --triton-split-blocks="parts=2,2" %s | FileCheck %s
++
++// A program storing a 128x128 block of a product (A's rows by B's columns),
++// split in 2 x 2: program p takes part p % 4 of program p / 4's block, rows
++// (p % 4) / 2 and columns (p % 4) % 2, each 64. The ranges the rows and the
++// columns start from become the part's; K's stays whole.
++
++// CHECK-LABEL: tt.func public @product
++// CHECK: %[[PID:.*]] = tt.get_program_id x : i32
++// CHECK: %[[PROG:.*]] = arith.divui %[[PID]], %{{.*}} : i32
++// CHECK: %[[PART:.*]] = arith.remui %[[PID]], %{{.*}} : i32
++// CHECK: %[[ROWS:.*]] = arith.divui %[[PART]], %{{.*}} : i32
++// CHECK: %[[COLS:.*]] = arith.remui %[[PART]], %{{.*}} : i32
++// CHECK: arith.muli %[[PROG]]
++// CHECK: tt.make_range {end = 64 : i32, start = 0 : i32} : tensor<64xi32>
++// CHECK: arith.muli %[[ROWS]]
++// CHECK: tt.make_range {end = 64 : i32, start = 0 : i32} : tensor<64xi32>
++// CHECK: arith.muli %[[COLS]]
++// CHECK: tt.make_range {end = 32 : i32, start = 0 : i32} : tensor<32xi32>
++// CHECK: tt.dot {{.*}} : tensor<64x32xf16> * tensor<32x64xf16> -> tensor<64x64xf32>
++// CHECK: tt.store {{.*}} : tensor<64x64x!tt.ptr<f32>>
++module {
++  tt.func public @product(%a: !tt.ptr<f16>, %b: !tt.ptr<f16>, %c: !tt.ptr<f32>) {
++    %c128 = arith.constant 128 : i32
++    %pid = tt.get_program_id x : i32
++    %start = arith.muli %pid, %c128 : i32
++    %r = tt.make_range {end = 128 : i32, start = 0 : i32} : tensor<128xi32>
++    %k = tt.make_range {end = 32 : i32, start = 0 : i32} : tensor<32xi32>
++    %s = tt.splat %start : i32 -> tensor<128xi32>
++    %rows = arith.addi %s, %r : tensor<128xi32>
++    %rows2 = tt.expand_dims %rows {axis = 1 : i32} : tensor<128xi32> -> tensor<128x1xi32>
++    %k2 = tt.expand_dims %k {axis = 0 : i32} : tensor<32xi32> -> tensor<1x32xi32>
++    %rb = tt.broadcast %rows2 : tensor<128x1xi32> -> tensor<128x32xi32>
++    %kb = tt.broadcast %k2 : tensor<1x32xi32> -> tensor<128x32xi32>
++    %aoff = arith.addi %rb, %kb : tensor<128x32xi32>
++    %ap = tt.splat %a : !tt.ptr<f16> -> tensor<128x32x!tt.ptr<f16>>
++    %aptr = tt.addptr %ap, %aoff : tensor<128x32x!tt.ptr<f16>>, tensor<128x32xi32>
++    %av = tt.load %aptr : tensor<128x32x!tt.ptr<f16>>
++    %kc = tt.expand_dims %k {axis = 1 : i32} : tensor<32xi32> -> tensor<32x1xi32>
++    %cols = tt.expand_dims %r {axis = 0 : i32} : tensor<128xi32> -> tensor<1x128xi32>
++    %kcb = tt.broadcast %kc : tensor<32x1xi32> -> tensor<32x128xi32>
++    %cb = tt.broadcast %cols : tensor<1x128xi32> -> tensor<32x128xi32>
++    %boff = arith.addi %kcb, %cb : tensor<32x128xi32>
++    %bp = tt.splat %b : !tt.ptr<f16> -> tensor<32x128x!tt.ptr<f16>>
++    %bptr = tt.addptr %bp, %boff : tensor<32x128x!tt.ptr<f16>>, tensor<32x128xi32>
++    %bv = tt.load %bptr : tensor<32x128x!tt.ptr<f16>>
++    %zero = arith.constant dense<0.000000e+00> : tensor<128x128xf32>
++    %acc = tt.dot %av, %bv, %zero : tensor<128x32xf16> * tensor<32x128xf16> -> tensor<128x128xf32>
++    %rc = tt.expand_dims %rows {axis = 1 : i32} : tensor<128xi32> -> tensor<128x1xi32>
++    %rcb = tt.broadcast %rc : tensor<128x1xi32> -> tensor<128x128xi32>
++    %ccb = tt.broadcast %cols : tensor<1x128xi32> -> tensor<128x128xi32>
++    %coff = arith.addi %rcb, %ccb : tensor<128x128xi32>
++    %cp = tt.splat %c : !tt.ptr<f32> -> tensor<128x128x!tt.ptr<f32>>
++    %cptr = tt.addptr %cp, %coff : tensor<128x128x!tt.ptr<f32>>, tensor<128x128xi32>
++    tt.store %cptr, %acc : tensor<128x128x!tt.ptr<f32>>
++    tt.return
++  }
++}
++
++// -----
++
++// The block's rows summed (a reduction along them): left as it is.
++
++// CHECK-LABEL: tt.func public @summed_rows
++// CHECK-NOT: arith.remui
++// CHECK: tt.make_range {end = 128 : i32, start = 0 : i32}
++module {
++  tt.func public @summed_rows(%x: !tt.ptr<f32>, %y: !tt.ptr<f32>) {
++    %r = tt.make_range {end = 128 : i32, start = 0 : i32} : tensor<128xi32>
++    %r2 = tt.expand_dims %r {axis = 1 : i32} : tensor<128xi32> -> tensor<128x1xi32>
++    %c2 = tt.expand_dims %r {axis = 0 : i32} : tensor<128xi32> -> tensor<1x128xi32>
++    %rb = tt.broadcast %r2 : tensor<128x1xi32> -> tensor<128x128xi32>
++    %cb = tt.broadcast %c2 : tensor<1x128xi32> -> tensor<128x128xi32>
++    %off = arith.addi %rb, %cb : tensor<128x128xi32>
++    %xp = tt.splat %x : !tt.ptr<f32> -> tensor<128x128x!tt.ptr<f32>>
++    %xptr = tt.addptr %xp, %off : tensor<128x128x!tt.ptr<f32>>, tensor<128x128xi32>
++    %v = tt.load %xptr : tensor<128x128x!tt.ptr<f32>>
++    %s = "tt.reduce"(%v) <{axis = 0 : i32}> ({
++    ^bb0(%l: f32, %rr: f32):
++      %t = arith.addf %l, %rr : f32
++      tt.reduce.return %t : f32
++    }) : (tensor<128x128xf32>) -> tensor<128xf32>
++    %s2 = tt.expand_dims %s {axis = 0 : i32} : tensor<128xf32> -> tensor<1x128xf32>
++    %yo = tt.expand_dims %r {axis = 0 : i32} : tensor<128xi32> -> tensor<1x128xi32>
++    %yp = tt.splat %y : !tt.ptr<f32> -> tensor<1x128x!tt.ptr<f32>>
++    %yptr = tt.addptr %yp, %yo : tensor<1x128x!tt.ptr<f32>>, tensor<1x128xi32>
++    tt.store %yptr, %s2 : tensor<1x128x!tt.ptr<f32>>
++    tt.return
++  }
++}
+diff --git a/test/Transform/SpecializeLaunch/split_blocks_columns.mlir b/test/Transform/SpecializeLaunch/split_blocks_columns.mlir
+new file mode 100644
+index 0000000..5cc947a
+--- /dev/null
++++ b/test/Transform/SpecializeLaunch/split_blocks_columns.mlir
+@@ -0,0 +1,29 @@
++// RUN: triton-shared-opt --triton-split-blocks="parts=1,2" %s | FileCheck %s
++
++// A block added to a constant that is not a splat, split along its columns
++// only: the constant is not one value on every lane of a part, so the kernel
++// is left as it is.
++
++// CHECK-LABEL: tt.func public @plus_constant
++// CHECK-NOT: arith.remui
++// CHECK: tt.make_range {end = 4 : i32, start = 0 : i32} : tensor<4xi32>
++module {
++  tt.func public @plus_constant(%x: !tt.ptr<f32>, %y: !tt.ptr<f32>) {
++    %r = tt.make_range {end = 2 : i32, start = 0 : i32} : tensor<2xi32>
++    %c = tt.make_range {end = 4 : i32, start = 0 : i32} : tensor<4xi32>
++    %r2 = tt.expand_dims %r {axis = 1 : i32} : tensor<2xi32> -> tensor<2x1xi32>
++    %c2 = tt.expand_dims %c {axis = 0 : i32} : tensor<4xi32> -> tensor<1x4xi32>
++    %rb = tt.broadcast %r2 : tensor<2x1xi32> -> tensor<2x4xi32>
++    %cb = tt.broadcast %c2 : tensor<1x4xi32> -> tensor<2x4xi32>
++    %off = arith.addi %rb, %cb : tensor<2x4xi32>
++    %xp = tt.splat %x : !tt.ptr<f32> -> tensor<2x4x!tt.ptr<f32>>
++    %xptr = tt.addptr %xp, %off : tensor<2x4x!tt.ptr<f32>>, tensor<2x4xi32>
++    %v = tt.load %xptr : tensor<2x4x!tt.ptr<f32>>
++    %k = arith.constant dense<[[1.0, 2.0, 3.0, 4.0], [5.0, 6.0, 7.0, 8.0]]> : tensor<2x4xf32>
++    %s = arith.addf %v, %k : tensor<2x4xf32>
++    %yp = tt.splat %y : !tt.ptr<f32> -> tensor<2x4x!tt.ptr<f32>>
++    %yptr = tt.addptr %yp, %off : tensor<2x4x!tt.ptr<f32>>, tensor<2x4xi32>
++    tt.store %yptr, %s : tensor<2x4x!tt.ptr<f32>>
++    tt.return
++  }
++}
+diff --git a/tools/triton-shared-opt/RegisterTritonSharedDialects.h b/tools/triton-shared-opt/RegisterTritonSharedDialects.h
+index 343cbe9..448367c 100644
+--- a/tools/triton-shared-opt/RegisterTritonSharedDialects.h
++++ b/tools/triton-shared-opt/RegisterTritonSharedDialects.h
+@@ -27,6 +27,7 @@
+ #include "triton/Dialect/TritonNvidiaGPU/IR/Dialect.h"
+ #include "triton/Dialect/TritonNvidiaGPU/Transforms/Passes.h"
+ 
++#include "triton-shared/Analysis/IntRangeModels.h"
+ #include "triton-shared/Conversion/StructuredToMemref/Passes.h"
+ #include "triton-shared/Conversion/TritonArithToLinalg/Passes.h"
+ #include "triton-shared/Conversion/TritonPtrToMemref/Passes.h"
+@@ -38,6 +39,7 @@
+ #include "triton-shared/Dialect/TritonStructured/IR/TritonStructuredDialect.h"
+ #include "triton-shared/Dialect/TritonTilingExt/IR/TritonTilingExtDialect.h"
+ #include "triton-shared/Transform/AddLLVMDebugInfo/Passes.h"
++#include "triton-shared/Transform/SpecializeLaunch/Passes.h"
+ 
+ #include "mlir/InitAllPasses.h"
+ 
+@@ -53,6 +55,12 @@ inline void registerTritonSharedDialects(mlir::DialectRegistry &registry) {
+   mlir::triton::registerTritonArithToLinalgPasses();
+   mlir::triton::registerStructuredToMemrefPasses();
+   mlir::triton::registerAddLLVMDebugInfoPass();
++  mlir::triton::registerSpecializeLaunch();
++  mlir::triton::registerMaskDeadClamps();
++  mlir::triton::registerComputeCarriedCounts();
++  mlir::triton::registerSplitBlocks();
++
++  mlir::triton::registerIntRangeModels(registry);
+ 
+   // TODO: register Triton & TritonGPU passes
+   registry.insert<

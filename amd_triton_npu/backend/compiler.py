@@ -53,7 +53,13 @@ def _dump_ir_if_needed(files):
         shutil.copy(f, os.path.join(air_proj_path, os.path.basename(f)))
 
 
-def _ttir_to_ttsharedir(mod):
+def _ttir_to_ttsharedir(mod, specialize=None):
+    """`mod` (TTIR) in triton-shared's IR. With `specialize`, (the integer
+    arguments a launch gives, {position: value}, and its grid), the TTIR is
+    first specialized for that launch (triton-specialize-launch) and what the
+    launch's values decide is folded (integer range analysis): a load whose
+    offsets a launch keeps in bounds, clamped with tl.where(offs < M, offs, 0),
+    is then a block rather than a gather."""
     # Get Triton-MLIR as string
     ttir_code = str(mod)
     with tempfile.TemporaryDirectory() as tmpdir:
@@ -64,6 +70,7 @@ def _ttir_to_ttsharedir(mod):
         cmd = [
             amd_triton_npu_opt_path,
             src_path,
+            *_specialize_passes(specialize),
             "--triton-to-linalg-experimental",
             "--mlir-print-debuginfo",
             "-o",
@@ -93,6 +100,52 @@ def _ttir_to_ttsharedir(mod):
 
 # `%r = arith.mulf %a, %b [fastmath<flags>] : type`, as printed.
 _FP_OP = re.compile(r"(arith\.(?:mulf|addf|subf) [^:\n]*?)(?: fastmath<([a-z,]+)>)? :")
+
+
+def _specialize_passes(specialize):
+    """triton-shared-opt's passes specializing TTIR for one launch."""
+    if specialize is None:
+        return []
+    args, grid, *split = specialize
+    ints = sorted((k, v) for k, v in args.items() if type(v) is int)
+    spec = f"grid={','.join(str(g) for g in grid)}"
+    if ints:
+        spec += f" arg-indices={','.join(str(k) for k, _ in ints)}"
+        spec += f" arg-values={','.join(str(v) for _, v in ints)}"
+    # (each program's block split among sub-programs, `grid` theirs)
+    parts = split[0] if split and split[0] else None
+    return [
+        *([f"--triton-split-blocks=parts={parts[0]},{parts[1]}"] if parts else []),
+        f"--triton-specialize-launch={spec}",
+        "--canonicalize",
+        # (a count of the tiles a persistent program carries, before the
+        # ranges: it is then the loop's index, whose range is known)
+        "--triton-compute-carried-counts",
+        "--canonicalize",
+        "--int-range-optimizations",
+        "--canonicalize",
+        "--cse",
+        # (the clamps left: of the programs whose rows or columns pass the
+        # bound, when the store masks those off)
+        "--triton-mask-dead-clamps",
+        "--canonicalize",
+    ]
+
+
+#: what a load or store triton-shared lowered element by element (or row by
+#: row) reads, an element at an index: of the buffer, whose shape it does not
+#: know, or of the tensor of offsets
+_GATHER_READ = re.compile(
+    r"tensor\.extract %[\w#]+\[[^\]]+\] : tensor<(?:\?[^>]*|[\dx]+xi\d+)>"
+)
+
+
+def count_gathers(ttsharedir) -> int:
+    """How many reads in `ttsharedir` belong to loads or stores triton-shared
+    lowered element by element (or row by row)."""
+    if isinstance(ttsharedir, bytes):
+        ttsharedir = ttsharedir.decode()
+    return len(_GATHER_READ.findall(ttsharedir))
 
 
 def _allow_fp_contraction(ttsharedir: str) -> str:
@@ -220,6 +273,10 @@ class NPUBackend(BaseBackend):
             metadata.cluster_dims[1],
             metadata.cluster_dims[2],
             metadata.name,
+            # the TTIR a launch may lower again (see `lower`), and whether
+            # fp contraction applies to what it lowers to
+            getattr(metadata, "npu_ttir", None),
+            metadata.enable_fp_fusion,
         )
 
     # Our compilation pipeline isn't in python like nvidia or amd, no need to load
@@ -281,6 +338,10 @@ class NPUBackend(BaseBackend):
 
         def lower(src, metadata):
             text = _superkernel_ttir(src, metadata) or ttsharedir(src, metadata)
+            if count_gathers(text) or "linalg.matmul" in text:
+                # (a launch may make them blocks, or split a block too big
+                # for a core: see relower in driver.py)
+                metadata["npu_ttir"] = str(src)
             # The shared memory a program uses, in the GPU's terms: a
             # program's segment spans the array, L2 included (see
             # NPUUtils.get_device_properties).

@@ -12,8 +12,9 @@ the cores (amd_triton_npu/backend/driver.py), each on a small fixture:
 - packs of one tensor into one layout in one block become one; another
   layout, or another block (an if's two branches), keeps its own;
 - an unpack whose buffer is only copied to the host becomes one copy of the
-  packed buffer; not when the buffer is also written otherwise, or the
-  unpack drops a partial tile's padding;
+  packed buffer; not when the buffer is also written otherwise, the packed
+  buffer is written before the copy, or the unpack drops a partial tile's
+  padding;
 - a core loop reading two or more blocks from the host's memory each trip
   (K and V) asks for the host's feeds in program order; one reading one
   block, or reading from L2, does not.
@@ -189,6 +190,7 @@ func.func @f(%p: memref<ROWSx1x8x8xf32, 2>, %h: memref<NxMxf32>, %x: memref<NxMx
   %d = memref.alloc() : memref<NxMxf32, 2>
   linalg.unpack %p inner_dims_pos = [0, 1] inner_tiles = [8, 8]
       into %d : memref<ROWSx1x8x8xf32, 2> -> memref<NxMxf32, 2>
+  BEFORE
   memref.copy %d, %h : memref<NxMxf32, 2> to memref<NxMxf32>
   EXTRA
   memref.dealloc %d : memref<NxMxf32, 2>
@@ -197,9 +199,10 @@ func.func @f(%p: memref<ROWSx1x8x8xf32, 2>, %h: memref<NxMxf32>, %x: memref<NxMx
 """
 
 
-def unpack_ir(rows, n, extra=""):
+def unpack_ir(rows, n, extra="", before=""):
     return (
         UNPACK.replace("EXTRA", extra)
+        .replace("BEFORE", before)
         .replace("ROWS", str(rows))
         .replace("NxM", f"{n}x8")
     )
@@ -216,6 +219,18 @@ out = rewritten(
     unpack_ir(2, 16, "memref.copy %x, %d : memref<16x8xf32> to memref<16x8xf32, 2>"),
 )
 check("linalg.unpack" in out, "a buffer also copied into: kept")
+out = rewritten(
+    drv._unpack_into_copy_destination,
+    unpack_ir(
+        2,
+        16,
+        before="linalg.fill ins(%z : f32) outs(%p : memref<2x1x8x8xf32, 2>)",
+    ).replace("{\n  %d", "{\n  %z = arith.constant 0.0 : f32\n  %d", 1),
+)
+check(
+    "linalg.unpack" in out,
+    "the packed buffer written between the unpack and the copy: kept",
+)
 out = rewritten(drv._unpack_into_copy_destination, unpack_ir(2, 10))
 check("linalg.unpack" in out, "a partial tile (10 rows of 8): kept")
 

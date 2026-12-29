@@ -945,19 +945,26 @@ def _contract_tile(buf):
     retype and the reads, if it is filled whole by each of its DMAs and read
     only into contractions (through views, vector.transfer_read and
     vector.shape_cast into an arith.extf that only vector.contract reads).
-    None otherwise: a DMA that fills part of it would have the rest
-    converted again."""
-    dmas, retype, reads, todo = [], [], [], [buf]
+    None otherwise. A DMA filling part of it (a block in a corner, a tile
+    past a boundary) is converted on that part alone (`_dst_block`)."""
+    dmas, retype, reads, zeros, todo = [], [], [], [], [buf]
     while todo:
         v = todo.pop()
         for use in v.uses:
             op = use.owner.operation
             name = op.name
-            if name in _VIEWS:
+            if _writes_zero(op, use):
+                # (a part of the tile zeroed, a K tail's window: zero is
+                # zero in either type, written as bf16)
+                zeros.append(op)
+            elif name in _VIEWS:
                 retype.extend(op.results)
                 todo.extend(op.results)
             elif name == "air.dma_memcpy_nd":
-                if v != buf or not _fills_whole(op, use):
+                if v != buf or not (
+                    _fills_whole(op, use)
+                    or (use.operand_number == 0 and _dst_block(op) is not None)
+                ):
                     return None
                 dmas.append(op)
             elif name == "memref.dealloc":
@@ -980,7 +987,60 @@ def _contract_tile(buf):
                             return None
             else:
                 return None
-    return (dmas, retype, reads) if dmas and reads else None
+    return (dmas, retype, reads, zeros) if dmas and reads else None
+
+
+def _writes_zero(op, use):
+    """Whether `op` writes a float zero into the buffer it uses at `use`: a
+    linalg.fill of it, or a vector.transfer_write or memref.store of a
+    constant zero."""
+    from air.ir import DenseElementsAttr, FloatAttr, OpResult
+
+    if op.name == "linalg.fill":
+        return use.operand_number == 1 and _is_zero(op.operands[0])
+    if op.name not in ("vector.transfer_write", "memref.store"):
+        return False
+    if use.operand_number != 1:
+        return False
+    v = op.operands[0]
+    if not isinstance(v, OpResult) or v.owner.name != "arith.constant":
+        return False
+    a = v.owner.attributes["value"]
+    if isinstance(a, DenseElementsAttr):
+        return a.is_splat and FloatAttr(a.get_splat_value()).value == 0
+    return _is_zero(v)
+
+
+def _zero_as_bf16(op):
+    """Make `op` (`_writes_zero`) write a bf16 zero."""
+    from air.ir import (
+        BF16Type,
+        DenseElementsAttr,
+        FloatAttr,
+        InsertionPoint,
+        VectorType,
+    )
+    from air.dialects import arith
+
+    v = op.operands[0]
+    with InsertionPoint(op), op.location:
+        if isinstance(v.type, VectorType):
+            t = VectorType.get(VectorType(v.type).shape, BF16Type.get())
+            zero = arith.ConstantOp(
+                t, DenseElementsAttr.get_splat(t, FloatAttr.get(BF16Type.get(), 0.0))
+            ).result
+        else:
+            zero = arith.ConstantOp(
+                BF16Type.get(), FloatAttr.get(BF16Type.get(), 0.0)
+            ).result
+        if op.name == "linalg.fill":
+            # (its body yields the value's type: a new fill)
+            from air.dialects import linalg
+
+            linalg.fill(zero, outs=[op.operands[1]])
+            op.erase()
+            return
+    op.operands[0] = zero
 
 
 def _fills_whole(dma, use):
@@ -994,6 +1054,34 @@ def _fills_whole(dma, use):
         for a in ("static_dst_offsets", "static_dst_sizes", "static_dst_strides")
         if a in dma.attributes
     )
+
+
+def _dst_block(dma):
+    """When synchronous DMA `dma` writes a block of its destination (static
+    offsets and sizes along its dims, its strides the buffer's own):
+    (offsets, sizes), else None."""
+    from air.ir import MemRefType
+
+    seg = [int(x) for x in dma.attributes["operandSegmentSizes"]]
+    if seg[0] or len(dma.results) or any(seg[2:5]):
+        return None
+    t = MemRefType(dma.operands[0].type)
+    vals = [
+        list(dma.attributes[a]) if a in dma.attributes else []
+        for a in ("static_dst_offsets", "static_dst_sizes", "static_dst_strides")
+    ]
+    offs, sizes, strides = vals
+    shape = list(t.shape)
+    if not (len(offs) == len(sizes) == len(strides) == len(shape)):
+        return None
+    own = [1] * len(shape)
+    for i in range(len(shape) - 2, -1, -1):
+        own[i] = own[i + 1] * shape[i + 1]
+    if strides != own or any(
+        o < 0 or z < 1 or o + z > d for o, z, d in zip(offs, sizes, shape)
+    ):
+        return None
+    return offs, sizes
 
 
 def _memory_space(t):
@@ -1105,8 +1193,9 @@ def _new_padding(read):
 
 
 def _convert_buffer_in_place(dma, buf):
-    """After `dma`, convert every element of L1 buffer `buf` (bf16-typed,
-    holding f16 bits) to bf16, with a loop nest of scalar loads and stores."""
+    """After `dma`, convert the elements of L1 buffer `buf` (bf16-typed,
+    holding f16 bits) it writes to bf16, with a loop nest of scalar loads and
+    stores: all of them, or its block (`_dst_block`)."""
     from air.ir import IndexType, InsertionPoint, IntegerAttr, MemRefType
     from air.dialects import arith, memref, scf
 
@@ -1119,19 +1208,22 @@ def _convert_buffer_in_place(dma, buf):
         return arith.ConstantOp(index, IntegerAttr.get(index, v)).result
 
     with ip, dma.location:
-        c0, c1 = const(0), const(1)
+        c1 = const(1)
+        shape = list(MemRefType(buf.type).shape)
+        offs, sizes = _dst_block(dma) or ([0] * len(shape), shape)
 
         def nest(dims, ivs):
             if not dims:
                 x = memref.LoadOp(buf, ivs).result
                 memref.StoreOp(_convert_scalar(_Ops(), x, "f16>bf16"), buf, ivs)
                 return
-            loop = scf.ForOp(c0, const(dims[0]), c1)
+            lo, n = dims[0]
+            loop = scf.ForOp(const(lo), const(lo + n), c1)
             with InsertionPoint(loop.body):
                 nest(dims[1:], ivs + [loop.induction_variable])
                 scf.YieldOp([])
 
-        nest(list(MemRefType(buf.type).shape), [])
+        nest(list(zip(offs, sizes)), [])
 
 
 def emulate_f16(module):
@@ -1146,12 +1238,14 @@ def emulate_f16(module):
     # DMA that fills them.
     for alloc, herds in _contract_tiles(module):
         _retype_bf16(alloc)
-        for arg, (dmas, retype, reads) in herds:
+        for arg, (dmas, retype, reads, zeros) in herds:
             _retype_bf16(arg)
             for v in retype:
                 _retype_bf16(v)
             for read in reads:
                 _new_padding(read)
+            for op in zeros:
+                _zero_as_bf16(op)
             for dma in dmas:
                 _convert_buffer_in_place(dma, arg)
             count += 1
