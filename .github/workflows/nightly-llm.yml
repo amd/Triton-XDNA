@@ -1,8 +1,10 @@
 # SPDX-FileCopyrightText: Copyright (C) 2026 Advanced Micro Devices, Inc. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-# The full test suite with every LLM gate. PRs run the same suite with only
-# the representative LLMs (small.yml).
+# The full test suite: all of KernelBench Level 1, every LLM gate, Qwen2.5 and
+# Qwen3-Omni. PRs run a representative subset of it (small.yml). A scheduled
+# run that fails opens an issue, or comments on the one already open, so a red
+# nightly is seen.
 name: Nightly LLM Test Suite
 
 on:
@@ -25,7 +27,6 @@ jobs:
         with:
           fetch-depth: 2
           submodules: recursive
-          token: ${{ secrets.RUNNER_PAT }}
 
       - name: Build
         uses: ./.github/actions/build
@@ -38,8 +39,32 @@ jobs:
         uses: ./.github/actions/test
         with:
           env_name: ci_env
-          llm_scope: nightly
+          scope: nightly
 
       - name: Mark workflow as failed if tests failed
         if: steps.test.outcome == 'failure'
         run: exit 1
+
+  report-failure:
+    needs: Test
+    if: failure() && github.event_name == 'schedule'
+    runs-on: ubuntu-latest
+    permissions:
+      issues: write
+    steps:
+      - uses: actions/github-script@v7
+        with:
+          script: |
+            const title = 'Nightly LLM Test Suite is failing';
+            const run = `${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId}`;
+            const body = `The nightly run on ${context.sha.slice(0, 7)} failed: ${run}\n\n` +
+              'The job summary lists which sections failed.';
+            const open = await github.paginate(github.rest.issues.listForRepo, {
+              ...context.repo, state: 'open', per_page: 100,
+            });
+            const issue = open.find((i) => i.title === title && !i.pull_request);
+            if (issue) {
+              await github.rest.issues.createComment({ ...context.repo, issue_number: issue.number, body });
+            } else {
+              await github.rest.issues.create({ ...context.repo, title, body });
+            }

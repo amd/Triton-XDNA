@@ -6,7 +6,8 @@
 Each model runs every prefill/decode placement that
 examples/llm_q4nx/registry.py says it supports. `--scope nightly` runs that for
 every model; `--scope pr` runs a subset on two models that together still
-reach every placement once.
+reach every placement once, without the cases that need Gemma4-E2B's
+triton-fused prefill or LM head built.
 
 A model's cases run back to back after its own decode build: the decode
 artifacts live in one directory per decode engine, stamped with the model they
@@ -84,9 +85,12 @@ TRITON_FUSED_DENSE = (
 # fused prefill, explicitly, as `air-fused`.
 TRITON_FUSED_DEFAULT = TRITON_FUSED_DENSE + ("gemma4_e2b_q4nx",)
 
-# On PRs: Llama-3.2-1B takes the KV handoffs and the full-ELF decode, Gemma4-E2B
-# the other model family and the hetero prefill, Qwen2.5-3B the split-score
-# attention (no weights). Case names are those in `plan`.
+# On PRs: Llama-3.2-1B takes the KV handoffs, the full-ELF decode and the
+# triton-fused prefill, Gemma4-E2B the other model family and the hetero
+# prefill, Qwen2.5-3B the split-score attention (no weights). Gemma4-E2B's
+# default and npu cases, which build its triton-fused prefill, and its
+# triton-fused-lm-head are left to the nightly: they are its slow cases.
+# Case names are those in `plan`.
 PR_CASES = {
     "llama32_1b_q4nx": {
         "default",
@@ -102,13 +106,10 @@ PR_CASES = {
         "air-fused",
     },
     "gemma4_e2b_q4nx": {
-        "default",
-        "npu",
         "triton",
         "air-fused",
         "triton-fused-gemm",
         "triton-fused-attention",
-        "triton-fused-lm-head",
         "hetero",
         "triton-gpu",
         "igpu-gpu",
