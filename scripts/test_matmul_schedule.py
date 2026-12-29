@@ -231,6 +231,12 @@ def check_options():
         check(True, "AMD GPU tuning knobs are accepted")
     except TypeError as e:
         check(False, f"AMD GPU tuning knobs are accepted: {e}")
+    # Tutorial 11 launches with launch_pdl; jit rejects a keyword argument
+    # that is neither the kernel's nor an option.
+    check(
+        NPUOptions(launch_pdl=True).launch_pdl and not NPUOptions().launch_pdl,
+        "launch_pdl is an option, off by default",
+    )
 
 
 def main():

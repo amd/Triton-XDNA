@@ -254,6 +254,9 @@ class NPUOptions:
     matrix_instr_nonkdim: int = 0
     waves_per_eu: int = 0
     kpack: int = 1
+    # CUDA's programmatic dependent launch. A launch on the NPU finishes
+    # before the next one starts, so there is no next launch to start early.
+    launch_pdl: bool = False
 
     def __post_init__(self):
         pass
