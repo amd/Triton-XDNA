@@ -240,10 +240,10 @@ index 0000000..76863db
 +#endif
 diff --git a/include/triton-shared/Transform/SpecializeLaunch/Passes.td b/include/triton-shared/Transform/SpecializeLaunch/Passes.td
 new file mode 100644
-index 0000000..9c435b7
+index 0000000..92a7f0e
 --- /dev/null
 +++ b/include/triton-shared/Transform/SpecializeLaunch/Passes.td
-@@ -0,0 +1,76 @@
+@@ -0,0 +1,132 @@
 +//===----------------------------------------------------------------------===//
 +//
 +// Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
@@ -296,6 +296,14 @@ index 0000000..9c435b7
 +    less a step at the top of each iteration: its uses read `iv - step`,
 +    and the loop carries it no further. Two such counts are then one value
 +    once canonicalized and CSE'd, and so is what each computes.
++
++    So is a value the loop carries that adds an offset computed from values
++    defined outside the loop each iteration (a block's pointers stepped
++    along K, `a_ptrs += BLOCK_SIZE_K`), when the loop's result for it is not
++    used: its uses read the initial value plus the offset times
++    `(iv - lb) / step`, the offset's computation moved before the loop. A
++    loop's transfers then each read the iteration's block from the index
++    alone.
 +  }];
 +}
 +
@@ -317,6 +325,54 @@ index 0000000..9c435b7
 +    ListOption<"parts", "parts", "int64_t",
 +               "The parts of the block's rows and of its columns">,
 +  ];
++}
++
++def FoldTableLoads : Pass<"triton-fold-table-loads", "mlir::ModuleOp"> {
++  let summary = "Fold a launch's scalar reads of small integer tables";
++  let description = [{
++    A kernel reading its work from tables in memory (Triton's grouped GEMM
++    tutorial reads each group's sizes, leading dimensions and pointers) has
++    them given by the launch: each table argument's elements are passed, and
++    each scalar load of one at a constant offset becomes the element. A loop
++    reading a table at offsets computed from its index, with a constant trip
++    count of at most max-unroll, is unrolled first. Nothing is folded in a
++    kernel that stores to one of the tables.
++  }];
++  let options = [
++    ListOption<"tableIndices", "table-indices", "int64_t",
++               "Positions of the table arguments">,
++    ListOption<"tableSizes", "table-sizes", "int64_t",
++               "Their element counts, in the same order">,
++    ListOption<"tableValues", "table-values", "int64_t",
++               "Their elements, one table after another">,
++    Option<"maxUnroll", "max-unroll", "int64_t", "256",
++           "The most iterations of a loop unrolled to fold its reads">,
++  ];
++}
++
++def ExternBuffers : Pass<"triton-extern-buffers", "mlir::ModuleOp"> {
++  let summary = "Make each pointer cast from a constant address an argument";
++  let description = [{
++    A pointer a kernel makes from an integer known for the launch (an
++    address read from a table, folded) is memory the launch does not pass:
++    each distinct address (and pointer type) becomes an argument appended to
++    the kernel's, its uses reading it. The module's npu.extern_buffers lists
++    the addresses, in the order of the new arguments, for the launch to pass
++    that memory.
++  }];
++}
++
++def UpliftTileWhiles : Pass<"triton-uplift-tile-whiles", "mlir::ModuleOp"> {
++  let summary = "Make a program's while loop over a part of the tiles a for";
++  let description = [{
++    `while (lo <= t && t < hi) { ...; t += step }` with constant lo, hi and
++    step, where t starts at the program's id (lo 0), at a constant (the id
++    of a launch's one program) or where such a loop over the part before
++    stopped (its hi being this lo): t is at lo or past
++    it, so the loop runs from t to hi by step, a for loop; past it t is
++    where the while stopped. Triton's grouped GEMM tutorial walks each
++    group's tiles so, once its tables are folded.
++  }];
 +}
 +
 +#endif
@@ -613,15 +669,16 @@ index 3f1a38e..2088828 100644
 +add_subdirectory(SpecializeLaunch)
 diff --git a/lib/Transform/SpecializeLaunch/CMakeLists.txt b/lib/Transform/SpecializeLaunch/CMakeLists.txt
 new file mode 100644
-index 0000000..fc8c7f9
+index 0000000..5a036ba
 --- /dev/null
 +++ b/lib/Transform/SpecializeLaunch/CMakeLists.txt
-@@ -0,0 +1,15 @@
+@@ -0,0 +1,17 @@
 +add_triton_library(SpecializeLaunch
 +  ComputeCarriedCountsPass.cpp
 +  MaskDeadClampsPass.cpp
 +  SpecializeLaunchPass.cpp
 +  SplitBlocksPass.cpp
++  TableLoadsPass.cpp
 +
 +  DEPENDS
 +  SpecializeLaunchTransformPassIncGen
@@ -630,14 +687,15 @@ index 0000000..fc8c7f9
 +  MLIRIR
 +  MLIRArithDialect
 +  MLIRSCFDialect
++  MLIRSCFUtils
 +  TritonIR
 +)
 diff --git a/lib/Transform/SpecializeLaunch/ComputeCarriedCountsPass.cpp b/lib/Transform/SpecializeLaunch/ComputeCarriedCountsPass.cpp
 new file mode 100644
-index 0000000..f63e594
+index 0000000..41fafe8
 --- /dev/null
 +++ b/lib/Transform/SpecializeLaunch/ComputeCarriedCountsPass.cpp
-@@ -0,0 +1,64 @@
+@@ -0,0 +1,162 @@
 +//===----------------------------------------------------------------------===//
 +//
 +// Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
@@ -650,6 +708,8 @@ index 0000000..f63e594
 +#include "mlir/Dialect/Arith/IR/Arith.h"
 +#include "mlir/Dialect/SCF/IR/SCF.h"
 +#include "mlir/IR/Matchers.h"
++#include "mlir/Interfaces/SideEffectInterfaces.h"
++#include "triton/Dialect/Triton/IR/Dialect.h"
 +
 +using namespace mlir;
 +
@@ -669,6 +729,101 @@ index 0000000..f63e594
 +  APInt x, y;
 +  return matchPattern(a, m_ConstantInt(&x)) &&
 +         matchPattern(b, m_ConstantInt(&y)) && x == y;
++}
++
++// Whether `v` is defined outside `loop`, or computed in its body, by pure
++// ops without regions (no side effect, speculatable), from values defined
++// outside it only;
++// those ops are moved before the loop then (in their order).
++bool hoistInvariant(Value v, scf::ForOp loop) {
++  Block *body = loop.getBody();
++  SmallVector<Operation *> ops;
++  llvm::SmallPtrSet<Operation *, 8> seen;
++  SmallVector<Value> todo{v};
++  while (!todo.empty()) {
++    Value x = todo.pop_back_val();
++    if (!loop->isProperAncestor(x.getParentRegion()->getParentOp()) &&
++        x.getParentRegion()->getParentOp() != loop)
++      continue; // (defined outside the loop)
++    // (pure: it runs before the loop also when the loop has no trip, so a
++    // division by a value that is then zero must not move)
++    Operation *def = x.getDefiningOp();
++    if (!def || def->getBlock() != body || def->getNumRegions() ||
++        !isPure(def))
++      return false;
++    if (!seen.insert(def).second)
++      continue;
++    ops.push_back(def);
++    llvm::append_range(todo, def->getOperands());
++  }
++  llvm::sort(ops, [](Operation *a, Operation *b) { return a->isBeforeInBlock(b); });
++  for (Operation *op : ops)
++    op->moveBefore(loop);
++  return true;
++}
++
++// `v` (an integer) as an integer of type `ty` (an integer or index type).
++Value castTo(OpBuilder &b, Location loc, Value v, Type ty) {
++  if (v.getType() == ty)
++    return v;
++  if (isa<IndexType>(ty) || isa<IndexType>(v.getType()))
++    return arith::IndexCastOp::create(b, loc, ty, v);
++  if (ty.getIntOrFloatBitWidth() > v.getType().getIntOrFloatBitWidth())
++    return arith::ExtSIOp::create(b, loc, ty, v);
++  return arith::TruncIOp::create(b, loc, ty, v);
++}
++
++// A value `loop` carries that adds a loop-invariant offset each iteration
++// (a block's pointers stepped along K, `a_ptrs += BLOCK_SIZE_K`), its
++// result unused: its uses read the initial value plus the offset times the
++// iterations done, (iv - lb) / step, and the loop carries it no further.
++void computeOffsets(scf::ForOp loop) {
++  auto yield = cast<scf::YieldOp>(loop.getBody()->getTerminator());
++  Location loc = loop.getLoc();
++  // (the values made at the top of the body, in the order of the iter_args)
++  OpBuilder b = OpBuilder::atBlockBegin(loop.getBody());
++  Value done;
++  for (auto [k, arg] : llvm::enumerate(loop.getRegionIterArgs())) {
++    if (!loop.getResult(k).use_empty())
++      continue;
++    Value next = yield.getOperand(k);
++    Value offset;
++    if (auto add = next.getDefiningOp<arith::AddIOp>();
++        add && add.getLhs() == arg && arg.getType().isIntOrIndex())
++      offset = add.getRhs();
++    else if (auto add = next.getDefiningOp<triton::AddPtrOp>();
++             add && add.getPtr() == arg)
++      offset = add.getOffset();
++    if (!offset || offset == arg || !hoistInvariant(offset, loop))
++      continue;
++    if (!done)
++      done = arith::DivSIOp::create(
++          b, loc,
++          arith::SubIOp::create(b, loc, loop.getInductionVar(),
++                                loop.getLowerBound()),
++          loop.getStep());
++    Value init = loop.getInitArgs()[k];
++    Value now;
++    if (auto shaped = dyn_cast<RankedTensorType>(offset.getType())) {
++      Value n = castTo(b, loc, done, shaped.getElementType());
++      Value times = triton::SplatOp::create(b, loc, shaped, n);
++      Value by = arith::MulIOp::create(b, loc, offset, times);
++      now = isa<arith::AddIOp>(next.getDefiningOp())
++                ? Value(arith::AddIOp::create(b, loc, init, by))
++                : Value(triton::AddPtrOp::create(b, loc, init.getType(), init,
++                                                 by));
++    } else {
++      Value n = castTo(b, loc, done, offset.getType());
++      Value by = arith::MulIOp::create(b, loc, offset, n);
++      now = isa<arith::AddIOp>(next.getDefiningOp())
++                ? Value(arith::AddIOp::create(b, loc, init, by))
++                : Value(triton::AddPtrOp::create(b, loc, init.getType(), init,
++                                                 by));
++    }
++    arg.replaceAllUsesWith(now);
++    // (carried no further: the loop yields what it was given)
++    yield->setOperand(k, arg);
++  }
 +}
 +
 +struct ComputeCarriedCountsPass
@@ -698,6 +853,7 @@ index 0000000..f63e594
 +        yield->setOperand(k, arg);
 +      }
 +    });
++    getOperation().walk([](scf::ForOp loop) { computeOffsets(loop); });
 +  }
 +};
 +
@@ -1052,10 +1208,10 @@ index 0000000..1ff1229
 +} // namespace
 diff --git a/lib/Transform/SpecializeLaunch/SplitBlocksPass.cpp b/lib/Transform/SpecializeLaunch/SplitBlocksPass.cpp
 new file mode 100644
-index 0000000..cbfaa03
+index 0000000..9bd8924
 --- /dev/null
 +++ b/lib/Transform/SpecializeLaunch/SplitBlocksPass.cpp
-@@ -0,0 +1,359 @@
+@@ -0,0 +1,369 @@
 +//===----------------------------------------------------------------------===//
 +//
 +// Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
@@ -1255,19 +1411,29 @@ index 0000000..cbfaa03
 +      }
 +    });
 +
-+    // The block stored: its rows' and its columns' lanes.
-+    if (stores.size() != 1 || ranked(stores[0].getValue()).getRank() != 2)
++    // The blocks stored (one, or one per part of the work, as a grouped
++    // GEMM's groups): their rows' and their columns' lanes. A class along
++    // the rows of one and the columns of another is not split.
++    if (stores.empty())
 +      return;
-+    Value block = stores[0].getValue();
 +    DenseMap<unsigned, int64_t> factor;
-+    unsigned along[2];
-+    for (unsigned d = 0; d < 2; ++d) {
-+      along[d] = lanes.id(block, d);
-+      if (parts[d] > 1)
-+        factor[along[d]] = parts[d];
++    // (which of the block's dims a class runs along)
++    DenseMap<unsigned, unsigned> dimOf;
++    for (triton::StoreOp st : stores) {
++      Value block = st.getValue();
++      if (!ranked(block) || ranked(block).getRank() != 2)
++        return;
++      unsigned along[2] = {lanes.id(block, 0), lanes.id(block, 1)};
++      if (along[0] == along[1])
++        return; // (rows and columns along the same lanes)
++      for (unsigned d = 0; d < 2; ++d) {
++        auto [it, inserted] = dimOf.try_emplace(along[d], d);
++        if (it->second != d)
++          return;
++        if (parts[d] > 1)
++          factor[along[d]] = parts[d];
++      }
 +    }
-+    if (factor.size() != (parts[0] > 1) + (parts[1] > 1))
-+      return; // (rows and columns along the same lanes)
 +
 +    // Each class split: its lanes kept apart, every dim along it the same
 +    // size, a multiple of its parts, the ranges it starts from that size,
@@ -1356,7 +1522,7 @@ index 0000000..cbfaa03
 +      unsigned cls = classOf(r.getResult(), 0);
 +      if (!factor.count(cls))
 +        continue;
-+      unsigned d = cls == along[0] ? 0 : 1;
++      unsigned d = dimOf.lookup(cls);
 +      RankedTensorType t = types.lookup(r.getResult());
 +      int64_t n = t.getDimSize(0);
 +      OpBuilder at(r);
@@ -1411,6 +1577,388 @@ index 0000000..cbfaa03
 +    }
 +    for (Operation *op : erase)
 +      op->erase();
++  }
++};
++
++} // namespace
+diff --git a/lib/Transform/SpecializeLaunch/TableLoadsPass.cpp b/lib/Transform/SpecializeLaunch/TableLoadsPass.cpp
+new file mode 100644
+index 0000000..e9efe37
+--- /dev/null
++++ b/lib/Transform/SpecializeLaunch/TableLoadsPass.cpp
+@@ -0,0 +1,376 @@
++//===----------------------------------------------------------------------===//
++//
++// Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
++// SPDX-License-Identifier: MIT
++//
++//===----------------------------------------------------------------------===//
++
++#include "triton-shared/Transform/SpecializeLaunch/Passes.h"
++
++#include "mlir/Dialect/Arith/IR/Arith.h"
++#include "mlir/Dialect/SCF/IR/SCF.h"
++#include "mlir/Interfaces/SideEffectInterfaces.h"
++#include "mlir/Dialect/SCF/Utils/Utils.h"
++#include "mlir/IR/Matchers.h"
++#include "mlir/IR/PatternMatch.h"
++#include "mlir/Transforms/GreedyPatternRewriteDriver.h"
++#include "triton/Dialect/Triton/IR/Dialect.h"
++#include "llvm/ADT/DenseMap.h"
++#include "llvm/ADT/MapVector.h"
++
++using namespace mlir;
++
++namespace mlir {
++namespace triton {
++#define GEN_PASS_DEF_FOLDTABLELOADS
++#define GEN_PASS_DEF_EXTERNBUFFERS
++#define GEN_PASS_DEF_UPLIFTTILEWHILES
++#include "triton-shared/Transform/SpecializeLaunch/Passes.h.inc"
++} // namespace triton
++} // namespace mlir
++
++namespace {
++
++// The argument `v` is a scalar pointer into, and its offset in elements:
++// v = addptr(...addptr(arg, o1)..., on), the offsets constants. None when
++// `v` is not of that form.
++std::optional<std::pair<BlockArgument, int64_t>> argAndOffset(Value v) {
++  int64_t offset = 0;
++  while (auto add = v.getDefiningOp<triton::AddPtrOp>()) {
++    APInt c;
++    if (!matchPattern(add.getOffset(), m_ConstantInt(&c)))
++      return std::nullopt;
++    offset += c.getSExtValue();
++    v = add.getPtr();
++  }
++  auto arg = dyn_cast<BlockArgument>(v);
++  if (!arg || !isa<triton::FuncOp>(arg.getOwner()->getParentOp()))
++    return std::nullopt;
++  return std::make_pair(arg, offset);
++}
++
++// Whether `v` reaches a pointer argument through scalar addptrs only.
++std::optional<BlockArgument> argOf(Value v) {
++  while (auto add = v.getDefiningOp<triton::AddPtrOp>())
++    v = add.getPtr();
++  auto arg = dyn_cast<BlockArgument>(v);
++  if (!arg || !isa<triton::FuncOp>(arg.getOwner()->getParentOp()))
++    return std::nullopt;
++  return arg;
++}
++
++// The kernel arguments `v` is computed from, through any ops and through the
++// values loops carry (a store's address made by splat, broadcast and addptr
++// from a table's pointer, say), but not through a load: a value read from
++// memory (a pointer a table holds) is not that memory's address.
++DenseSet<unsigned> argsReaching(Value v) {
++  DenseSet<unsigned> out;
++  DenseSet<Value> seen;
++  SmallVector<Value> todo{v};
++  while (!todo.empty()) {
++    Value x = todo.pop_back_val();
++    if (!seen.insert(x).second)
++      continue;
++    if (auto arg = dyn_cast<BlockArgument>(x)) {
++      Operation *owner = arg.getOwner()->getParentOp();
++      if (isa<triton::FuncOp>(owner)) {
++        out.insert(arg.getArgNumber());
++      } else if (auto loop = dyn_cast<scf::ForOp>(owner)) {
++        if (arg.getArgNumber() >= loop.getNumInductionVars()) {
++          unsigned i = arg.getArgNumber() - loop.getNumInductionVars();
++          todo.push_back(loop.getInitArgs()[i]);
++          todo.push_back(loop.getBody()->getTerminator()->getOperand(i));
++        }
++      } else {
++        // (another region's argument: whatever its op takes)
++        llvm::append_range(todo, owner->getOperands());
++      }
++      continue;
++    }
++    if (Operation *def = x.getDefiningOp()) {
++      if (auto loop = dyn_cast<scf::ForOp>(def)) {
++        unsigned i = cast<OpResult>(x).getResultNumber();
++        todo.push_back(loop.getInitArgs()[i]);
++        todo.push_back(loop.getBody()->getTerminator()->getOperand(i));
++        continue;
++      }
++      if (isa<triton::LoadOp>(def))
++        continue;
++      llvm::append_range(todo, def->getOperands());
++    }
++  }
++  return out;
++}
++
++struct FoldTableLoadsPass
++    : public triton::impl::FoldTableLoadsBase<FoldTableLoadsPass> {
++  using FoldTableLoadsBase::FoldTableLoadsBase;
++
++  void runOnOperation() override {
++    if (tableIndices.size() != tableSizes.size()) {
++      getOperation().emitError("table-indices and table-sizes differ");
++      return signalPassFailure();
++    }
++    int64_t total = 0;
++    for (int64_t n : tableSizes)
++      total += n;
++    if (total != (int64_t)tableValues.size()) {
++      getOperation().emitError("table-values do not fill the tables");
++      return signalPassFailure();
++    }
++    // (argument position -> its elements)
++    DenseMap<int64_t, ArrayRef<int64_t>> tables;
++    int64_t at = 0;
++    for (auto [index, n] : llvm::zip(tableIndices, tableSizes)) {
++      tables[index] = ArrayRef<int64_t>(tableValues).slice(at, n);
++      at += n;
++    }
++    getOperation().walk([&](triton::FuncOp func) {
++      if (func.isDeclaration())
++        return;
++      // A table the kernel stores to is not a constant of the launch.
++      bool written = false;
++      func.walk([&](triton::StoreOp st) {
++        for (unsigned a : argsReaching(st.getPtr()))
++          written |= tables.count(a) != 0;
++      });
++      func.walk([&](triton::AtomicRMWOp a) { written = true; });
++      func.walk([&](triton::AtomicCASOp a) { written = true; });
++      if (written)
++        return;
++      // A loop reading a table at offsets it computes from its index, with
++      // a constant trip count: unrolled, so that each read is at a
++      // constant offset.
++      SmallVector<scf::ForOp> loops;
++      func.walk([&](triton::LoadOp load) {
++        if (isa<RankedTensorType>(load.getType()))
++          return;
++        auto arg = argOf(load.getPtr());
++        if (!arg || !tables.count(arg->getArgNumber()) ||
++            argAndOffset(load.getPtr()))
++          return;
++        if (auto loop = load->getParentOfType<scf::ForOp>())
++          if (!llvm::is_contained(loops, loop))
++            loops.push_back(loop);
++      });
++      bool unrolled = false;
++      for (scf::ForOp loop : loops) {
++        std::optional<int64_t> n = constantTripCount(loop);
++        if (n && *n <= maxUnroll)
++          unrolled |= succeeded(loopUnrollFull(loop));
++      }
++      // (the unrolled offsets folded to constants)
++      if (unrolled) {
++        MLIRContext *ctx = &getContext();
++        RewritePatternSet patterns(ctx);
++        for (Dialect *dialect : ctx->getLoadedDialects())
++          dialect->getCanonicalizationPatterns(patterns);
++        for (RegisteredOperationName op : ctx->getRegisteredOperations())
++          op.getCanonicalizationPatterns(patterns, ctx);
++        (void)applyPatternsGreedily(func, std::move(patterns));
++      }
++      // Each scalar load of a table at a constant offset: its element.
++      SmallVector<triton::LoadOp> folded;
++      func.walk([&](triton::LoadOp load) {
++        if (isa<RankedTensorType>(load.getType()) || load.getMask())
++          return;
++        auto found = argAndOffset(load.getPtr());
++        if (!found)
++          return;
++        auto it = tables.find(found->first.getArgNumber());
++        if (it == tables.end() || found->second < 0 ||
++            found->second >= (int64_t)it->second.size())
++          return;
++        auto type = dyn_cast<IntegerType>(load.getType());
++        if (!type)
++          return;
++        OpBuilder b(load);
++        Value c = arith::ConstantOp::create(
++            b, load.getLoc(),
++            b.getIntegerAttr(type, it->second[found->second]));
++        load.getResult().replaceAllUsesWith(c);
++        folded.push_back(load);
++      });
++      for (triton::LoadOp load : folded)
++        load.erase();
++    });
++  }
++
++  static std::optional<int64_t> constantTripCount(scf::ForOp loop) {
++    APInt lb, ub, step;
++    if (!matchPattern(loop.getLowerBound(), m_ConstantInt(&lb)) ||
++        !matchPattern(loop.getUpperBound(), m_ConstantInt(&ub)) ||
++        !matchPattern(loop.getStep(), m_ConstantInt(&step)) ||
++        step.getSExtValue() <= 0)
++      return std::nullopt;
++    int64_t span = ub.getSExtValue() - lb.getSExtValue();
++    return span <= 0 ? 0 : (span + step.getSExtValue() - 1) / step.getSExtValue();
++  }
++};
++
++struct ExternBuffersPass
++    : public triton::impl::ExternBuffersBase<ExternBuffersPass> {
++  void runOnOperation() override {
++    ModuleOp module = getOperation();
++    SmallVector<int64_t> addresses;
++    module.walk([&](triton::FuncOp func) {
++      if (func.isDeclaration())
++        return;
++      // (address, pointer type) -> the argument standing for it
++      llvm::MapVector<std::pair<int64_t, Type>, BlockArgument> args;
++      SmallVector<triton::IntToPtrOp> casts;
++      func.walk([&](triton::IntToPtrOp cast) {
++        APInt c;
++        if (!isa<RankedTensorType>(cast.getType()) &&
++            matchPattern(cast.getSrc(), m_ConstantInt(&c)))
++          casts.push_back(cast);
++      });
++      Block &entry = func.getBody().front();
++      for (triton::IntToPtrOp cast : casts) {
++        APInt c;
++        (void)matchPattern(cast.getSrc(), m_ConstantInt(&c));
++        auto key = std::make_pair(c.getSExtValue(), cast.getType());
++        auto it = args.find(key);
++        if (it == args.end()) {
++          BlockArgument arg = entry.addArgument(cast.getType(), cast.getLoc());
++          it = args.insert({key, arg}).first;
++          addresses.push_back(key.first);
++        }
++        cast.getResult().replaceAllUsesWith(it->second);
++        cast.erase();
++      }
++      if (args.empty())
++        return;
++      SmallVector<Type> inputs(entry.getArgumentTypes());
++      func.setType(FunctionType::get(func.getContext(), inputs,
++                                     func.getFunctionType().getResults()));
++      // (the new arguments' attributes: none)
++      SmallVector<DictionaryAttr> attrs;
++      for (unsigned i = 0; i < inputs.size(); ++i)
++        attrs.push_back(i < func.getNumArguments() - args.size()
++                            ? func.getArgAttrDict(i)
++                            : DictionaryAttr::get(func.getContext()));
++      func.setAllArgAttrs(attrs);
++    });
++    if (!addresses.empty())
++      module->setAttr("npu.extern_buffers",
++                      OpBuilder(module).getI64ArrayAttr(addresses));
++  }
++};
++
++// A while loop over a program's tiles in one part of a range of tiles,
++// `while (lo <= t && t < hi) { ...; t += step }`: run while t < hi, when t is
++// known to start at lo or past it. It starts at the program's id (lo 0), a
++// constant (the id, folded, of a launch of one program), or where such a
++// loop over the part before ended (its hi, this lo, or past it). Then a for
++// loop, from t to hi by step.
++struct UpliftTileWhilesPass
++    : public triton::impl::UpliftTileWhilesBase<UpliftTileWhilesPass> {
++  void runOnOperation() override {
++    // (the lower bound each value is known to have)
++    DenseMap<Value, int64_t> known;
++    IRRewriter rewriter(&getContext());
++    SmallVector<scf::WhileOp> whiles;
++    getOperation().walk([&](scf::WhileOp w) { whiles.push_back(w); });
++    for (scf::WhileOp w : whiles) {
++      if (w.getNumOperands() != 1 || w.getNumResults() != 1)
++        continue;
++      auto cond = cast<scf::ConditionOp>(w.getBeforeBody()->getTerminator());
++      Value t = w.getBeforeArguments()[0];
++      if (cond.getArgs().size() != 1 || cond.getArgs()[0] != t)
++        continue;
++      auto both = cond.getCondition().getDefiningOp<arith::AndIOp>();
++      if (!both)
++        continue;
++      // (the condition's region goes: it may only compute the condition,
++      // nothing it does once per test may be lost)
++      if (llvm::any_of(w.getBeforeBody()->without_terminator(),
++                       [](Operation &op) { return !isMemoryEffectFree(&op); }))
++        continue;
++      auto lower = [&](Value v) -> std::optional<int64_t> {
++        auto cmp = v.getDefiningOp<arith::CmpIOp>();
++        APInt c;
++        if (cmp && cmp.getPredicate() == arith::CmpIPredicate::sge &&
++            cmp.getLhs() == t && matchPattern(cmp.getRhs(), m_ConstantInt(&c)))
++          return c.getSExtValue();
++        return std::nullopt;
++      };
++      auto upper = [&](Value v) -> std::optional<int64_t> {
++        auto cmp = v.getDefiningOp<arith::CmpIOp>();
++        APInt c;
++        if (cmp && cmp.getPredicate() == arith::CmpIPredicate::slt &&
++            cmp.getLhs() == t && matchPattern(cmp.getRhs(), m_ConstantInt(&c)))
++          return c.getSExtValue();
++        return std::nullopt;
++      };
++      Value lo = both.getLhs(), hi = both.getRhs();
++      if (!lower(lo))
++        std::swap(lo, hi);
++      std::optional<int64_t> l = lower(lo), h = upper(hi);
++      if (!l || !h)
++        continue;
++      Value init = w.getInits()[0];
++      std::optional<int64_t> from;
++      if (auto it = known.find(init); it != known.end())
++        from = it->second;
++      else if (isProgramId(init))
++        from = 0;
++      else if (APInt c; matchPattern(init, m_ConstantInt(&c)))
++        from = c.getSExtValue(); // (one program: its id folded)
++      if (!from || *from < *l)
++        continue;
++      // (the step: a constant added to t, yielded back)
++      auto yield = cast<scf::YieldOp>(w.getAfterBody()->getTerminator());
++      auto add = yield.getOperand(0).getDefiningOp<arith::AddIOp>();
++      APInt step;
++      if (!add || add.getLhs() != w.getAfterArguments()[0] ||
++          !matchPattern(add.getRhs(), m_ConstantInt(&step)) ||
++          step.getSExtValue() <= 0)
++        continue;
++      // A for loop from t to hi by step, its body the while's; past it, t
++      // is where the while stopped: t + ceil((hi - t) / step) * step, or t
++      // when t starts at hi or past it.
++      Location loc = w.getLoc();
++      rewriter.setInsertionPoint(w);
++      Value hiV = cast<arith::CmpIOp>(hi.getDefiningOp()).getRhs();
++      Value stepV = add.getRhs();
++      auto loop = scf::ForOp::create(rewriter, loc, init, hiV, stepV);
++      Block *body = loop.getBody();
++      Block *after = w.getAfterBody();
++      rewriter.eraseOp(yield);
++      rewriter.inlineBlockBefore(after, body->getTerminator(),
++                                 {loop.getInductionVar()});
++      rewriter.setInsertionPointAfter(loop);
++      Type ty = init.getType();
++      auto cst = [&](int64_t v) {
++        return arith::ConstantOp::create(rewriter, loc,
++                                         rewriter.getIntegerAttr(ty, v));
++      };
++      Value span = arith::SubIOp::create(rewriter, loc, hiV, init);
++      Value up = arith::AddIOp::create(rewriter, loc, span,
++                                       cst(step.getSExtValue() - 1));
++      Value n = arith::DivSIOp::create(rewriter, loc, up, stepV);
++      n = arith::MaxSIOp::create(rewriter, loc, n, cst(0));
++      Value end = arith::AddIOp::create(
++          rewriter, loc, init, arith::MulIOp::create(rewriter, loc, n, stepV));
++      rewriter.replaceOp(w, end);
++      // (past this loop t is at hi or past it: the next part's lo)
++      known[end] = *h;
++    }
++  }
++
++  // Whether `v` is a program's id, or computed from one by unsigned ops
++  // that keep it at 0 or past it (a bound by the grid, the id of the
++  // program a sub-program is part of).
++  static bool isProgramId(Value v) {
++    if (v.getDefiningOp<triton::GetProgramIdOp>())
++      return true;
++    if (auto m = v.getDefiningOp<arith::MinUIOp>())
++      return isProgramId(m.getLhs()) || isProgramId(m.getRhs());
++    if (auto d = v.getDefiningOp<arith::DivUIOp>())
++      return isProgramId(d.getLhs());
++    return false;
 +  }
 +};
 +
@@ -1610,6 +2158,249 @@ index 0000000..4936e87
 +    %0 = tt.addptr %arg0, %arg1 : !tt.ptr<f32>, i32
 +    // expected-error @+1 {{unexpected op in ptr sequence}}
 +    tt.call @helper(%0) : (!tt.ptr<f32>) -> ()
++    tt.return
++  }
++}
+diff --git a/test/Transform/SpecializeLaunch/compute_carried_offsets.mlir b/test/Transform/SpecializeLaunch/compute_carried_offsets.mlir
+new file mode 100644
+index 0000000..1fb74bd
+--- /dev/null
++++ b/test/Transform/SpecializeLaunch/compute_carried_offsets.mlir
+@@ -0,0 +1,105 @@
++// RUN: triton-shared-opt --split-input-file --triton-compute-carried-counts %s | FileCheck %s
++
++// A K loop stepping its blocks' pointers each iteration, A's by a constant
++// and B's by a value it computes from a row stride (tutorial 08's
++// `a_ptrs += BLOCK_SIZE_K`, `b_ptrs += BLOCK_SIZE_K * ldb`): the pointers are
++// computed from the iteration instead, B's step moved before the loop, and
++// the loop carries only the accumulator.
++
++// CHECK-LABEL: tt.func public @k_loop
++// CHECK: %[[LDB:.*]] = arith.muli %arg2, %c32_i32
++// CHECK: %[[BSTEP:.*]] = tt.splat %[[LDB]] : i32 -> tensor<32x64xi32>
++// CHECK: scf.for %[[K:.*]] = %c0_i32 to %{{.*}} step %c1_i32 iter_args(%[[PA:[^ ]*]] = %{{.*}}, %[[PB:[^ ]*]] = %{{.*}}, %{{.*}} = %{{.*}})
++// CHECK: %[[N:.*]] = arith.divsi
++// CHECK: %[[NA:.*]] = tt.splat %[[N]] : i32 -> tensor<64x32xi32>
++// CHECK: %[[OA:.*]] = arith.muli %{{.*}}, %[[NA]] : tensor<64x32xi32>
++// CHECK: %[[A:.*]] = tt.addptr %{{.*}}, %[[OA]]
++// CHECK: %[[NB:.*]] = tt.splat %[[N]] : i32 -> tensor<32x64xi32>
++// CHECK: %[[OB:.*]] = arith.muli %[[BSTEP]], %[[NB]] : tensor<32x64xi32>
++// CHECK: %[[B:.*]] = tt.addptr %{{.*}}, %[[OB]]
++// CHECK: tt.load %[[A]]
++// CHECK: tt.load %[[B]]
++// CHECK: scf.yield %[[PA]], %[[PB]], %{{.*}}
++module {
++  tt.func public @k_loop(%a: !tt.ptr<f16>, %b: !tt.ptr<f16>, %ldb: i32, %n: i32, %c: !tt.ptr<f32>) {
++    %c0_i32 = arith.constant 0 : i32
++    %c1_i32 = arith.constant 1 : i32
++    %c32_i32 = arith.constant 32 : i32
++    %stepA = arith.constant dense<32> : tensor<64x32xi32>
++    %zero = arith.constant dense<0.000000e+00> : tensor<64x64xf32>
++    %pa = tt.splat %a : !tt.ptr<f16> -> tensor<64x32x!tt.ptr<f16>>
++    %pb = tt.splat %b : !tt.ptr<f16> -> tensor<32x64x!tt.ptr<f16>>
++    %r:3 = scf.for %k = %c0_i32 to %n step %c1_i32 iter_args(%xa = %pa, %xb = %pb, %acc = %zero) -> (tensor<64x32x!tt.ptr<f16>>, tensor<32x64x!tt.ptr<f16>>, tensor<64x64xf32>) : i32 {
++      %va = tt.load %xa : tensor<64x32x!tt.ptr<f16>>
++      %vb = tt.load %xb : tensor<32x64x!tt.ptr<f16>>
++      %d = tt.dot %va, %vb, %acc : tensor<64x32xf16> * tensor<32x64xf16> -> tensor<64x64xf32>
++      %na = tt.addptr %xa, %stepA : tensor<64x32x!tt.ptr<f16>>, tensor<64x32xi32>
++      %s = arith.muli %ldb, %c32_i32 : i32
++      %ss = tt.splat %s : i32 -> tensor<32x64xi32>
++      %nb = tt.addptr %xb, %ss : tensor<32x64x!tt.ptr<f16>>, tensor<32x64xi32>
++      scf.yield %na, %nb, %d : tensor<64x32x!tt.ptr<f16>>, tensor<32x64x!tt.ptr<f16>>, tensor<64x64xf32>
++    }
++    %pc = tt.splat %c : !tt.ptr<f32> -> tensor<64x64x!tt.ptr<f32>>
++    tt.store %pc, %r#2 : tensor<64x64x!tt.ptr<f32>>
++    tt.return
++  }
++}
++
++// -----
++
++// The pointers used after the loop: left carried.
++
++// CHECK-LABEL: tt.func public @used_after
++// CHECK: scf.for {{.*}} -> (tensor<64x32x!tt.ptr<f16>>, tensor<64x32xf16>)
++// CHECK: tt.addptr %arg
++module {
++  tt.func public @used_after(%a: !tt.ptr<f16>, %n: i32, %c: !tt.ptr<f16>) {
++    %c0_i32 = arith.constant 0 : i32
++    %c1_i32 = arith.constant 1 : i32
++    %stepA = arith.constant dense<32> : tensor<64x32xi32>
++    %zero = arith.constant dense<0.000000e+00> : tensor<64x32xf16>
++    %pa = tt.splat %a : !tt.ptr<f16> -> tensor<64x32x!tt.ptr<f16>>
++    %r:2 = scf.for %k = %c0_i32 to %n step %c1_i32 iter_args(%xa = %pa, %acc = %zero) -> (tensor<64x32x!tt.ptr<f16>>, tensor<64x32xf16>) : i32 {
++      %va = tt.load %xa : tensor<64x32x!tt.ptr<f16>>
++      %s = arith.addf %acc, %va : tensor<64x32xf16>
++      %na = tt.addptr %xa, %stepA : tensor<64x32x!tt.ptr<f16>>, tensor<64x32xi32>
++      scf.yield %na, %s : tensor<64x32x!tt.ptr<f16>>, tensor<64x32xf16>
++    }
++    tt.store %r#0, %r#1 : tensor<64x32x!tt.ptr<f16>>
++    tt.return
++  }
++}
++
++// -----
++
++// The step divides by an argument: moved before the loop, the division would
++// run also when the loop has no trip, where the argument may be zero. The
++// pointers stay carried.
++
++// CHECK-LABEL: tt.func public @step_divides
++// CHECK-NOT: arith.divsi
++// CHECK: scf.for %{{.*}} iter_args(%[[P:[^ ]*]] = %{{.*}}, %{{.*}} = %{{.*}}) -> (tensor<64x32x!tt.ptr<f16>>, tensor<64x32xf16>)
++// CHECK: tt.load %[[P]]
++// CHECK: arith.divsi %c64_i32, %arg2
++// CHECK: %[[N:.*]] = tt.addptr %[[P]]
++// CHECK: scf.yield %[[N]]
++module {
++  tt.func public @step_divides(%a: !tt.ptr<f16>, %n: i32, %d: i32, %c: !tt.ptr<f16>) {
++    %c0_i32 = arith.constant 0 : i32
++    %c1_i32 = arith.constant 1 : i32
++    %c64_i32 = arith.constant 64 : i32
++    %zero = arith.constant dense<0.000000e+00> : tensor<64x32xf16>
++    %pa = tt.splat %a : !tt.ptr<f16> -> tensor<64x32x!tt.ptr<f16>>
++    %r:2 = scf.for %k = %c0_i32 to %n step %c1_i32 iter_args(%xa = %pa, %acc = %zero) -> (tensor<64x32x!tt.ptr<f16>>, tensor<64x32xf16>) : i32 {
++      %va = tt.load %xa : tensor<64x32x!tt.ptr<f16>>
++      %s = arith.addf %acc, %va : tensor<64x32xf16>
++      %q = arith.divsi %c64_i32, %d : i32
++      %qs = tt.splat %q : i32 -> tensor<64x32xi32>
++      %na = tt.addptr %xa, %qs : tensor<64x32x!tt.ptr<f16>>, tensor<64x32xi32>
++      scf.yield %na, %s : tensor<64x32x!tt.ptr<f16>>, tensor<64x32xf16>
++    }
++    %pc = tt.splat %c : !tt.ptr<f16> -> tensor<64x32x!tt.ptr<f16>>
++    tt.store %pc, %r#1 : tensor<64x32x!tt.ptr<f16>>
++    tt.return
++  }
++}
+diff --git a/test/Transform/SpecializeLaunch/extern_buffers.mlir b/test/Transform/SpecializeLaunch/extern_buffers.mlir
+new file mode 100644
+index 0000000..d643ddc
+--- /dev/null
++++ b/test/Transform/SpecializeLaunch/extern_buffers.mlir
+@@ -0,0 +1,27 @@
++// RUN: triton-shared-opt --triton-extern-buffers %s | FileCheck %s
++
++// Pointers cast from two constant addresses, one of them twice: an argument
++// for each address, appended to the kernel's, which the casts' uses read;
++// npu.extern_buffers lists the addresses in the arguments' order.
++
++// CHECK: module attributes {npu.extern_buffers = [4096, 8192]}
++// CHECK: tt.func public @extern(%[[X:.*]]: !tt.ptr<f16>, %[[A:.*]]: !tt.ptr<f16>, %[[B:.*]]: !tt.ptr<f16>)
++// CHECK-NOT: tt.int_to_ptr
++// CHECK: %[[V:.*]] = tt.load %[[A]]
++// CHECK: tt.store %[[B]], %[[V]]
++// CHECK: %[[W:.*]] = tt.load %[[A]]
++// CHECK: tt.store %[[X]], %[[W]]
++module {
++  tt.func public @extern(%x: !tt.ptr<f16>) {
++    %a = arith.constant 4096 : i64
++    %b = arith.constant 8192 : i64
++    %pa = tt.int_to_ptr %a : i64 -> !tt.ptr<f16>
++    %pb = tt.int_to_ptr %b : i64 -> !tt.ptr<f16>
++    %pa2 = tt.int_to_ptr %a : i64 -> !tt.ptr<f16>
++    %v = tt.load %pa : !tt.ptr<f16>
++    tt.store %pb, %v : !tt.ptr<f16>
++    %w = tt.load %pa2 : !tt.ptr<f16>
++    tt.store %x, %w : !tt.ptr<f16>
++    tt.return
++  }
++}
+diff --git a/test/Transform/SpecializeLaunch/fold_table_loads.mlir b/test/Transform/SpecializeLaunch/fold_table_loads.mlir
+new file mode 100644
+index 0000000..cd8b411
+--- /dev/null
++++ b/test/Transform/SpecializeLaunch/fold_table_loads.mlir
+@@ -0,0 +1,93 @@
++// RUN: triton-shared-opt --split-input-file --triton-fold-table-loads="table-indices=0 table-sizes=6 table-values=3,4,0,5,6,0" --canonicalize %s | FileCheck %s
++
++// A loop over two groups reading each group's two sizes from a table
++// (argument 0, given as 3, 4, 0, 5, 6, 0): the loop is unrolled, each read
++// folded to the element, and the sum of their products, 3*4 + 5*6, is
++// stored.
++
++// CHECK-LABEL: tt.func public @groups
++// CHECK-NOT: tt.load
++// CHECK-NOT: scf.for
++// CHECK: %[[S:.*]] = arith.constant 42 : i32
++// CHECK: tt.store %arg1, %[[S]]
++module {
++  tt.func public @groups(%sizes: !tt.ptr<i32>, %out: !tt.ptr<i32>) {
++    %c0 = arith.constant 0 : i32
++    %c1 = arith.constant 1 : i32
++    %c2 = arith.constant 2 : i32
++    %c3 = arith.constant 3 : i32
++    %r = scf.for %g = %c0 to %c2 step %c1 iter_args(%acc = %c0) -> (i32) : i32 {
++      %o = arith.muli %g, %c3 : i32
++      %p = tt.addptr %sizes, %o : !tt.ptr<i32>, i32
++      %m = tt.load %p : !tt.ptr<i32>
++      %q = tt.addptr %p, %c1 : !tt.ptr<i32>, i32
++      %n = tt.load %q : !tt.ptr<i32>
++      %s = arith.muli %m, %n : i32
++      %a = arith.addi %acc, %s : i32
++      scf.yield %a : i32
++    }
++    tt.store %out, %r : !tt.ptr<i32>
++    tt.return
++  }
++}
++
++// -----
++
++// A kernel storing to its table: what it reads may be what it stored, so
++// nothing is folded.
++
++// CHECK-LABEL: tt.func public @writes_table
++// CHECK: scf.for
++// CHECK: tt.load
++module {
++  tt.func public @writes_table(%sizes: !tt.ptr<i32>, %out: !tt.ptr<i32>) {
++    %c0 = arith.constant 0 : i32
++    %c1 = arith.constant 1 : i32
++    %c2 = arith.constant 2 : i32
++    %r = scf.for %g = %c0 to %c2 step %c1 iter_args(%acc = %c0) -> (i32) : i32 {
++      %p = tt.addptr %sizes, %g : !tt.ptr<i32>, i32
++      %m = tt.load %p : !tt.ptr<i32>
++      tt.store %p, %acc : !tt.ptr<i32>
++      %a = arith.addi %acc, %m : i32
++      scf.yield %a : i32
++    }
++    tt.store %out, %r : !tt.ptr<i32>
++    tt.return
++  }
++}
++
++// -----
++
++// A block of the table stored (its pointers splat from the table's): the
++// table changes during the kernel, so nothing is folded.
++
++// CHECK-LABEL: tt.func public @writes_table_block
++// CHECK: tt.load
++module {
++  tt.func public @writes_table_block(%sizes: !tt.ptr<i32>, %out: !tt.ptr<i32>) {
++    %r = tt.make_range {end = 4 : i32, start = 0 : i32} : tensor<4xi32>
++    %b = tt.splat %sizes : !tt.ptr<i32> -> tensor<4x!tt.ptr<i32>>
++    %p = tt.addptr %b, %r : tensor<4x!tt.ptr<i32>>, tensor<4xi32>
++    tt.store %p, %r : tensor<4x!tt.ptr<i32>>
++    %m = tt.load %sizes : !tt.ptr<i32>
++    tt.store %out, %m : !tt.ptr<i32>
++    tt.return
++  }
++}
++
++// -----
++
++// A store through a pointer the table holds (the memory it points to, not
++// the table): the table's read is still folded.
++
++// CHECK-LABEL: tt.func public @stores_through_table_pointer
++// CHECK-NOT: tt.load
++// CHECK: tt.int_to_ptr %c3_i64
++module {
++  tt.func public @stores_through_table_pointer(%ptrs: !tt.ptr<i64>, %v: i32) {
++    %a = tt.load %ptrs : !tt.ptr<i64>
++    %p = tt.int_to_ptr %a : i64 -> !tt.ptr<i32>
++    tt.store %p, %v : !tt.ptr<i32>
 +    tt.return
 +  }
 +}
@@ -1823,8 +2614,153 @@ index 0000000..5cc947a
 +    tt.return
 +  }
 +}
+diff --git a/test/Transform/SpecializeLaunch/uplift_tile_whiles.mlir b/test/Transform/SpecializeLaunch/uplift_tile_whiles.mlir
+new file mode 100644
+index 0000000..d1ac72c
+--- /dev/null
++++ b/test/Transform/SpecializeLaunch/uplift_tile_whiles.mlir
+@@ -0,0 +1,139 @@
++// RUN: triton-shared-opt --split-input-file --triton-uplift-tile-whiles --canonicalize %s | FileCheck %s
++
++// A program walking the tiles of two parts, [0, 4) and then [4, 10), by 2
++// from its id (the grouped GEMM tutorial's while loops, its tables folded):
++// each while becomes a for loop. The second starts where the first stopped:
++// the program's id plus the first loop's trips, max(ceil((4 - id) / 2), 0),
++// times the step.
++
++// CHECK-LABEL: tt.func public @walk
++// CHECK: %[[PID:.*]] = tt.get_program_id x : i32
++// CHECK: scf.for %{{.*}} = %[[PID]] to %c4_i32 step %c2_i32
++// CHECK: %[[D:.*]] = arith.subi %c5_i32, %[[PID]]
++// CHECK: %[[Q:.*]] = arith.divsi %[[D]], %c2_i32
++// CHECK: %[[T:.*]] = arith.maxsi %[[Q]], %c0_i32
++// CHECK: %[[M:.*]] = arith.muli %[[T]], %c2_i32
++// CHECK: %[[E:.*]] = arith.addi %[[PID]], %[[M]]
++// CHECK: scf.for %{{.*}} = %[[E]] to %c10_i32 step %c2_i32
++// CHECK-NOT: scf.while
++module {
++  tt.func public @walk(%out: !tt.ptr<i32>) {
++    %c0 = arith.constant 0 : i32
++    %c4 = arith.constant 4 : i32
++    %c10 = arith.constant 10 : i32
++    %c2 = arith.constant 2 : i32
++    %pid = tt.get_program_id x : i32
++    %t = scf.while (%i = %pid) : (i32) -> i32 {
++      %ge = arith.cmpi sge, %i, %c0 : i32
++      %lt = arith.cmpi slt, %i, %c4 : i32
++      %ok = arith.andi %ge, %lt : i1
++      scf.condition(%ok) %i : i32
++    } do {
++    ^bb0(%i: i32):
++      %p = tt.addptr %out, %i : !tt.ptr<i32>, i32
++      tt.store %p, %i : !tt.ptr<i32>
++      %n = arith.addi %i, %c2 : i32
++      scf.yield %n : i32
++    }
++    %u = scf.while (%j = %t) : (i32) -> i32 {
++      %ge = arith.cmpi sge, %j, %c4 : i32
++      %lt = arith.cmpi slt, %j, %c10 : i32
++      %ok = arith.andi %ge, %lt : i1
++      scf.condition(%ok) %j : i32
++    } do {
++    ^bb0(%j: i32):
++      %p = tt.addptr %out, %j : !tt.ptr<i32>, i32
++      tt.store %p, %c0 : !tt.ptr<i32>
++      %n = arith.addi %j, %c2 : i32
++      scf.yield %n : i32
++    }
++    tt.return
++  }
++}
++
++// -----
++
++// A launch of one program: its id folded to 0, the walk starts there.
++
++// CHECK-LABEL: tt.func public @one_program
++// CHECK: scf.for %{{.*}} = %c0_i32 to %c4_i32 step %c1_i32
++// CHECK-NOT: scf.while
++module {
++  tt.func public @one_program(%out: !tt.ptr<i32>) {
++    %c0 = arith.constant 0 : i32
++    %c4 = arith.constant 4 : i32
++    %c1 = arith.constant 1 : i32
++    %t = scf.while (%i = %c0) : (i32) -> i32 {
++      %ge = arith.cmpi sge, %i, %c0 : i32
++      %lt = arith.cmpi slt, %i, %c4 : i32
++      %ok = arith.andi %ge, %lt : i1
++      scf.condition(%ok) %i : i32
++    } do {
++    ^bb0(%i: i32):
++      %p = tt.addptr %out, %i : !tt.ptr<i32>, i32
++      tt.store %p, %i : !tt.ptr<i32>
++      %n = arith.addi %i, %c1 : i32
++      scf.yield %n : i32
++    }
++    tt.return
++  }
++}
++
++// -----
++
++// A while loop starting from a value other than the program's id, or the
++// end of such a loop: it may start below its lower bound, so it stays.
++
++// CHECK-LABEL: tt.func public @from_argument
++// CHECK: scf.while
++module {
++  tt.func public @from_argument(%out: !tt.ptr<i32>, %start: i32) {
++    %c0 = arith.constant 0 : i32
++    %c4 = arith.constant 4 : i32
++    %c2 = arith.constant 2 : i32
++    %t = scf.while (%i = %start) : (i32) -> i32 {
++      %ge = arith.cmpi sge, %i, %c0 : i32
++      %lt = arith.cmpi slt, %i, %c4 : i32
++      %ok = arith.andi %ge, %lt : i1
++      scf.condition(%ok) %i : i32
++    } do {
++    ^bb0(%i: i32):
++      %p = tt.addptr %out, %i : !tt.ptr<i32>, i32
++      tt.store %p, %i : !tt.ptr<i32>
++      %n = arith.addi %i, %c2 : i32
++      scf.yield %n : i32
++    }
++    tt.return
++  }
++}
++
++// -----
++
++// A while loop whose condition's region also stores (once per test of the
++// condition): rewritten, those stores would go, so it stays.
++
++// CHECK-LABEL: tt.func public @stores_in_condition
++// CHECK: scf.while
++// CHECK: tt.store
++module {
++  tt.func public @stores_in_condition(%out: !tt.ptr<i32>, %log: !tt.ptr<i32>) {
++    %c0 = arith.constant 0 : i32
++    %c4 = arith.constant 4 : i32
++    %c2 = arith.constant 2 : i32
++    %pid = tt.get_program_id x : i32
++    %t = scf.while (%i = %pid) : (i32) -> i32 {
++      tt.store %log, %i : !tt.ptr<i32>
++      %ge = arith.cmpi sge, %i, %c0 : i32
++      %lt = arith.cmpi slt, %i, %c4 : i32
++      %ok = arith.andi %ge, %lt : i1
++      scf.condition(%ok) %i : i32
++    } do {
++    ^bb0(%i: i32):
++      %p = tt.addptr %out, %i : !tt.ptr<i32>, i32
++      tt.store %p, %i : !tt.ptr<i32>
++      %n = arith.addi %i, %c2 : i32
++      scf.yield %n : i32
++    }
++    tt.return
++  }
++}
 diff --git a/tools/triton-shared-opt/RegisterTritonSharedDialects.h b/tools/triton-shared-opt/RegisterTritonSharedDialects.h
-index 343cbe9..448367c 100644
+index 343cbe9..5bcc3a7 100644
 --- a/tools/triton-shared-opt/RegisterTritonSharedDialects.h
 +++ b/tools/triton-shared-opt/RegisterTritonSharedDialects.h
 @@ -27,6 +27,7 @@
@@ -1843,7 +2779,7 @@ index 343cbe9..448367c 100644
  
  #include "mlir/InitAllPasses.h"
  
-@@ -53,6 +55,12 @@ inline void registerTritonSharedDialects(mlir::DialectRegistry &registry) {
+@@ -53,6 +55,15 @@ inline void registerTritonSharedDialects(mlir::DialectRegistry &registry) {
    mlir::triton::registerTritonArithToLinalgPasses();
    mlir::triton::registerStructuredToMemrefPasses();
    mlir::triton::registerAddLLVMDebugInfoPass();
@@ -1851,6 +2787,9 @@ index 343cbe9..448367c 100644
 +  mlir::triton::registerMaskDeadClamps();
 +  mlir::triton::registerComputeCarriedCounts();
 +  mlir::triton::registerSplitBlocks();
++  mlir::triton::registerFoldTableLoads();
++  mlir::triton::registerExternBuffers();
++  mlir::triton::registerUpliftTileWhiles();
 +
 +  mlir::triton::registerIntRangeModels(registry);
  

@@ -342,6 +342,11 @@ runs:
           # windows and partial tiles. No NPU.
           python3 scripts/test_persistent_matmul.py
 
+          # Tutorial 08's grouped GEMM: a launch's tables given to the kernel,
+          # the memory they point to passed as arguments, a program's products
+          # one after another on the cores. No NPU.
+          python3 scripts/test_grouped_gemm.py
+
           # The npu3 (AIE4) target: its selection, output format and runtime,
           # and a vector add cross-compiled for it. No NPU.
           python3 scripts/test_npu3.py
