@@ -2,9 +2,11 @@
 # SPDX-License-Identifier: MIT
 """Compile the fused decode's AIE kernels with Peano.
 
-The decode links one hand-written AIE kernel, `proj_qmm.cc`; the rest of the
-decode (attention, GLU, norms, rope, and the PLE engine's PLE) is vector ops in
-the AIR program. mlir-air's Makefile builds them and this used to shell
+The decode links no hand-written AIE kernel at present: since mlir-air #2806 its
+Q4 projections are vector ops in the AIR program too (`proj_core.py`), as the
+rest of the decode is (attention, GLU, norms, rope, and the PLE engine's PLE).
+The list below is kept for an engine that links one. mlir-air's Makefile
+builds them and this used to shell
 out to it; doing the compiler invocations here instead means `FusedDecodeOp`
 needs mlir-air's *sources* rather than its build system, and everything else
 the compile needs -- Peano and the aie_api headers -- already comes from wheels
@@ -33,11 +35,11 @@ import registry  # noqa: E402
 # Optimization level is load-bearing and NOT a tuning knob: mlir-air's Makefile
 # compiles these at -O2. A wrong level is not a build error: the device hangs or
 # returns wrong tokens.
-KERNELS = ("proj_qmm",)
+KERNELS = ()
 
 #: Kernels an engine adds to those, compiled out of its OWN `kernels/` at the
 #: same level. None at present: the PLE fork's cores are air.api programs
-#: (`fused_decode_ple/ple_core.py`), and it takes `proj_qmm` from its parent.
+#: (`fused_decode_ple/ple_core.py`).
 ENGINE_KERNELS = {
     "fused_decode": (),
     "ple": (),
@@ -181,7 +183,7 @@ def kernel_dir(spec, src_dir=None):
 
     Per model, because the objects carry the model in their defines while
     keeping fixed names: one shared directory and two models would silently
-    hand each other the wrong `proj_qmm.o`. Under the model's own ENGINE
+    hand each other the wrong objects. Under the model's own ENGINE
     directory, because the same is true one level up -- the PLE fork links an
     object the shared engine has no place for.
     """
