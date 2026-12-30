@@ -24,16 +24,23 @@ other, so a buffer tracks who wrote it last:
   launched under `driver_scope("cpu")`; other host code asks with
   `Buffer.host()`.
 What each kernel writes comes from its TTIR (`arg_access`).
+
+A program may instead run ops of devices built apart -- an xclbin whose
+kernels each run some sequences, full ELFs -- as `<name>.ops.json` lists
+them under "devices" (each op naming its device and sequence): one XRT
+device holds every hw_context, so any buffer is any op's argument, and a
+device is opened the first time one of its ops runs.
 """
 
 import functools
 import json
+import time
 from pathlib import Path
 
 import numpy as np
 
 from .arg_access import written_args
-from .npu_runner import Device, sub_bo, sync_from, sync_to
+from .npu_runner import Device, ElfDevice, sub_bo, sync_from, sync_to
 
 #: Arguments Triton passes a launcher ahead of the kernel's own; the grid
 #: comes first.
@@ -43,26 +50,32 @@ _LAUNCH_PREFIX = 9
 LINE = 64
 
 
-def _add_range(ranges, lo, hi):
-    """Record bytes [lo, hi) in `ranges`, dropping the ranges it covers."""
-    if any(a <= lo and hi <= b for a, b in ranges):
-        return
-    ranges[:] = [(a, b) for a, b in ranges if not (lo <= a and b <= hi)]
-    ranges.append((lo, hi))
+def _add_ranges(ranges, spans):
+    """Record byte ranges `spans` in `ranges`, merged with the ranges they
+    overlap or touch (the same bytes as one range, so one sync), in one
+    sorted pass."""
+    out = []
+    for a, b in sorted([*ranges, *spans]):
+        if out and a <= out[-1][1]:
+            if b > out[-1][1]:
+                out[-1] = (out[-1][0], b)
+        else:
+            out.append((a, b))
+    ranges[:] = out
 
 
 class _Storage:
     """One device buffer and what is pending on it."""
 
-    def __init__(self, device, nbytes):
-        self.bo = device.bo(nbytes, 0)
+    def __init__(self, bo, nbytes):
+        self.bo = bo
         self.nbytes = nbytes
         self.size = self.bo.size()
         self.addr = np.frombuffer(self.bo.map(), np.uint8).ctypes.data
         self.subs = {}  # offset -> sub-buffer starting there
         self.host_dirty = []  # byte ranges the host wrote since the last sync
         self.dev_dirty = []  # byte ranges a device run wrote since
-        self.runs = []  # (run, writes, lo, hi) in flight on it
+        self.runs = []  # (run, writes, its spans) in flight on it
 
     def sub(self, offset):
         if offset == 0:
@@ -71,24 +84,37 @@ class _Storage:
             self.subs[offset] = sub_bo(self.bo, offset)
         return self.subs[offset]
 
-    def wait(self, lo, hi, writers_only):
-        """Wait for the runs on bytes [lo, hi) of the buffer: the ones writing
-        them, or all."""
+    def wait(self, spans, writers_only):
+        """Wait for the runs on byte ranges `spans` (sorted) of the buffer: the
+        ones writing them, or all."""
         keep = []
         for r in self.runs:
-            run, writes, a, b = r
-            if a < hi and lo < b and (writes or not writers_only):
+            run, writes, sp = r
+            if (writes or not writers_only) and _overlap(sp, spans):
                 run.wait()
             elif not run.done:
                 keep.append(r)
         self.runs = keep
 
-    def add_run(self, run, writes, lo, hi):
-        self.runs.append((run, writes, lo, hi))
+    def add_run(self, run, writes, spans):
+        self.runs.append((run, writes, spans))
         if len(self.runs) > 64:
             # a buffer the host never touches is never waited on itself;
             # its runs are done once waited for through other buffers
             self.runs = [r for r in self.runs if not r[0].done]
+
+
+def _overlap(x, y):
+    """Whether sorted, disjoint byte ranges x and y share a byte."""
+    i = j = 0
+    while i < len(x) and j < len(y):
+        if x[i][1] <= y[j][0]:
+            i += 1
+        elif y[j][1] <= x[i][0]:
+            j += 1
+        else:
+            return True
+    return False
 
 
 class Buffer:
@@ -110,12 +136,35 @@ class Buffer:
         # the lines the buffer's bytes lie on
         self.lo = offset // LINE * LINE
         self.hi = min(-(-(offset + n) // LINE) * LINE, storage.size)
+        # the lines a use of it reads or writes (a region's: fewer)
+        self.spans = [(self.lo, self.hi)]
         # what Triton specializes a pointer on
         self.dtype = self.np_dtype.name
         self._views = {}
 
     def data_ptr(self):
         return self.storage.addr + self.offset
+
+    def region(self, spans):
+        """The buffer as an argument that touches only bytes `spans` ([(start,
+        end)] from its first byte): the same pointer, but the runs a use
+        waits for, the bytes it syncs and the bytes it marks written are
+        those (as a kernel told to read or write only part of a buffer, a
+        chunk's columns or a block's rows, at the pointer to the whole)."""
+        r = Buffer(self.storage, self.offset, self.shape, self.np_dtype)
+        r.spans = []
+        _add_ranges(
+            r.spans,
+            [
+                (
+                    (self.offset + a) // LINE * LINE,
+                    min(-(-(self.offset + b) // LINE) * LINE, self.storage.size),
+                )
+                for a, b in spans
+                if b > a
+            ],
+        )
+        return r
 
     def __getitem__(self, rows):
         if not isinstance(rows, slice) or rows.step not in (None, 1):
@@ -145,6 +194,15 @@ class Buffer:
             raise ValueError(f"cannot reshape {self.shape} to {shape}")
         return Buffer(self.storage, self.offset, shape, self.np_dtype)
 
+    def ready(self):
+        """Whether every device run writing the buffer has ended, without
+        waiting for one (as a device event's query)."""
+        return all(
+            run.query()
+            for run, writes, sp in self.storage.runs
+            if writes and _overlap(sp, self.spans)
+        )
+
     def host(self, write=False):
         """The buffer as a numpy array the host can read, and write if
         `write`: waits for the device runs on it and syncs back what they
@@ -154,7 +212,7 @@ class Buffer:
             self.storage.bo.map(), self.np_dtype, self.size, self.offset
         ).reshape(self.shape)
         if write:
-            _add_range(self.storage.host_dirty, self.lo, self.hi)
+            _add_ranges(self.storage.host_dirty, self.spans)
         return a
 
 
@@ -176,18 +234,23 @@ def _np_dtype(dtype):
 
 
 def _acquire(buf, write):
-    """Make `buf` safe for the host to read (and write, if `write`)."""
+    """Make `buf` (its spans) safe for the host to read (and write, if
+    `write`): the device runs on them waited for, the parts of them the
+    device wrote synced back (the rest of a written range stays to sync)."""
     s = buf.storage
     if s.runs:
-        s.wait(buf.lo, buf.hi, writers_only=not write)
-    if s.dev_dirty:
-        keep = []
-        for lo, hi in s.dev_dirty:
-            if lo < buf.hi and buf.lo < hi:
-                sync_from(s.bo, hi - lo, lo)
-            else:
-                keep.append((lo, hi))
-        s.dev_dirty = keep
+        s.wait(buf.spans, writers_only=not write)
+    for lo, hi in buf.spans:
+        if s.dev_dirty:
+            keep = []
+            for a, b in s.dev_dirty:
+                if a < hi and lo < b:
+                    c, d = max(a, lo), min(b, hi)
+                    sync_from(s.bo, d - c, c)
+                    keep += [r for r in ((a, c), (d, b)) if r[1] > r[0]]
+                else:
+                    keep.append((a, b))
+            s.dev_dirty = keep
 
 
 class _Run:
@@ -197,26 +260,45 @@ class _Run:
         self.launch, self.done = launch, False
 
     def wait(self):
+        # polled: pyxrt's run.wait holds the GIL for the whole wait (which
+        # would stop the host's other threads) and adds latency to each dispatch
         if not self.done:
-            self.launch.wait()
+            while not self.launch.poll():
+                time.sleep(2e-5)
+            self.launch.wait()  # (ended: returns at once, and checks its state)
             self.done = True
+
+    def query(self):
+        """Whether the run has ended, without waiting."""
+        if not self.done and self.launch.poll():
+            self.launch.wait()  # (ended: returns at once, and checks its state)
+            self.done = True
+        return self.done
 
 
 class _Op:
     def __init__(self, name, sig):
         self.name = name
+        # the device and sequence it runs (a program of devices built apart)
+        self.device = sig.get("device")
+        self.seq = sig.get("seq", name)
         self.slots = sig["slots"]
         self.runtime = sig["runtime"]
         self.written = sig["written"]
         self.idle = []  # launches whose last run has been waited for
         self.busy = []  # (launch, run)
 
+    #: launches an op keeps, past which an idle one is given new run-time values
+    LAUNCHES = 32
+
     def launch(self, program, rt):
-        """A launch of this op whose last run has been waited for, else a new
-        one, which starts with the run-time values `rt`. Runs are known to be
-        done only once waited for, which the host does before it reads their
-        output, so the launches grow to as many as are in flight at once."""
-        if not self.idle and self.busy:
+        """A launch of this op whose last run has been waited for -- one that
+        last ran with the run-time values `rt` first (its instruction stream
+        as it is), else a new one with them, else any (its stream rewritten).
+        Runs are known to be done only once waited for, which the host does
+        before it reads their output, so the launches grow to as many as are
+        in flight at once (and one a set of run-time values in use)."""
+        if self.busy:
             still = []
             for la, run in self.busy:
                 if run.done:
@@ -224,9 +306,12 @@ class _Op:
                 else:
                     still.append((la, run))
             self.busy = still
-        if self.idle:
+        for i, la in enumerate(self.idle):
+            if la.rt == tuple(rt):
+                return self.idle.pop(i)
+        if self.idle and len(self.idle) + len(self.busy) >= self.LAUNCHES:
             return self.idle.pop()
-        return program.device.launch(self.name, {}, rt=rt)
+        return program.device_of(self).launch(self.seq, {}, rt=rt)
 
 
 class FusedProgram:
@@ -236,9 +321,16 @@ class FusedProgram:
     def __init__(self, build_dir, name):
         d = Path(build_dir)
         spec = json.loads((d / f"{name}.ops.json").read_text())
-        self.device = Device(
-            d / f"{name}.xclbin", spec["nargs"], txn_h=d / f"{name}.txn.h"
-        )
+        self.dir = d
+        self.devspecs = spec.get("devices")
+        self.devices = {}  # device name -> Device / ElfDevice, as opened
+        if self.devspecs is None:
+            self.device = Device(
+                d / f"{name}.xclbin", spec["nargs"], txn_h=d / f"{name}.txn.h"
+            )
+        else:
+            self.device = None
+            self.dev = _xrt_device()
         self.ops = {}  # kernel id -> [(op, its signature)]
         for op, sig in spec["ops"].items():
             self.ops.setdefault(sig["kernel"], []).append((_Op(op, sig), sig))
@@ -248,7 +340,13 @@ class FusedProgram:
     def empty(self, shape, dtype):
         shape = (shape,) if isinstance(shape, int) else tuple(shape)
         nbytes = int(np.prod(shape)) * _np_dtype(dtype).itemsize
-        return Buffer(_Storage(self.device, nbytes), 0, shape, dtype)
+        if self.device is not None:
+            bo = self.device.bo(nbytes, 0)
+        else:  # (on the shared XRT device: any hw_context's argument)
+            import pyxrt
+
+            bo = pyxrt.ext.bo(self.dev, max(nbytes, 4096))
+        return Buffer(_Storage(bo, nbytes), 0, shape, dtype)
 
     def zeros(self, shape, dtype):
         b = self.empty(shape, dtype)
@@ -256,7 +354,49 @@ class FusedProgram:
         return b
 
     def contexts(self):
-        return [self.device]
+        if self.device is not None:
+            return [self.device]
+        return list(self.devices.values())
+
+    #: hw_contexts a program of devices keeps open (the most recently used)
+    CONTEXTS = 10
+
+    def device_of(self, op):
+        """The device op `op` runs on, opened on first use; past CONTEXTS open,
+        the least recently used is closed (its runs waited for first) and
+        reopened when it is next used."""
+        if self.device is not None:
+            return self.device
+        name = op.device
+        dv = self.devices.pop(name, None)
+        if dv is None:
+            sp = self.devspecs[name]
+            if "elf" in sp:
+                dv = ElfDevice(
+                    self.dir / sp["elf"],
+                    sp["nargs"],
+                    self.dir / sp["proj"],
+                    dev=self.dev,
+                )
+            else:
+                seqs = {
+                    q: (v[0], self.dir / v[1], *v[2:]) for q, v in sp["seqs"].items()
+                }
+                dv = Device(
+                    self.dir / sp["xclbin"], sp["nargs"], dev=self.dev, seqs=seqs
+                )
+        elif dv.ctx is None:
+            dv.open()
+        self.devices[name] = dv  # most recently used last
+        open_ = [n for n, d in self.devices.items() if d.ctx is not None]
+        for n in open_[: max(len(open_) - self.CONTEXTS, 0)]:
+            for ops in self.ops.values():
+                for o, _ in ops:
+                    if o.device == n:
+                        for _, run in o.busy:
+                            run.wait()
+            self.devices[n].close()
+        return dv
 
     def __enter__(self):
         import triton
@@ -319,7 +459,7 @@ class FusedProgram:
         for buf, (_, slot, writes) in zip(bufs, slots):
             s = buf.storage
             if s.runs:
-                s.wait(buf.lo, buf.hi, writers_only=not writes)
+                s.wait(buf.spans, writers_only=not writes)
             if s.host_dirty:
                 for lo, hi in s.host_dirty:
                     sync_to(s.bo, hi - lo, lo)
@@ -334,9 +474,9 @@ class FusedProgram:
         op.busy.append((la, run))
         for buf, (_, _, writes) in zip(bufs, slots):
             s = buf.storage
-            s.add_run(run, writes, buf.lo, buf.hi)
+            s.add_run(run, writes, buf.spans)
             if writes:
-                _add_range(s.dev_dirty, buf.lo, buf.hi)
+                _add_ranges(s.dev_dirty, buf.spans)
         return run
 
 
@@ -389,6 +529,12 @@ def _driver(program):
     return d
 
 
+def _xrt_device():
+    import pyxrt
+
+    return pyxrt.device(0)
+
+
 # ---- host kernels ----------------------------------------------------------
 
 
@@ -427,6 +573,6 @@ def host_launcher(inner_cls):
             self.inner(*args)
             for b, w in bufs:
                 if w:
-                    _add_range(b.storage.host_dirty, b.lo, b.hi)
+                    _add_ranges(b.storage.host_dirty, b.spans)
 
     return _HostLauncher

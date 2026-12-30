@@ -98,16 +98,7 @@ class FusedDevice:
             `written` names the pointers it writes."""
         self.ops.append((name, None, air_text))
         if call:
-            kernel, args, constexprs, written = call
-            values = dict(zip((p.name for p in kernel.params), args))
-            plain = [p.name for p in kernel.params if not p.is_constexpr]
-            ints = [
-                n for n in plain if n in values and not hasattr(values[n], "data_ptr")
-            ]
-            self.signatures[name] = _signature(
-                kernel, (1, 1, 1), args, constexprs, 0, ints, [True] * len(plain),
-                sorted(written),
-            )  # fmt: skip
+            self.signatures[name] = call_signature(*call)
 
     def _taken(self):
         """Columns the prebuilt ops' herds occupy."""
@@ -351,6 +342,72 @@ def dtype_name(dtype):
 def canonical(v):
     """A bound argument as it is recorded and matched: JSON's types."""
     return v if isinstance(v, (bool, int, float, str)) else str(v)
+
+
+class ProgramSpec:
+    """The ops of devices built apart -- an xclbin's kernels (each running some
+    sequences, as aircc appends kernels with --xclbin-input), full ELFs -- as
+    a `FusedProgram` runs them: `save` writes `<name>.ops.json` with the
+    devices and, per op, its device, sequence and call (`call_signature`).
+    Paths are kept relative to the directory saved to."""
+
+    def __init__(self):
+        self.devices, self.ops = {}, {}
+
+    def xclbin(self, name, path, nargs, seqs):
+        """Device `name`: xclbin `path` with `nargs` buffer arguments; `seqs`
+        {sequence: (kernel name, TXN builder header, its function)}."""
+        self.devices[name] = dict(
+            xclbin=str(path), nargs=nargs, seqs={q: list(v) for q, v in seqs.items()}
+        )
+
+    def elf(self, name, path, proj, nargs):
+        """Device `name`: full ELF `path`, `proj` the directory aircc built it
+        in (its params.txt and air_project/host)."""
+        self.devices[name] = dict(elf=str(path), proj=str(proj), nargs=nargs)
+
+    def op(self, name, device, seq, call):
+        """Op `name`: sequence `seq` of `device`, run by `call` ((kernel, args,
+        constexprs, written), as `call_signature` takes it)."""
+        self.ops[name] = dict(call_signature(*call), device=device, seq=seq)
+
+    def save(self, out_dir, name):
+        out = os.path.abspath(out_dir)
+
+        def rel(p):
+            return os.path.relpath(os.path.abspath(p), out)
+
+        devices = {}
+        for n, d in self.devices.items():
+            d = dict(d)
+            for k in ("xclbin", "elf", "proj"):
+                if k in d:
+                    d[k] = rel(d[k])
+            if "seqs" in d:
+                d["seqs"] = {q: [v[0], rel(v[1]), *v[2:]] for q, v in d["seqs"].items()}
+            devices[n] = d
+        with open(os.path.join(out, f"{name}.ops.json"), "w") as f:
+            json.dump(dict(devices=devices, ops=self.ops), f, indent=1)
+
+
+def call_signature(kernel, args, constexprs, written):
+    """How a call of `kernel` on a grid of one, with `args` (its parameters in
+    order) and `constexprs`, reaches an op built elsewhere from it (a
+    superkernel's): its pointers are the op's buffers in order, its ints the
+    op's run-time arguments, and `written` names the pointers it writes."""
+    values = dict(zip((p.name for p in kernel.params), args))
+    plain = [p.name for p in kernel.params if not p.is_constexpr]
+    ints = [n for n in plain if n in values and not hasattr(values[n], "data_ptr")]
+    return _signature(
+        kernel,
+        (1, 1, 1),
+        args,
+        constexprs,
+        0,
+        ints,
+        [True] * len(plain),
+        sorted(written),
+    )
 
 
 def _signature(kernel, grid, args, constexprs, slot, runtime, kept, written):

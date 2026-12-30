@@ -9,6 +9,9 @@ waits only for runs on the bytes it touches.
 The device holds one vector add as two ops, told apart by an int bound into
 each (`tag`), which the kernel does not read, so both share one body. Needs
 an npu2.
+
+The same xclbin, listed as a device built apart (`ProgramSpec`), runs the
+same calls: a program of devices.
 """
 
 import os
@@ -23,7 +26,7 @@ from ml_dtypes import bfloat16
 from triton.backends.amd_triton_npu import fused_program as FP
 from triton.backends.amd_triton_npu.config import config_context
 from triton.backends.amd_triton_npu.driver_scope import driver_scope
-from triton.backends.amd_triton_npu.fused_device import FusedDevice
+from triton.backends.amd_triton_npu.fused_device import FusedDevice, ProgramSpec
 from triton.backends.amd_triton_npu.fused_program import FusedProgram
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -73,6 +76,34 @@ def filled(prog, n, rng):
 
 def ref(a, b):
     return (a.host().astype(np.float32) + b.host().astype(np.float32)).astype(bfloat16)
+
+
+def devices(d, rng):
+    """The device as one built apart: its xclbin's sequences listed in a
+    `ProgramSpec` (an op each, on kernel MLIR_AIE, its call as the device's
+    own: `tag` bound, not a run-time argument), opened on first use."""
+    import json
+
+    built = json.load(open(os.path.join(d, "dev.ops.json")))
+    spec = ProgramSpec()
+    seqs = {f"add_{t}": ("MLIR_AIE", os.path.join(d, "dev.txn.h")) for t in TAGS}
+    spec.xclbin("x", os.path.join(d, "dev.xclbin"), built["nargs"], seqs)
+    for t in TAGS:
+        name = f"add_{t}"
+        spec.ops[name] = dict(built["ops"][name], device="x", seq=name)
+    spec.save(d, "apart")
+    prog = FusedProgram(d, "apart")
+    check(not prog.contexts(), "a program of devices opens none until an op runs")
+    a, b = filled(prog, N, rng), filled(prog, N, rng)
+    outs = {t: prog.empty(N, bfloat16) for t in TAGS}
+    with prog:
+        for t in TAGS:
+            vecadd[(1,)](a, b, outs[t], t, N)
+    check(len(prog.contexts()) == 1, "both ops run on the one device, opened once")
+    check(
+        all(np.array_equal(o.host(), ref(a, b)) for o in outs.values()),
+        "a program of devices: each op's output is right",
+    )
 
 
 def main():
@@ -205,6 +236,44 @@ def main():
             "the run's output and the host's write next to it both stand",
         )
 
+        # a region: the same pointer, but a use touches only its bytes
+        out = prog.empty((2, n), bfloat16)
+        out.host(write=True)[...] = 0
+        waited.clear()
+        FP._Run.wait = spy
+        try:
+            with prog:
+                vecadd[(1,)](a, b, out.region([(0, 2 * n)]), 1, n)
+            check(
+                out.storage.dev_dirty == [(0, 2 * n)],
+                "a run on a region marks only the region written",
+            )
+            out[1:2].host(write=True)[...] = 1
+            check(not waited, "bytes outside a region a run writes do not wait for it")
+            got = out.host()
+            check(len(waited) == 1, "bytes in the region wait for the run")
+        finally:
+            FP._Run.wait = real
+        check(
+            np.array_equal(got[0], ref(a, b)) and np.all(got[1] == 1),
+            "the region holds the run's output; the rest the host's",
+        )
+
+        # ready: whether the runs writing a buffer ended, never waiting
+        with prog:
+            vecadd[(1,)](a, b, c, 1, n)
+        waited.clear()
+        FP._Run.wait = spy
+        try:
+            while not c.ready():
+                pass
+            check(not waited, "ready does not wait for a run")
+        finally:
+            FP._Run.wait = real
+        check(
+            np.array_equal(c.host(), ref(a, b)), "a buffer ready holds the run's output"
+        )
+
         # host writes over the same bytes are synced once
         a.host(write=True)
         a.host(write=True)
@@ -225,6 +294,8 @@ def main():
             triton.runtime.driver._active is before,
             "the outer scope restores what was active",
         )
+
+        devices(d, rng)
 
     if failures:
         print(f"FAIL: {len(failures)} check(s)")
