@@ -440,6 +440,10 @@ runs:
               # launcher must agree on. No NPU, no weights.
               ( cd examples/llm_q4nx && python3 test_fp_superkernel_prefill.py ) || q_fail=1
 
+              # Muse Glimmer's prefill host steps (muse_superkernel/host.py)
+              # against PyTorch (pytest). No NPU, no weights.
+              ( cd examples/llm_q4nx && python3 test_muse_superkernel_host.py ) || q_fail=1
+
               # Every prefill/decode placement of each model; see the script for
               # which models and cases each scope runs.
               python3 scripts/run_llm_gates.py --scope "$SCOPE" || q_fail=1

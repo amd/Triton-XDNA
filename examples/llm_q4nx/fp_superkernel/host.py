@@ -115,7 +115,9 @@ def _bfp(b):
     x = (b << 16).to(tl.float32, bitcast=True)
     m = _rint(x * sc)
     up = tl.reduce(tl.abs(m), 0, _gt_max) > 127.0
-    m = tl.where(up[None, :], _rint(x * sc * 0.5), m)
+    # (rare: as hostops.c, the groups are rounded again only when one went up)
+    if tl.max(up.to(tl.int32), 0) > 0:
+        m = tl.where(up[None, :], _rint(x * sc * 0.5), m)
     live = emax >= 8
     e = tl.where(live, emax + up.to(tl.int32), 0)
     m = tl.where(live[None, :], m.to(tl.int32), 0)
@@ -134,7 +136,10 @@ def _store_bfp(D, off, b, mask):
     back."""
     e, m = _bfp(b)
     c = tl.arange(0, 8)[:, None]
-    m8 = tl.sum((m & 0xFF).to(tl.int64) << (8 * c).to(tl.int64), 0)
+    # the 8 mantissa bytes as one int64: two int32 words of 4 bytes each
+    lo = tl.sum(tl.where(c < 4, (m & 0xFF) << (8 * (c % 4)), 0), 0)
+    hi = tl.sum(tl.where(c >= 4, (m & 0xFF) << (8 * (c % 4)), 0), 0)
+    m8 = lo.to(tl.uint32).to(tl.int64) | (hi.to(tl.int64) << 32)
     if mask is None:
         tl.store(D + off, (e & 0xFF).to(tl.uint8))
         tl.store((D + off + 1).to(tl.pointer_type(tl.int64)), m8)
