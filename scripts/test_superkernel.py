@@ -45,6 +45,14 @@ on the NPU and compares with numpy:
              streams through the cores' memtiles, rows gathered back
              through them as packets whose header picks one of three
              consumers
+  extern     two segment instances (air.segment, air.segment_id), a core
+             each with an L1 buffer of its own (per_core), calling a
+             function of an object a generator compiles (air.extern) on
+             each half of it, at the instance's own values
+  front end  (IR only) a core's buffers allocated in a loop, a
+             two-dimensional buffer, helpers inlined into a core, jit
+             function names, the generated objects' cache, and the errors
+             of air.segment / segment_id / alloc / extern / call misuse
 
 Also checks the errors reading a superkernel reports. Needs an npu2 device
 for the runs; with no NPU only the IR checks run.
@@ -856,6 +864,223 @@ def call_core(k1):
     air.ChannelPut("outO", o, sizes=[128])
 
 
+# ---- air.extern, air.segment / air.segment_id, per-core buffers ----
+
+
+def _gen_add_k(out_dir):
+    """add_k.o: x[0:32] += k, C compiled by Peano for the core (an object an
+    air.objects generator writes)."""
+    import subprocess
+
+    from triton.backends.amd_triton_npu.driver import find_peano_root
+
+    src = os.path.join(out_dir, "add_k.c")
+    with open(src, "w") as f:
+        f.write(
+            "void add_k(float *x, int k) {\n"
+            "  for (int i = 0; i < 32; i++) x[i] += (float)k;\n}\n"
+        )
+    obj = os.path.join(out_dir, "add_k.o")
+    subprocess.run(
+        [
+            os.path.join(find_peano_root(), "bin", "clang"),
+            "--target=aie2p-none-unknown-elf",
+            "-O2",
+            "-c",
+            src,
+            "-o",
+            obj,
+        ],
+        check=True,
+    )
+    return obj
+
+
+ADD_K = tl.constexpr(
+    air.extern(
+        "add_k",
+        air.objects("add_k", _gen_add_k),
+        [air.buffer(32, tl.float32), tl.int32],
+        no_lock_acquires=True,
+    )
+)
+
+
+@triton.jit
+def ext_core(sx, a, b, k):
+    """Instance sx's core: 32 floats into each of its own two buffers,
+    add_k on each (k + sx, then k + sx + 1), sent back. (k a constexpr: a
+    herd in an iteration space takes no run-time int.)"""
+    air.ChannelGet("exL1", a, indices=[sx], sizes=[32])
+    air.ChannelGet("exL1", b, indices=[sx], sizes=[32])
+    air.call(ADD_K, a, k + sx)
+    air.call(ADD_K, b, k + sx + 1)
+    air.ChannelPut("exL2", a, indices=[sx], sizes=[32])
+    air.ChannelPut("exL2", b, indices=[sx], sizes=[32])
+
+
+@triton.jit
+def ext_sk(X, Y, S: tl.constexpr, K: tl.constexpr):
+    # a flash-attention-style data path: the host and an instance's segment
+    # code through its memtile, the segment code and its core
+    air.segment([2])
+    air.Channel("exIn", size=[2])
+    air.Channel("exL1", size=[2])
+    air.Channel("exL2", size=[2])
+    air.Channel("exOut", size=[2])
+    for wave in range(1):
+        for u in tl.static_range(2):
+            air.ChannelPut("exIn", X, indices=[u], offsets=[u * 64], sizes=[64])
+        sx = air.segment_id(0)
+        # (the memtile's buffers in and out apart, as the attention's q and o)
+        t_in = air.alloc([64], tl.float32, memory_space=air.L2)
+        t_out = air.alloc([64], tl.float32, memory_space=air.L2)
+        a = air.alloc([32], tl.float32, memory_space=air.L1, per_core=True)
+        b = air.alloc([32], tl.float32, memory_space=air.L1, per_core=True)
+        air.ChannelGet("exIn", t_in, indices=[sx], offsets=[0], sizes=[64])
+        for h in tl.static_range(2):
+            air.ChannelPut("exL1", t_in, indices=[sx], offsets=[h * 32], sizes=[32])
+        air.herd(ext_core, (sx, a, b, K), 1, S, name="ext")
+        for h in tl.static_range(2):
+            air.ChannelGet("exL2", t_out, indices=[sx], offsets=[h * 32], sizes=[32])
+        air.ChannelPut("exOut", t_out, indices=[sx], offsets=[0], sizes=[64])
+        for u in tl.static_range(2):
+            air.ChannelGet("exOut", Y, indices=[u], offsets=[u * 64], sizes=[64])
+
+
+@triton.jit
+def ext_rt_core(sx, k):
+    a = air.alloc([32], tl.float32, memory_space=air.L1)
+    air.ChannelGet("exL1", a, indices=[sx], sizes=[32])
+    air.call(ADD_K, a, k + sx)
+    air.ChannelPut("exL2", a, indices=[sx], sizes=[32])
+
+
+@triton.jit(do_not_specialize=["k"])
+def ext_rt(X, Y, k, S: tl.constexpr):
+    air.segment([2])
+    air.Channel("exIn", size=[2])
+    air.Channel("exL1", size=[2])
+    air.Channel("exL2", size=[2])
+    air.Channel("exOut", size=[2])
+    for wave in range(1):
+        for u in tl.static_range(2):
+            air.ChannelPut("exIn", X, indices=[u], offsets=[u * 32], sizes=[32])
+        sx = air.segment_id(0)
+        t_in = air.alloc([32], tl.float32, memory_space=air.L2)
+        t_out = air.alloc([32], tl.float32, memory_space=air.L2)
+        air.ChannelGet("exIn", t_in, indices=[sx], offsets=[0], sizes=[32])
+        air.ChannelPut("exL1", t_in, indices=[sx], offsets=[0], sizes=[32])
+        air.herd(ext_rt_core, (sx, k), 1, S, name="ext_rt")
+        air.ChannelGet("exL2", t_out, indices=[sx], offsets=[0], sizes=[32])
+        air.ChannelPut("exOut", t_out, indices=[sx], offsets=[0], sizes=[32])
+        for u in tl.static_range(2):
+            air.ChannelGet("exOut", Y, indices=[u], offsets=[u * 32], sizes=[32])
+
+
+@triton.jit
+def ext_off_core(k):
+    buf = air.alloc([64], tl.float32, memory_space=air.L1)
+    air.ChannelGet("exIn", buf, sizes=[64])
+    air.call(ADD_K, buf + 32, k)
+    air.ChannelPut("exOut", buf, sizes=[64])
+
+
+@triton.jit(do_not_specialize=["k"])
+def ext_off(X, Y, k, S: tl.constexpr):
+    air.Channel("exIn")
+    air.Channel("exOut")
+    for wave in range(1):
+        air.ChannelPut("exIn", X, offsets=[0], sizes=[64])
+        air.herd(ext_off_core, (k,), 1, S, name="ext_off")
+        air.ChannelGet("exOut", Y, offsets=[0], sizes=[64])
+
+
+@triton.jit
+def ext_dtype_core(k):
+    buf = air.alloc([32], tl.int32, memory_space=air.L1)
+    air.ChannelGet("exIn", buf, sizes=[32])
+    air.call(ADD_K, buf, k)
+    air.ChannelPut("exOut", buf, sizes=[32])
+
+
+@triton.jit(do_not_specialize=["k"])
+def ext_dtype(X, Y, k, S: tl.constexpr):
+    air.Channel("exIn")
+    air.Channel("exOut")
+    for wave in range(1):
+        air.ChannelPut("exIn", X, offsets=[0], sizes=[32])
+        air.herd(ext_dtype_core, (k,), 1, S, name="ext_dtype")
+        air.ChannelGet("exOut", Y, offsets=[0], sizes=[32])
+
+
+@triton.jit
+def _get_32(dst):
+    air.ChannelGet("laIn", dst, sizes=[32])
+
+
+@triton.jit
+def loop_alloc_core(n):
+    """A buffer per iteration of a loop, added into one that outlives it; a
+    two-dimensional buffer; channel gets in an inlined helper."""
+    offs = tl.arange(0, 32)
+    acc = air.alloc([32], tl.float32, memory_space=air.L1)
+    _get_32(acc)
+    for kk in range(n):
+        t = air.alloc([32], tl.float32, memory_space=air.L1)
+        _get_32(t)
+        tl.store(acc + offs, tl.load(acc + offs) + tl.load(t + offs))
+    m = air.alloc([2, 16], tl.float32, memory_space=air.L1)
+    air.ChannelGet("laIn", m, sizes=[2, 16])
+    tl.store(acc + offs, tl.load(acc + offs) + tl.load(m + offs))
+    air.ChannelPut("laOut", acc, sizes=[32])
+
+
+@triton.jit(do_not_specialize=["n"])
+def loop_alloc(X, Y, n, S: tl.constexpr):
+    air.Channel("laIn")
+    air.Channel("laOut")
+    for wave in range(1):
+        for i in range(n + 2):
+            air.ChannelPut("laIn", X, offsets=[i * 32], sizes=[32])
+        air.herd(loop_alloc_core, (n,), 1, S, name="loop_alloc")
+        air.ChannelGet("laOut", Y, offsets=[0], sizes=[32])
+
+
+@triton.jit
+def guard_core(X, CASE: tl.constexpr):
+    buf = air.alloc([32], tl.float32, memory_space=air.L1)
+    air.ChannelGet("gIn", buf, sizes=[32])
+    if CASE == "call_args":
+        air.call(ADD_K, buf)
+    if CASE == "segment_in_herd":
+        air.segment([2])
+    air.ChannelPut("gOut", buf, sizes=[32])
+
+
+@triton.jit
+def guard_sk(X, Y, S: tl.constexpr, CASE: tl.constexpr):
+    """A superkernel that is fine but for the misuse CASE names."""
+    if CASE == "segment_twice":
+        air.segment([2])
+        air.segment([2])
+    if CASE == "segment_zero":
+        air.segment([0])
+    if CASE == "segment_id_axis":
+        air.segment([2])
+        air.segment_id(2)
+    if CASE == "per_core_l2":
+        air.alloc([32], tl.float32, memory_space=air.L2, per_core=True)
+    if CASE == "call_outside":
+        air.call(ADD_K, X, 1)
+    air.Channel("gIn")
+    air.Channel("gOut")
+    for wave in range(1):
+        air.ChannelPut("gIn", X, offsets=[0], sizes=[32])
+        air.herd(guard_core, (X, CASE), 1, S, name="guard")
+        air.ChannelGet("gOut", Y, offsets=[0], sizes=[32])
+
+
 @triton.jit(do_not_specialize=["k1"])
 def call_sk(X, Y, k1, S: tl.constexpr):
     air.backend(stack_size=4096)
@@ -1483,6 +1708,214 @@ def run_q4gemv(script, has_npu, proj):
     )
 
 
+def run_extern(script, has_npu, proj):
+    from triton.backends.amd_triton_npu.driver import find_peano_root
+
+    if not find_peano_root():
+        print("  (no Peano: the generator cannot compile add_k; skipped)")
+        return
+    x = torch.from_numpy(
+        np.random.default_rng(5).standard_normal(128).astype(np.float32)
+    )
+    y = torch.zeros(128, dtype=torch.float32)
+    k = 3
+    text = module_text(ext_sk, (x, y), dict(S=script, K=k), proj)
+    decl = re.search(
+        r"func\.func private @add_k\((.*?)\)( attributes \{[^\n]*\})?", text
+    )
+    check(bool(decl), "extern: add_k declared in the module")
+    attrs = (decl[2] or "") if decl else ""
+    check(
+        bool(decl) and re.search(r'link_with = "[^"]*/add_k\.o"', attrs) is not None,
+        "extern: its declaration links the generator's object",
+    )
+    check(
+        "aie.no_lock_acquires" in attrs, "extern: no_lock_acquires on the declaration"
+    )
+    check(
+        bool(decl) and decl[1].count("memref<32xf32") == 1 and decl[1].endswith("i32"),
+        "extern: a 32-float view of the core's buffer, then the int",
+    )
+    check(
+        text.count("call @add_k(") == 2,
+        "extern: called on each of the core's two buffers",
+    )
+    check(
+        bool(re.search(r"air\.segment @\S+\s+unroll\(", text)),
+        "extern: the segment an unrolled space of two instances",
+    )
+    launch = text[text.index("air.launch") :]
+    seg = launch[launch.index("air.segment") : launch.index("air.herd @ext")]
+    check(
+        len(re.findall(r"memref\.alloc\(\) : memref<[^>]*xf32, 2 : i32>", seg)) == 2,
+        "extern: the per-core buffers allocated by the segment, one block for its cores",
+    )
+    try:
+        module_text(ext_rt, (x, y, k), dict(S=script), proj + "_rt")
+        check(False, "a run-time int to a herd of a segment space: no error")
+    except ValueError as e:
+        check(
+            "no run-time int" in str(e),
+            f"a run-time int to a herd of a segment space: {e}",
+        )
+    try:
+        module_text(ext_off, (x, y, k), dict(S=script), proj + "_off")
+        check(False, "extern at an offset: no error")
+    except Exception as e:  # raised as Triton compiles the superkernel
+        check(
+            "whole" in str(e), f"extern at an offset: {str(e).splitlines()[-1][:120]}"
+        )
+    try:
+        module_text(ext_dtype, (x, y, k), dict(S=script), proj + "_dtype")
+        check(False, "extern on a buffer of another type: no error")
+    except Exception as e:  # raised as Triton compiles the superkernel
+        msg = error_text(e)
+        check(
+            "the function takes fp32" in msg,
+            "extern on a buffer of another type: "
+            + next((ln for ln in msg.splitlines() if "takes" in ln), "no such error"),
+        )
+    if not has_npu:
+        return
+    from triton.backends.amd_triton_npu.driver_scope import driver_scope
+
+    with driver_scope("npu"):
+        ext_sk[(1,)](x, y, S=script, K=k)
+    a = x.numpy().reshape(2, 2, 32)  # (instance, buffer, value)
+    want = a + (k + np.arange(2)[:, None, None] + np.arange(2)[None, :, None]).astype(
+        np.float32
+    )
+    check(
+        bool(np.allclose(y.numpy().reshape(2, 2, 32), want, rtol=1e-6, atol=1e-6)),
+        "extern: NPU result (each instance's own values, each half its own call)",
+    )
+
+
+def error_text(e):
+    """An error's message and the messages it was raised from (Triton wraps the
+    errors a kernel's tracing raises in its own)."""
+    out = []
+    while e is not None:
+        out.append(str(e))
+        e = e.__cause__ or e.__context__
+    return "\n".join(out)
+
+
+def run_frontend(script, proj):
+    """IR checks (no NPU, no Peano) of the superkernel front end: buffers
+    allocated in a loop, two-dimensional buffers, inlined helpers, the names
+    of jit functions, the object cache, and the errors misuse reports."""
+    from triton.backends.amd_triton_npu.superkernel_jit import _kernel_name
+
+    x = torch.zeros(256, dtype=torch.float32)
+    y = torch.zeros(32, dtype=torch.float32)
+    text = module_text(loop_alloc, (x, y, 3), dict(S=script), proj + "_loop")
+
+    def region(lines, at):
+        """The lines of the op at line `at`'s region: those indented past it."""
+        depth = len(lines[at]) - len(lines[at].lstrip())
+        out = []
+        for ln in lines[at + 1 :]:
+            if len(ln) - len(ln.lstrip()) <= depth:
+                break
+            out.append(ln)
+        return out
+
+    lines = text.splitlines()
+    herd_lines = region(
+        lines, next(i for i, ln in enumerate(lines) if "air.herd @loop_alloc" in ln)
+    )
+    herd = "\n".join(herd_lines)
+    at = next(i for i, ln in enumerate(herd_lines) if "scf.for" in ln)
+    body = "\n".join(region(herd_lines, at))
+    t = re.search(r"(%\S+) = memref\.alloc\(\) \{air\.local", body)
+    check(
+        bool(t) and f"memref.dealloc {t[1]} " in body,
+        "loop alloc: a buffer allocated in a loop is allocated and freed in its body",
+    )
+    check(
+        "memref<2x16xf32, 2 : i32>" in herd,
+        "loop alloc: a two-dimensional L1 buffer keeps its shape",
+    )
+    check(
+        herd.count("air.channel.get") == 3,
+        "loop alloc: the helper's channel gets inlined into the core (twice), "
+        "with the core's own",
+    )
+
+    check(
+        _kernel_name("__main__.core__i32_1.5") == "core",
+        "names: __main__ and a float constexpr",
+    )
+    check(_kernel_name("pkg.mod.f__i32") == "f", "names: a qualified name")
+    check(_kernel_name("f") == "f", "names: no specialization")
+
+    import tempfile
+
+    runs = []
+
+    def gen(out_dir):
+        runs.append(out_dir)
+        path = os.path.join(out_dir, "x.o")
+        with open(path, "wb") as f:
+            f.write(b"x")
+        return path
+
+    def no_file(out_dir):
+        return os.path.join(out_dir, "missing.o")
+
+    old = os.environ.get("TRITON_CACHE_DIR")
+    with tempfile.TemporaryDirectory() as d:
+        os.environ["TRITON_CACHE_DIR"] = d
+        try:
+            p1 = air.objects("x", gen, key=(1,)).path()
+            p2 = air.objects("x", gen, key=(1,)).path()
+            check(
+                len(runs) == 1 and p1 == p2 and p1.read_bytes() == b"x",
+                "objects: generated once for a key, then taken from the cache",
+            )
+            p3 = air.objects("x", gen, key=(2,)).path()
+            check(len(runs) == 2 and p3 != p1, "objects: another key generates anew")
+            try:
+                air.objects("y", no_file).path()
+                check(False, "objects: a generator that writes no file: no error")
+            except RuntimeError as e:
+                check("not a file" in str(e), f"objects: no file: {e}")
+        finally:
+            if old is None:
+                del os.environ["TRITON_CACHE_DIR"]
+            else:
+                os.environ["TRITON_CACHE_DIR"] = old
+
+    try:
+        air.extern("f", air.objects("f", gen), [tl.float32])
+        check(False, "extern: a float parameter: no error")
+    except ValueError as e:
+        check("tl.int32" in str(e), f"extern: a float parameter: {e}")
+
+    def error_of(kernel, args, kwargs, tag):
+        try:
+            module_text(kernel, args, kwargs, proj + "_" + tag)
+        except Exception as e:  # (raised as Triton compiles the superkernel)
+            return error_text(e)
+        return ""
+
+    for case, want in (
+        ("segment_twice", "given twice"),
+        ("segment_zero", "positive extents"),
+        ("segment_id_axis", "axes are 0 and 1"),
+        ("per_core_l2", "per_core is an L1 buffer"),
+        ("call_outside", "only in a herd"),
+        ("call_args", "1 arguments"),
+        ("segment_in_herd", "not in a herd"),
+    ):
+        msg = error_of(guard_sk, (x, y), dict(S=script, CASE=case), case)
+        check(
+            want in msg,
+            f"error: {case}: {msg.splitlines()[-1][:100] if msg else 'none'}",
+        )
+
+
 def run_call(script, has_npu, proj):
     x = torch.from_numpy(
         np.random.default_rng(4).standard_normal(1024).astype(np.float32)
@@ -1840,6 +2273,10 @@ def main():
             run_q4gemv(vector, has_npu, os.path.join(tmp, "q4gemv"))
             print("call:", flush=True)
             run_call(vector, has_npu, os.path.join(tmp, "call"))
+            print("extern:", flush=True)
+            run_extern(direct, has_npu, os.path.join(tmp, "extern"))
+            print("front end:", flush=True)
+            run_frontend(direct, os.path.join(tmp, "frontend"))
             print("proj16:", flush=True)
             run_proj16(vector, has_npu, os.path.join(tmp, "proj16"))
             for name, (kernel, extra, kwargs, ref, n) in CASES.items():

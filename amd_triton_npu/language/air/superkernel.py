@@ -234,11 +234,65 @@ def herd_id(axis, _semantic=None, _generator=None):
 
 
 @core.builtin
+def segment(size, _semantic=None, _generator=None):
+    """The superkernel's segment as an iteration space of `size` instances
+    (AIR's `air.segment` with an unroll space; ints, of any rank up to two):
+    every instance runs the superkernel's segment code and herds, each in its
+    own columns. `segment_id` is the instance's index. Given once, in the
+    superkernel, outside the loop over the waves."""
+    size = _ints(size)
+    if not 1 <= len(size) <= 2 or not all(d > 0 for d in size):
+        raise ValueError(f"segment: a size of one or two positive extents, not {size}")
+    if _in_herd():
+        raise ValueError("segment: in the superkernel, not in a herd's kernel")
+    b = _semantic.builder
+    module = _generator.module
+    if module.has_function("air.segment"):
+        raise ValueError("segment: given twice")
+    decl = ir.builder(_generator.context).get_or_insert_function(
+        module, "air.segment", b.get_function_ty([], []), "private", None
+    )
+    module.push_back(decl)
+    decl.set_attr("air.segment_size", b.get_string_attr(",".join(map(str, size))))
+    b.call(module.get_function("air.segment"), [])
+
+
+@core.builtin
+def segment_id(axis, _semantic=None, _generator=None):
+    """The index of the segment instance running this code along `axis` of
+    the iteration space `segment` gives: in the superkernel's segment code;
+    a herd's kernel is passed it as an argument."""
+    axis = core._unwrap_if_constexpr(axis)
+    if axis not in (0, 1):
+        raise ValueError(f"segment_id: a segment's axes are 0 and 1, not {axis}")
+    if _in_herd():
+        raise ValueError("segment_id: in the superkernel; pass it to a herd's kernel")
+    b = _semantic.builder
+    module = _generator.module
+    name = f"air.segment_id.{axis}"
+    if not module.has_function(name):
+        decl = ir.builder(_generator.context).get_or_insert_function(
+            module, name, b.get_function_ty([], [b.get_int32_ty()]), "private", None
+        )
+        module.push_back(decl)
+    call = b.call(module.get_function(name), [])
+    return core.tensor(call.get_result(0), core.int32)
+
+
+@core.builtin
 def alloc(
-    shape, dtype, memory_space=L2, memtile_col=None, _semantic=None, _generator=None
+    shape,
+    dtype,
+    memory_space=L2,
+    memtile_col=None,
+    per_core=False,
+    _semantic=None,
+    _generator=None,
 ):
     """A new buffer of `shape` elements of `dtype` in `memory_space`, as a
-    pointer to its first element.
+    pointer to its first element. A buffer of the superkernel of more than
+    one dimension is that shape in AIR (as air.api's), which transfers'
+    offsets, sizes and strides may walk dimension by dimension.
 
     In the superkernel, a buffer of the segment, which only its herds and
     segment code access. An L2 buffer is in a memtile, which `memtile_col`
@@ -247,7 +301,13 @@ def alloc(
     neighbours.
 
     In a herd's kernel, an L1 buffer of each core's own, for blocks it gets
-    from channels and reads in parts."""
+    from channels and reads in parts.
+
+    `per_core` (an L1 buffer of the superkernel): each core of the herds
+    passed it has a copy of `shape` of its own, which lives as long as the
+    segment (air.api's per_core scope): in AIR one segment buffer with the
+    herd's columns and rows before `shape`, a core's kernel seeing its own
+    slab as a buffer of its own."""
     memory_space = core._unwrap_if_constexpr(memory_space)
     if memory_space not in (L1.value, L2.value):
         raise ValueError("alloc: memory_space is air.L1 or air.L2")
@@ -274,6 +334,16 @@ def alloc(
     memtile_col = core._unwrap_if_constexpr(memtile_col)
     if memtile_col is not None:
         decl.set_attr("air.memtile_col", b.get_int32_attr(memtile_col))
+    per_core = core._unwrap_if_constexpr(per_core)
+    if per_core:
+        if _in_herd() or memory_space != L1.value:
+            raise ValueError("alloc: per_core is an L1 buffer of the superkernel")
+        decl.set_attr("air.per_core", b.get_bool_attr(True))
+    dims = [shape] if isinstance(shape, int) else _values(shape)
+    if len(dims) > 1:
+        # the buffer's shape, as its memref's (the pointer still walks it
+        # flat): AIR's passes see the dimensions air.api would give it
+        decl.set_attr("air.alloc_shape", b.get_string_attr(",".join(map(str, dims))))
     call = b.call(module.get_function(name), [])
     if not _in_herd():
         _onchip(_generator).add(call.get_result(0).id())

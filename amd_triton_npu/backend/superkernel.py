@@ -22,6 +22,7 @@ into the L2 buffer and its readers copy out of it. DDR tensors are the func's
 buffer arguments, read and written in place every wave.
 """
 
+import math
 import os
 import re
 
@@ -80,10 +81,20 @@ class Tensor:
     """A flat tensor of `n` elements of `dtype`, an MLIR element type such as
     "bf16"."""
 
-    def __init__(self, name, n, dtype, onchip, space=1, col=None):
+    def __init__(self, name, n, dtype, onchip, space=1, col=None, shape=None):
         self.name, self.n, self.dtype, self.onchip = name, n, dtype, onchip
         self.space = space  # an on-chip tensor's memory space: 1 L2, 2 L1
         self.col = col  # an L2 tensor's memtile column, if pinned
+        # an on-chip tensor's shape in AIR (air.alloc's), flat by default
+        self.shape = tuple(shape) if shape else (n,)
+        # an L1 buffer of the segment of which each core of the herds taking
+        # it has a copy of its own (air.api's per_core scope)
+        self.per_core = False
+
+    @property
+    def dims(self):
+        """The shape as a memref type's dimensions: "19x8064"."""
+        return "x".join(map(str, self.shape))
 
     def __repr__(self):
         return f"{'onchip' if self.onchip else 'ddr'}({self.name})"
@@ -103,14 +114,30 @@ class _TileId:
 _TILE = {a: _TileId(a) for a in range(2)}
 
 
+class _SegId:
+    """A segment instance's index (`air.segment_id`) along `axis` of the
+    segment's iteration space (`air.segment`)."""
+
+    def __init__(self, axis):
+        self.axis = axis
+
+    def __repr__(self):
+        return f"segment_id({self.axis})"
+
+
+_SEG_ID = {a: _SegId(a) for a in range(2)}
+
+
 class _Local:
     """An L1 buffer of each core of the herds whose kernel allocates it, of
     `n` elements of `dtype`. Stands as a placeholder buffer of the segment
     until the herds get buffers of their own."""
 
-    def __init__(self, n, dtype, symbol):
+    def __init__(self, n, dtype, symbol, shape=None):
         self.n, self.dtype, self.space = n, dtype, 2
         self.symbol = symbol  # the function that stands for it in the TTIR
+        # its shape in AIR (air.alloc's in the kernel), flat by default
+        self.shape = tuple(shape) if shape else (n,)
 
     def __repr__(self):
         return f"local({self.n}x{self.dtype})"
@@ -202,6 +229,7 @@ class Superkernel:
         self.channels = []
         self.items = []  # ("call", _Call) and ("segment", _Segment), in order
         self.backend = None  # air.backend's options, if given
+        self.seg_size = None  # air.segment's iteration space, if given
 
     def scalar(self, name):
         """A new int argument of the func, set by the host at each dispatch."""
@@ -236,16 +264,18 @@ class Superkernel:
         """A new buffer argument of the func, in DDR."""
         return self._tensor(name, n, dtype, False)
 
-    def onchip(self, name, n, dtype, space=1, col=None):
+    def onchip(self, name, n, dtype, space=1, col=None, shape=None, per_core=False):
         """A new tensor kept on chip in one buffer of the segment, in L2 (in
         the memtile of column `col`, if given) or, for neighbouring cores, L1
         (`space` 2)."""
-        return self._tensor(name, n, dtype, True, space, col)
+        t = self._tensor(name, n, dtype, True, space, col, shape)
+        t.per_core = per_core
+        return t
 
-    def _tensor(self, name, n, dtype, onchip, space=1, col=None):
+    def _tensor(self, name, n, dtype, onchip, space=1, col=None, shape=None):
         if any(t.name == name for t in self.tensors):
             raise ValueError(f"a tensor named {name} exists")
-        t = Tensor(name, n, dtype, onchip, space, col)
+        t = Tensor(name, n, dtype, onchip, space, col, shape)
         self.tensors.append(t)
         return t
 
@@ -272,19 +302,34 @@ class Superkernel:
         with the transform script at path `schedule` into `cores` (columns,
         rows) cores; its bf16 results rounded by `rounding_mode` (an arith
         rounding mode name), if given."""
+        externs = _extern_decls(ttir)
         ttshared = _ttir_to_ttsharedir(ttir)
         if self.fp_fusion:
             ttshared = _allow_fp_contraction(ttshared)
         ttshared = _optimize_ttsharedir(ttshared, {})
-        ttshared = _allocate_locals(ttshared, args)
-        ttshared = _mark_helpers(ttshared)
-        ttshared = _forward_copies(ttshared, args)
-        ttshared = _neighbour_buffers_in_l1(ttshared, args)
+        # A per-core buffer is, in the kernel, a buffer of the core's own:
+        # module_text gives it its segment allocation (_lower_per_core).
+        own_args = [
+            (
+                _Local(a.n, a.dtype, _per_core_symbol(a), a.shape)
+                if isinstance(a, Tensor) and a.per_core
+                else a
+            )
+            for a in args
+        ]
+        ttshared = _allocate_locals(ttshared, own_args)
+        ttshared = _mark_helpers(ttshared, skip=set(externs))
+        ttshared = _forward_copies(ttshared, own_args)
+        ttshared = _neighbour_buffers_in_l1(ttshared, own_args)
         ttshared = _mark_transfers(ttshared, transfers or {})
         with config_context(transform_tiling_script=schedule):
             m = _ttshared_to_air(ttshared, 1, 1, 1)
+        _lower_externs(m, externs)
+        _index_loops(m)
         _rank_helper_args(m)
-        _lower_transfers(m, transfers or {}, args)
+        _type_helper_args(m)
+        _core_vector_code(m)
+        _lower_transfers(m, transfers or {}, own_args)
         if rounding_mode is not None:
             _round_bf16_results(m, rounding_mode)
         _write_through_buffers(m)
@@ -399,8 +444,11 @@ class Superkernel:
             top = Module.parse(self._skeleton(bufs, holders))
             seg = _ops_named(_entry(top), "air.segment")[0]
             sblock = seg.regions[0].blocks[0]
-            # The segment's arguments: the buffers, the wave, the scalars.
-            sargs = list(sblock.arguments)
+            # The segment's arguments: the buffers, the wave, the scalars
+            # (after an iteration space's ids and sizes).
+            nu = len(self.seg_size or ())
+            sids = list(sblock.arguments)[:nu]
+            sargs = list(sblock.arguments)[2 * nu :]
             allocs = [
                 o for o in sblock.operations if o.operation.name == "memref.alloc"
             ]
@@ -424,6 +472,9 @@ class Superkernel:
             loops = {}  # phase loop key -> (loop, its yield)
             tiles = {}
             with InsertionPoint.at_block_begin(sblock):
+                for a, v in enumerate(sids):
+                    # the instance's index, as the i32 its code computes with
+                    value[id(_SEG_ID[a])] = arith.IndexCastOp(i32, v).result
                 for a, t in _TILE.items():
                     # Stand-ins for the herd ids until the herds are sized.
                     c = arith.ConstantOp(i32, IntegerAttr.get(i32, -1 - a))
@@ -445,8 +496,40 @@ class Superkernel:
             # herds are, and the host must arm them before it waits on any
             # transfer of its own.
             lend = list(launch.regions[0].blocks[0].operations)[-1]
-            for kind, item in self.items:
-                if kind == "segment" and item.where == "launch":
+            # With no herd passed a DDR buffer (no transfer a core starts on
+            # one), the host's transfers stay where the program has them, in
+            # the segment, as mlir-air's air.api writes a design.
+            in_segment = not any(
+                isinstance(b, Tensor) and not b.onchip
+                for c in self.calls
+                for b in c.binds
+            )
+            # Where a run of host transfers goes, by where it is in the
+            # program: before the segment's first L2 code or herd, in the
+            # launch before the segment; after its last herd, in the launch
+            # after it (as air.api writes a launch's transfers around its
+            # segment); among them, in the segment (or after it, as above).
+            on_chip = [
+                i
+                for i, (k, it) in enumerate(self.items)
+                if k == "call" or it.where == "segment"
+            ]
+            calls_at = [i for i, (k, _) in enumerate(self.items) if k == "call"]
+            first_chip = min(on_chip, default=0)
+            last_call = max(calls_at, default=len(self.items))
+            for i, (kind, item) in enumerate(self.items):
+                before = kind == "segment" and item.where == "launch" and i < first_chip
+                after = kind == "segment" and item.where == "launch" and i > last_call
+                if before and in_segment:
+                    _emit_segment(top, item, seg, lvalue, lwave, {}, self.channels)
+                elif (
+                    kind == "segment"
+                    and item.where == "launch"
+                    and in_segment
+                    and not after
+                ):
+                    _emit_segment(top, item, end, value, wave, made, self.channels)
+                elif kind == "segment" and item.where == "launch":
                     _emit_segment(top, item, lend, lvalue, lwave, {}, self.channels)
                 elif kind == "segment":
                     _emit_segment(top, item, end, value, wave, made, self.channels)
@@ -461,18 +544,24 @@ class Superkernel:
             _bind_tile_ids(seg, tiles, spmd)
             _lower_channels(top, seg, [(c, value[id(c)]) for c in self.channels])
             _lower_locals(seg, [(b, value[id(b)]) for b in owns])
+            _lower_per_core(top, seg, [(t, value[id(t)]) for t in onchip if t.per_core])
             _hide_call_buffers(top.operation)
             run_transform(Module.parse(_HERDS), top)
             _unhide_call_buffers(top.operation)
             _hoist_ddr_reads(sblock, sargs[: len(bufs)], end)
-            _place_herds(top, seg)
+            if not self.seg_size:  # (an iteration space's instances: AIR places)
+                _place_herds(top, seg)
+            else:
+                _check_space_herd_ints(seg, self.seg_size)
             # A one-column herd's own L2 buffers go in its column's memtile.
             # On-chip tensors keep their placement, since herds in several
-            # columns may read them.
+            # columns may read them. (An iteration space's herds: AIR places
+            # them, and their buffers.)
             for h in _ops_named(seg, "air.herd"):
-                if _herd_width(h) == 1:
+                if _herd_width(h) == 1 and not self.seg_size:
                     _pin_l2([h], keep=True)
-            edge_buffers = [value[id(t)] for t in onchip]
+            # (a per-core tensor's buffer is the herds', _lower_per_core)
+            edge_buffers = [value[id(t)] for t in onchip if not t.per_core]
             _check_edge_loops(seg, edge_buffers)
             by_buffer = {}
             for t in self.tensors:
@@ -486,6 +575,11 @@ class Superkernel:
                 "builtin.module(func.func(air-renumber-dma{mode=segment}))"
             ).run(top.operation)
             _fold_constant_casts(top.operation, seg)
+            _index_segment_ids(top)
+            # (again, now that the herds' ids are their tiles: the core's
+            # arithmetic on them as air.api writes it)
+            _index_loops(top)
+            _order_herd_operands(top)
             if stack_size:
                 for h in _ops_named(seg, "air.herd"):
                     h.attributes["stack_size"] = IntegerAttr.get(i32, stack_size)
@@ -599,6 +693,11 @@ class Superkernel:
                     per = [x.binds[src] for x in g]
                     a.replace_all_uses_with(_wave_value(per, wave, ph, const32))
                 else:
+                    if id(b) not in value:
+                        raise ValueError(
+                            f"herd {c.herd}: its argument {src} is bound to {b!r}, "
+                            "which the segment has no value for"
+                        )
                     a.replace_all_uses_with(value[id(b)])
         for op in list(cblock.operations)[:-1]:  # all but the terminator
             op.operation.move_before(at)
@@ -639,17 +738,32 @@ class Superkernel:
             + ["%sw=%bw"]
             + [f"%sr{i}=%br{i}" for i in range(ns)]
         )
-        l2 = [f"memref<{t.n}x{t.dtype}, {getattr(t, 'space', 1)} : i32>" for t in edges]
+        l2 = [
+            f"memref<{getattr(t, 'dims', t.n)}x{t.dtype}, {getattr(t, 'space', 1)} : i32>"
+            for t in edges
+        ]
         alloc = "".join(
             f"        %e{i} = memref.alloc() : {t}\n" for i, t in enumerate(l2)
         )
         free = "".join(
             f"        memref.dealloc %e{i} : {t}\n" for i, t in enumerate(l2)
         )
+        # An iteration space (air.segment): its instances are placed by AIR.
+        unroll, seg_attrs = "", " attributes {x_loc = 0 : i64, y_loc = 2 : i64}"
+        if self.seg_size:
+            k = len(self.seg_size)
+            ids = ", ".join(f"%u{i}" for i in range(k))
+            szs = ", ".join(f"%v{i}=%cu{i}" for i in range(k))
+            unroll = f"unroll({ids}) in ({szs}) "
+            seg_attrs = ""
         # The calls' bodies go before the first dealloc.
         if not edges:
             alloc = "        %e = memref.alloc() : memref<1xi32, 1 : i32>\n"
             free = "        memref.dealloc %e : memref<1xi32, 1 : i32>\n"
+        seg_consts = "".join(
+            f"        %cu{i} = arith.constant {n} : index\n"
+            for i, n in enumerate(self.seg_size or ())
+        )
         return f"""
 module {{
   func.func @{self.name}({fargs}) {{
@@ -659,7 +773,7 @@ module {{
     scf.for %w = %c0 to %cw step %c1 {{
       %wi = arith.index_cast %w : index to i32
       air.launch (%l0, %l1, %l2) in (%l3=%c1, %l4=%c1, %l5=%c1) args({largs}) : {types} {{
-        air.segment @{SEG} args({sargs}) : {types} attributes {{x_loc = 0 : i64, y_loc = 2 : i64}} {{
+{seg_consts}        air.segment @{SEG} {unroll}args({sargs}) : {types}{seg_attrs} {{
 {alloc}{free}        }}
       }}
     }}
@@ -1086,10 +1200,17 @@ def _channel_indices(c, off, n):
         per[dim].append((x, k // places[dim]))
     if const % n:
         raise ValueError(f"{c}: an offset of {const}, not a whole block of {n}")
+    # A digit with a run-time term is balanced (in (-_RADIX / 2, _RADIX / 2]),
+    # so that an index such as `ty - 1` keeps its negative constant; a constant
+    # digit is plain, in [0, _RADIX).
     q, digits = const // n, []
-    for _ in range(rank):
-        digits.insert(0, q % _RADIX)
-        q //= _RADIX
+    for terms_ in reversed(per):
+        if terms_:
+            d = (q + _RADIX // 2 - 1) % _RADIX - (_RADIX // 2 - 1)
+        else:
+            d = q % _RADIX
+        digits.insert(0, d)
+        q = (q - d) // _RADIX
     if q:
         raise ValueError(f"{c}: more indices than its rank {rank - 1}")
     out = []
@@ -1494,10 +1615,11 @@ def _region_ops(h):
     return chain
 
 
-def _with_operands(op, keep, extra=(), shape=None):
+def _with_operands(op, keep, extra=(), shape=None, ordered=False):
     """Rebuild `op`, a herd, segment or launch, with its operands after its
     sizes at positions `keep` (those dropped have unused block arguments)
-    and then `extra`; a herd as `shape` (columns, rows) if given. Returns
+    and then `extra`; a herd as `shape` (columns, rows) if given. With
+    `ordered`, the kept operands go in the order `keep` lists them. Returns
     the new op and its block arguments for `extra`."""
     from air.dialects import arith
     from air.ir import (
@@ -1513,7 +1635,10 @@ def _with_operands(op, keep, extra=(), shape=None):
         raise ValueError(f"an async {op.name} at this stage")
     operands = list(op.operands)
     nsizes = seg[1]
-    keep = [i for i in range(nsizes, len(operands)) if i in keep]
+    if ordered:
+        keep = [i for i in keep if nsizes <= i < len(operands)]
+    else:
+        keep = [i for i in range(nsizes, len(operands)) if i in keep]
     sizes = operands[:nsizes]
     with InsertionPoint(op):
         if shape is not None:
@@ -1637,7 +1762,146 @@ def _lower_locals(seg, owns):
         holder.owner.erase()
 
 
-def _mark_helpers(ttshared):
+def _per_core_symbol(t):
+    """The air.local tag of per-core tensor `t`'s buffer in its kernels."""
+    return f"air.percore.{t.name}"
+
+
+def _lower_per_core(top, seg, tensors):
+    """Per-core tensors `tensors` ((Tensor, its segment buffer)), as air.api
+    allocates a per_core buffer: one segment buffer, [columns][rows] of the
+    herds taking it before the tensor's shape, passed to each herd, whose
+    cores take their own slab (a subview at their tile) where their kernel
+    had its own buffer. A function of an object file passed the slab takes
+    it as a view at a run-time offset (its declaration retyped)."""
+    from air.dialects import memref
+    from air.ir import Attribute, DenseI64ArrayAttr, InsertionPoint, IntegerAttr
+    from air.ir import IntegerType, MemRefType, ShapedType, StringAttr, Type
+
+    i32 = IntegerType.get_signless(32)
+    dyn = ShapedType.get_dynamic_stride_or_offset()
+    for t, holder in tensors:
+        tag = _per_core_symbol(t)
+        herds = []
+        for h in _ops_named(seg, "air.herd"):
+            mine = [
+                o
+                for o in _walk_ops(h)
+                if o.name == "memref.alloc"
+                and "air.local" in o.attributes
+                and StringAttr(o.attributes["air.local"]).value == tag
+            ]
+            if mine:
+                herds.append((h, mine))
+        if not herds:
+            continue
+        shapes = {(_herd_width(h), _herd_height(h)) for h, _ in herds}
+        if len(shapes) > 1:
+            raise ValueError(
+                f"{t}: per-core, taken by herds of shapes {sorted(shapes)}"
+            )
+        cx, cy = shapes.pop()
+        full = MemRefType.get(
+            [cx, cy, *t.shape],
+            Type.parse(t.dtype),
+            memory_space=IntegerAttr.get(i32, 2),
+        )
+        with InsertionPoint(holder.owner):
+            buf = memref.AllocOp(full, [], [])
+        holder.replace_all_uses_with(buf.result)
+        holder.owner.erase()
+        n = len(t.shape)
+        slab = MemRefType.get(
+            list(t.shape),
+            Type.parse(t.dtype),
+            Attribute.parse(
+                f"strided<[{', '.join(['1'] if n == 1 else [str(x) for x in _strides(t.shape)])}], offset: ?>"
+            ),
+            IntegerAttr.get(i32, 2),
+        )
+        for h, mine in herds:
+            new, (arg,) = _with_operands(
+                h, range(len(list(h.operands))), extra=[buf.result]
+            )
+            body = new.regions[0].blocks[0]
+            tx, ty = body.arguments[0], body.arguments[1]
+            with InsertionPoint.at_block_begin(body):
+                view = memref.SubViewOp(
+                    slab,
+                    arg,
+                    [tx, ty],
+                    [],
+                    [],
+                    DenseI64ArrayAttr.get([dyn, dyn] + [0] * n),
+                    DenseI64ArrayAttr.get([1, 1] + list(t.shape)),
+                    DenseI64ArrayAttr.get([1] * (n + 2)),
+                )
+            for a in mine:
+                for u in list(a.results[0].uses):
+                    if u.owner.name == "memref.dealloc":
+                        u.owner.erase()
+                a.results[0].replace_all_uses_with(view.result)
+                a.erase()
+    _retype_extern_views(top)
+
+
+def _strides(shape):
+    """Row-major strides of `shape`."""
+    out, s = [], 1
+    for d in reversed(shape):
+        out.append(s)
+        s *= d
+    return list(reversed(out))
+
+
+def _retype_extern_views(top):
+    """Each declaration of an object file's function (link_with) whose calls
+    pass a view (a strided memref) where it takes a plain buffer: the
+    parameter as the view's type, and calls passing a plain buffer there
+    cast it to it, as air.api declares such a function."""
+    from air.dialects import memref
+    from air.ir import FunctionType, InsertionPoint, MemRefType, StringAttr, TypeAttr
+
+    decls = {}
+    for f in top.body.operations:
+        if (
+            f.operation.name == "func.func"
+            and "link_with" in f.attributes
+            and not len(f.regions[0].blocks)
+        ):
+            decls[StringAttr(f.attributes["sym_name"]).value] = f
+    calls = [o for o in _walk_ops(top.operation) if o.name == "func.call"]
+    for name, f in decls.items():
+        ft = FunctionType(TypeAttr(f.attributes["function_type"]).value)
+        ins = list(ft.inputs)
+        mine = [
+            c
+            for c in calls
+            if str(c.attributes["callee"]).lstrip("@").strip('"') == name
+        ]
+        changed = False
+        for c in mine:
+            for i, v in enumerate(c.operands):
+                if (
+                    v.type != ins[i]
+                    and isinstance(v.type, MemRefType)
+                    and "strided" in str(v.type)
+                ):
+                    ins[i] = v.type
+                    changed = True
+        if not changed:
+            continue
+        f.attributes["function_type"] = TypeAttr.get(
+            FunctionType.get(ins, list(ft.results))
+        )
+        for c in mine:
+            for i, v in enumerate(list(c.operands)):
+                if v.type != ins[i]:
+                    with InsertionPoint(c):
+                        c.operands[i] = memref.CastOp(ins[i], v).result
+
+
+def _mark_helpers(ttshared, skip=()):
     """Kernel module `ttshared` with the functions its kernel calls out of line
     (noinline Triton functions, kept by superkernel_jit) marked
     `air.core_helper`: core code on the core's own buffers, which the
@@ -1659,6 +1923,7 @@ def _mark_helpers(ttshared):
             StringAttr(f.attributes["sym_name"]).value: f
             for f in defined[1:]
             if not StringAttr(f.attributes["sym_name"]).value.startswith("air.")
+            and StringAttr(f.attributes["sym_name"]).value not in skip
         }
         if not helpers:
             return ttshared
@@ -1712,6 +1977,1177 @@ def _mark_helpers(ttshared):
                             c = memref.MemorySpaceCastOp(in_l1(v.type), v)
                         op.operands[i] = c.result
         return str(m)
+
+
+def _extern_decls(ttir):
+    """The functions of kernel TTIR `ttir` that `tl.extra.air.call` calls
+    (language/air/extern.py; superkernel_jit._leaf_module gives each a stub
+    body): symbol -> (object path, elements per buffer parameter,
+    no_lock_acquires, spread_operands_across_banks, parameter count, the
+    name the object defines it by)."""
+    out = {}
+    for line in ttir.splitlines():
+        if "tt.func" not in line or "air.extern_link" not in line:
+            continue
+        sym = re.search(r'tt\.func \w+ @"?([\w.$-]+)"?', line)
+        head = line.split(" attributes ", 1)[0]
+        attrs = line.split(" attributes ", 1)[1] if " attributes " in line else ""
+        link = re.search(r'air\.extern_link = "([^"]*)"', attrs)
+        elems = re.search(r'air\.extern_elements = "([^"]*)"', attrs)
+        real = re.search(r'air\.extern_name = "([^"]*)"', attrs)
+        flag = lambda k: bool(re.search(rf"{re.escape(k)} = true", attrs))  # noqa: E731
+        out[sym[1]] = (
+            link[1],
+            (
+                [tuple(int(d) for d in x.split("x")) for x in elems[1].split(",") if x]
+                if elems
+                else []
+            ),
+            flag("air.extern_no_lock_acquires"),
+            flag("air.extern_spread_operands_across_banks"),
+            len(re.findall(r"%\w+\s*:", head)),
+            real[1] if real else sym[1],
+        )
+    return out
+
+
+def _view_of(v):
+    """The core's L1 buffer behind call operand `v` (through casts and one
+    reinterpret_cast), and the view's offset in elements: an int or an
+    index value; (None, None) if `v` is not such a view."""
+    from air.ir import DenseI64ArrayAttr, MemRefType, OpResult, ShapedType
+
+    off = 0
+    while True:
+        if isinstance(v.type, MemRefType) and str(v.type).endswith("2 : i32>"):
+            # a whole buffer of the core's (its allocation, or an argument)
+            try:
+                op = OpResult(v).owner
+            except ValueError:
+                return v, off
+            views = (
+                "memref.reinterpret_cast",
+                "memref.cast",
+                "memref.memory_space_cast",
+            )
+            if op.name not in views:
+                return v, off
+        try:
+            op = OpResult(v).owner
+        except ValueError:
+            return None, None
+        if op.name in ("memref.cast", "memref.memory_space_cast"):
+            v = op.operands[0]
+            continue
+        if op.name == "memref.reinterpret_cast":
+            st = DenseI64ArrayAttr(op.attributes["static_offsets"])[0]
+            if st == ShapedType.get_dynamic_stride_or_offset():
+                # the dynamic offset: the op's first operand after the source
+                if off != 0:
+                    return None, None
+                off = op.operands[1]
+            elif st != 0:
+                if not isinstance(off, int):
+                    return None, None
+                off += st
+            v = op.operands[0]
+            continue
+        return None, None
+
+
+def _lower_externs(m, externs):
+    """In AIR module `m`, the declarations of `externs` (`_extern_decls`) as
+    mlir-air's air.api declares a function of an object file: buffer
+    parameters memref<elements x T, 2 : i32> (with a dynamic offset where a
+    call passes a view at an offset), link_with, aie.no_lock_acquires,
+    air.spread_operands_across_banks, llvm.emit_c_interface; each call
+    passes the core's buffer itself, or that view of it."""
+    from air.dialects import arith, func, memref
+    from air.ir import Attribute, DenseI64ArrayAttr, FlatSymbolRefAttr
+    from air.ir import FunctionType, IndexType, InsertionPoint, Location, MemRefType
+    from air.ir import ShapedType, StringAttr, TypeAttr, UnitAttr
+    from air.ir import UnrankedMemRefType
+
+    if not externs:
+        return
+    with m.context, Location.unknown():
+        decls = {}
+        for f in m.body.operations:
+            if f.operation.name != "func.func":
+                continue
+            name = StringAttr(f.attributes["sym_name"]).value
+            if name in externs:
+                decls[name] = f
+        missing = set(externs) - set(decls)
+        calls = {}
+        for op in _walk_ops(m.operation):
+            if op.name == "func.call":
+                callee = str(op.attributes["callee"]).lstrip("@").strip('"')
+                if callee in externs:
+                    calls.setdefault(callee, []).append(op)
+        if missing & set(calls):
+            raise ValueError(
+                f"extern {sorted(missing & set(calls))}: not declared in AIR"
+            )
+        dyn = ShapedType.get_dynamic_stride_or_offset()
+        l1 = Attribute.parse("2 : i32")
+        idx = IndexType.get()
+        for name, f in list(decls.items()):
+            link, elems, no_locks, spread, nparams, real = externs[name]
+            ft = FunctionType(TypeAttr(f.attributes["function_type"]).value)
+            # (triton-shared appends the grid's ints to a function's
+            # parameters, and its calls pass them: dropped)
+            ins = list(ft.inputs)[:nparams]
+            # each call of the object's name, on the function's own arguments
+            new_calls = []
+            for c in calls.get(name, []):
+                with InsertionPoint(c):
+                    new = func.CallOp(
+                        [], FlatSymbolRefAttr.get(real), list(c.operands)[:nparams]
+                    )
+                new_calls.append(new.operation)
+                for r in c.results:
+                    if list(r.uses):
+                        raise ValueError(f"extern {real}: its stub's result is used")
+                c.erase()
+            calls[name] = new_calls
+            # a declaration, as air.api's (the stub body goes)
+            with InsertionPoint(f):
+                d = func.FuncOp(real, FunctionType.get(ins, []), visibility="private")
+            f.erase()
+            f = decls[name] = d
+            # drop the grid ints the stub calls passed, once per herd: dropping
+            # them rebuilds the herd, so a herd with two calls is handled once
+            herds = []
+            for c in new_calls:
+                hh = _herd_of(c)
+                if hh is not None and not any(
+                    hh.operation == x.operation for x in herds
+                ):
+                    herds.append(hh)
+            for h in herds:
+                _drop_unused_operands(h)
+            bufs = [
+                i
+                for i, t in enumerate(ins)
+                if isinstance(t, (UnrankedMemRefType, MemRefType))
+            ]
+            if len(bufs) != len(elems):
+                raise ValueError(
+                    f"extern {name}: {len(bufs)} buffer parameters in AIR, {len(elems)} declared"
+                )
+            views = {i: [] for i in bufs}
+            for c in calls.get(name, []):
+                for i in bufs:
+                    r, off = _view_of(c.operands[i])
+                    if r is None:
+                        raise ValueError(
+                            f"extern {name}: argument {i} is not a buffer of the core's own"
+                        )
+                    views[i].append((c, r, off))
+            want = {}
+            for i, n in zip(bufs, elems):
+                t = ins[i]
+                elt = (
+                    UnrankedMemRefType(t)
+                    if isinstance(t, UnrankedMemRefType)
+                    else MemRefType(t)
+                ).element_type
+                offset = any(
+                    not (isinstance(o, int) and o == 0) for _, _, o in views[i]
+                )
+                st = ", ".join(map(str, _strides(n)))
+                layout = (
+                    Attribute.parse(f"strided<[{st}], offset: ?>") if offset else None
+                )
+                want[i] = MemRefType.get(list(n), elt, layout, l1)
+                ins[i] = want[i]
+            f.attributes["function_type"] = TypeAttr.get(FunctionType.get(ins, []))
+            f.attributes["link_with"] = StringAttr.get(link)
+            if no_locks:
+                f.attributes["aie.no_lock_acquires"] = UnitAttr.get()
+            if spread:
+                f.attributes["air.spread_operands_across_banks"] = UnitAttr.get()
+            f.attributes["llvm.emit_c_interface"] = UnitAttr.get()
+            for i in bufs:
+                for c, r, off in views[i]:
+                    old = c.operands[i]
+                    if old.type == want[i] and off == 0 and old == r:
+                        continue
+                    with InsertionPoint(c):
+                        if str(want[i]).find("offset: ?") >= 0:
+                            o = off
+                            if isinstance(o, int):
+                                o = arith.ConstantOp(idx, o).result
+                            elif not isinstance(o.type, IndexType):
+                                o = arith.IndexCastOp(idx, o).result
+                            v = memref.ReinterpretCastOp(
+                                want[i],
+                                r,
+                                [o],
+                                [],
+                                [],
+                                DenseI64ArrayAttr.get([dyn]),
+                                DenseI64ArrayAttr.get(list(want[i].shape)),
+                                DenseI64ArrayAttr.get(_strides(want[i].shape)),
+                            ).result
+                        elif r.type == want[i]:
+                            v = r
+                        else:
+                            v = memref.ReinterpretCastOp(
+                                want[i],
+                                r,
+                                [],
+                                [],
+                                [],
+                                DenseI64ArrayAttr.get([0]),
+                                DenseI64ArrayAttr.get(list(want[i].shape)),
+                                DenseI64ArrayAttr.get(_strides(want[i].shape)),
+                            ).result
+                    c.operands[i] = v
+                    _erase_dead_casts(old)
+
+
+def _index_loops(m):
+    """In AIR module `m`, the herds' loops over i32 (as triton-shared writes
+    a kernel's scalar loops) as mlir-air's air.api writes a core's loops: an
+    index loop, its bounds affine.apply of the run-time ints they are
+    computed from (sums, differences, products by a constant, floor
+    divisions by a positive constant: a trip count is not negative), and a
+    comparison of the loop's index with a constant done on the index. The
+    loop's i32 index stays for its other uses, cast from the index."""
+    from air.dialects import arith, scf
+    from air.ir import AffineConstantExpr, AffineFloorDivExpr, AffineMap, AffineMapAttr
+    from air.ir import AffineSymbolExpr, IndexType, InsertionPoint
+    from air.ir import IntegerAttr, IntegerType, Location, OpResult, Operation
+
+    idx = IndexType.get(m.context)
+
+    def const_of(v):
+        try:
+            op = OpResult(v).owner
+        except ValueError:
+            return None
+        if op.name == "arith.constant":
+            try:
+                return IntegerAttr(op.attributes["value"]).value
+            except ValueError:
+                return None
+        if op.name in ("arith.index_cast", "arith.extsi", "arith.trunci"):
+            return const_of(op.operands[0])
+        return None
+
+    def to_index(v, ivs, cache):
+        """`v` (an int) as an index value built before the current
+        insertion point."""
+        if v in cache:
+            return cache[v]
+        r = None
+        c = const_of(v)
+        if v in ivs:
+            r = ivs[v]
+        elif c is not None:
+            r = arith.ConstantOp(idx, IntegerAttr.get(idx, c)).result
+        elif isinstance(v.type, IndexType):
+            r = v
+        else:
+            try:
+                op = OpResult(v).owner
+            except ValueError:
+                op = None
+            if op is not None and op.name in (
+                "arith.index_cast",
+                "arith.extsi",
+                "arith.trunci",
+            ):
+                r = to_index(op.operands[0], ivs, cache)
+            elif op is not None and op.name in (
+                "arith.addi",
+                "arith.subi",
+                "arith.muli",
+                "arith.divsi",
+            ):
+                a, b = op.operands
+                ca, cb = const_of(a), const_of(b)
+                ok = not (op.name == "arith.muli" and ca is None and cb is None)
+                ok &= not (op.name == "arith.divsi" and (cb is None or cb <= 0))
+                if ok:
+                    syms = []
+
+                    def term(x, cx):
+                        if cx is not None:
+                            return AffineConstantExpr.get(cx)
+                        syms.append(to_index(x, ivs, cache))
+                        return AffineSymbolExpr.get(len(syms) - 1)
+
+                    ea, eb = term(a, ca), term(b, cb)
+                    e = {
+                        "arith.addi": lambda: ea + eb,
+                        "arith.subi": lambda: ea + eb * -1,
+                        "arith.muli": lambda: ea * eb,
+                        "arith.divsi": lambda: AffineFloorDivExpr.get(ea, eb),
+                    }[op.name]()
+                    if syms:
+                        amap = AffineMap.get(0, len(syms), [e])
+                        r = Operation.create(
+                            "affine.apply",
+                            results=[idx],
+                            operands=syms,
+                            attributes={"map": AffineMapAttr.get(amap)},
+                        ).result
+            if r is None:
+                r = arith.IndexCastOp(idx, v).result
+        cache[v] = r
+        return r
+
+    with m.context, Location.unknown():
+        for h in _ops_named(m.operation, "air.herd"):
+            ivs, casts = {}, []
+            for loop in [o for o in _walk_ops(h) if o.name == "scf.for"]:
+                lb, ub, st = loop.operands[:3]
+                if not isinstance(lb.type, IntegerType) or len(loop.results):
+                    continue
+                with InsertionPoint(loop):
+                    cache = {}
+                    nb = [to_index(v, ivs, cache) for v in (lb, ub, st)]
+                    new = scf.ForOp(*nb)
+                old_body = loop.regions[0].blocks[0]
+                body = new.body
+                iv32 = old_body.arguments[0]
+                ivs[iv32] = new.induction_variable
+                with InsertionPoint(body):
+                    cast = arith.IndexCastOp(iv32.type, new.induction_variable)
+                casts.append(cast)
+                # the body (its yield last) after the cast
+                prev = cast.operation
+                for o in list(old_body.operations):
+                    o.operation.move_after(prev)
+                    prev = o.operation
+                iv32.replace_all_uses_with(cast.result)
+                ivs[cast.result] = new.induction_variable
+                loop.operation.erase()
+            body = h.regions[0].blocks[0]
+            tiles = list(body.arguments)[:2]
+
+            def indexy(v, depth=0):
+                # whether int `v` is computed from the core's tile ids or a
+                # loop's index (through casts and affine arithmetic)
+                if depth > 32:
+                    return False
+                if (
+                    v in ivs
+                    or isinstance(v.type, IndexType)
+                    or any(v == t for t in tiles)
+                ):
+                    return True
+                try:
+                    op = OpResult(v).owner
+                except ValueError:
+                    return False
+                if op.name in ("arith.index_cast", "arith.extsi", "arith.trunci"):
+                    return indexy(op.operands[0], depth + 1)
+                if op.name in ("arith.addi", "arith.subi", "arith.muli", "arith.divsi"):
+                    return any(indexy(x, depth + 1) for x in op.operands)
+                return False
+
+            # A comparison of such a value: on index values, computed where
+            # each use of it is (as air.api computes a condition where its
+            # branch is).
+            for c in [o for o in _walk_ops(h) if o.name == "arith.cmpi"]:
+                a, b = c.operands
+                if not (indexy(a) or indexy(b)):
+                    continue
+                pred = c.attributes["predicate"]
+                for u in list(c.results[0].uses):
+                    user = u.owner
+                    with InsertionPoint(user):
+                        cache = {}
+                        na, nb_ = to_index(a, ivs, cache), to_index(b, ivs, cache)
+                        n = arith.CmpIOp(pred, na, nb_)
+                    user.operands[u.operand_number] = n.result
+                c.erase()
+            # such a value cast to an index (a channel's index): computed as
+            # an index where it is cast
+            for c in [o for o in _walk_ops(h) if o.name == "arith.index_cast"]:
+                v = c.operands[0]
+                if isinstance(v.type, IndexType) or not indexy(v):
+                    continue
+                with InsertionPoint(c):
+                    r = to_index(v, ivs, {})
+                c.results[0].replace_all_uses_with(r)
+                c.erase()
+            # the i32 indices nothing uses any more, and the arithmetic that
+            # only computed them
+            for cast in casts:
+                if not list(cast.result.uses):
+                    cast.operation.erase()
+            dead = True
+            while dead:
+                dead = [
+                    o
+                    for o in _walk_ops(h)
+                    if o.name.startswith("arith.")
+                    and len(o.results)
+                    and not any(list(r.uses) for r in o.results)
+                ]
+                for o in dead:
+                    o.erase()
+
+
+def _index_segment_ids(m):
+    """A herd passed a segment instance's index (an iteration space's id,
+    cast to the i32 the superkernel computes with) takes the index itself, as
+    air.api passes it; the herd's i32 uses of it cast it inside."""
+    from air.dialects import arith
+    from air.ir import BlockArgument, DenseI32ArrayAttr, IndexType, InsertionPoint
+    from air.ir import Location, OpResult
+
+    with m.context, Location.unknown():
+        idx = IndexType.get()
+        for h in _ops_named(m.operation, "air.herd"):
+            seg = list(DenseI32ArrayAttr(h.attributes["operandSegmentSizes"]))
+            ops = list(h.operands)
+            body = h.regions[0].blocks[0]
+            first = len(body.arguments) - len(ops)
+            for i in range(seg[1], len(ops)):
+                v = ops[i]
+                try:
+                    c = OpResult(v).owner
+                except ValueError:
+                    continue
+                if c.name != "arith.index_cast" or not isinstance(
+                    c.operands[0].type, IndexType
+                ):
+                    continue
+                try:
+                    sid = BlockArgument(c.operands[0])
+                except ValueError:
+                    continue
+                if sid.owner.owner.operation.name != "air.segment":
+                    continue
+                arg = body.arguments[first + i]
+                t32 = arg.type
+                h.operands[i] = c.operands[0]
+                arg.set_type(idx)
+                with InsertionPoint.at_block_begin(body):
+                    as32 = arith.IndexCastOp(t32, arg)
+                for u in list(arg.uses):
+                    if u.owner == as32.operation:
+                        continue
+                    if u.owner.name == "arith.index_cast" and isinstance(
+                        u.owner.results[0].type, IndexType
+                    ):
+                        u.owner.results[0].replace_all_uses_with(arg)
+                        u.owner.erase()
+                        continue
+                    u.owner.operands[u.operand_number] = as32.result
+                if not list(as32.result.uses):
+                    as32.erase()
+
+
+def _order_herd_operands(m):
+    """In AIR module `m`, each herd's operands in the order of the func's
+    arguments they are (through the segment and launch around it),
+    as air.api orders a herd's parameters: its run-time parameters' slots
+    follow the kernel's signature, not the order the body first uses them.
+    Operands that are no kernel argument keep their place after those."""
+    from air.ir import BlockArgument, DenseI32ArrayAttr
+
+    def root(v, h):
+        # v, an operand of hierarchy op `h`: the func argument it is, or None
+        while True:
+            try:
+                a = BlockArgument(v)
+            except ValueError:
+                return None
+            owner = a.owner.owner.operation  # (a func's OpView .name is its symbol)
+            if owner.name == "func.func":
+                return a.arg_number
+            if owner.name not in ("air.segment", "air.launch"):
+                return None
+            nops = len(owner.operands)
+            first = len(a.owner.arguments) - nops
+            if a.arg_number < first:
+                return None  # an id or a size
+            v = owner.operands[a.arg_number - first]
+
+    for h in _ops_named(m.operation, "air.herd"):
+        seg = list(DenseI32ArrayAttr(h.attributes["operandSegmentSizes"]))
+        nsizes = seg[1]
+        ops = list(h.operands)
+        keys = []
+        for i in range(nsizes, len(ops)):
+            r = root(ops[i], h)
+            keys.append((r if r is not None else 1 << 30, i))
+        order = [i for _, i in sorted(keys)]
+        if order != list(range(nsizes, len(ops))):
+            _with_operands(h, order, ordered=True)
+
+
+# --------------------------------------------------------------------------
+# A core's elementwise code (in a herd's body or a function it calls out of
+# line) as mlir-air's air.api writes it: a loop of vector steps that reads the
+# core's buffers where it computes and writes the result where it goes.
+#
+# Triton loads are values: tl.load is the buffer's contents at the load, and
+# a later store to the buffer must not change it. The schedule keeps that by
+# copying each load into a buffer of its own (raise_load_buffer_to_tensor) and
+# each stored value through a buffer of its own (bufferization), so that a
+# statement such as `store(up, max(load(up_c), load(up)))` becomes three
+# loops and two buffers. When nothing writes the loaded buffer between the
+# copy and the reads of it, the copy is the buffer itself; when the stored
+# value's buffer is only copied to its destination, and nothing touches the
+# destination in between, the value can go there directly. An elementwise
+# loop that reads and writes one buffer at its own step's index reads each
+# element before it writes it, as air.api's `up[:] = max(up_c[:], up[:])`.
+
+
+def _const_index(v):
+    from air.ir import IntegerAttr, OpResult
+
+    try:
+        op = OpResult(v).owner
+    except ValueError:
+        return None
+    if op.name != "arith.constant":
+        return None
+    try:
+        return IntegerAttr(op.attributes["value"]).value
+    except ValueError:
+        return None
+
+
+def _ew_loop(op):
+    """If `op` is an elementwise vector loop -- scf.for of constant bounds
+    whose body reads and writes 1-D views [iv, step) of buffers with
+    vector.transfer_read / transfer_write at 0, and otherwise only computes
+    -- its {"reads": [(view, buffer)], "writes": [(view, buffer)], "copy":
+    (src, dst) or None}; else None."""
+    from air.ir import DenseI64ArrayAttr, OpResult
+
+    if op.name != "scf.for" or len(op.results):
+        return None
+    lb, ub, st = (_const_index(v) for v in op.operands[:3])
+    if None in (lb, ub, st):
+        return None
+    body = op.regions[0].blocks[0]
+    iv = body.arguments[0]
+    views, reads, writes = {}, [], []
+    rd_vals, wr = [], []
+    for o in body.operations:
+        n = o.name
+        if n == "memref.subview":
+            offs = list(DenseI64ArrayAttr(o.attributes["static_offsets"]))
+            sizes = list(DenseI64ArrayAttr(o.attributes["static_sizes"]))
+            strides = list(DenseI64ArrayAttr(o.attributes["static_strides"]))
+            dyn = list(o.operands)[1:]
+            if len(offs) != 1 or sizes != [st] or strides != [1] or dyn != [iv]:
+                return None
+            views[o.results[0]] = (o, o.operands[0])
+        elif n == "vector.transfer_read":
+            src = o.operands[0]
+            if (
+                src not in views
+                or _const_index(o.operands[1]) != 0
+                or len(o.operands) != 3
+            ):
+                return None
+            reads.append(views[src])
+            rd_vals.append((o.results[0], views[src]))
+        elif n == "vector.transfer_write":
+            dst = o.operands[1]
+            if (
+                dst not in views
+                or _const_index(o.operands[2]) != 0
+                or len(o.operands) != 3
+            ):
+                return None
+            writes.append(views[dst])
+            wr.append((o.operands[0], views[dst]))
+        elif n == "scf.yield":
+            continue
+        elif n.startswith(("arith.", "math.")) or n == "vector.broadcast":
+            continue
+        else:
+            return None
+    for v, (sv, _) in list(views.items()):
+        uses = [u.owner for u in v.uses]
+        if len(uses) != 1 or uses[0].name not in (
+            "vector.transfer_read",
+            "vector.transfer_write",
+        ):
+            return None
+    copy = None
+    if len(reads) == 1 and len(wr) == 1 and wr[0][0] == rd_vals[0][0]:
+        copy = (reads[0][1], writes[0][1])
+    return {"reads": reads, "writes": writes, "copy": copy}
+
+
+# ops that make a view of (or cast) the buffer they are given
+_VIEW_OPS = (
+    "memref.reinterpret_cast",
+    "memref.cast",
+    "memref.subview",
+    "memref.memory_space_cast",
+)
+
+
+def _root(v):
+    """The buffer behind view or cast `v`."""
+    from air.ir import OpResult
+
+    while True:
+        try:
+            op = OpResult(v).owner
+        except ValueError:
+            return v
+        if op.name in _VIEW_OPS:
+            v = op.operands[0]
+            continue
+        return v
+
+
+def _may_alias(a, b, noalias_args):
+    """Whether buffers `a` and `b` may overlap: one root, or two arguments of
+    a function not known to take distinct buffers."""
+    from air.ir import BlockArgument
+
+    ra, rb = _root(a), _root(b)
+    if ra == rb:
+        return True
+    try:
+        BlockArgument(ra)
+        BlockArgument(rb)
+    except ValueError:
+        return False
+    return not noalias_args
+
+
+def _touches(op, buf, noalias_args):
+    """How op (a top-level op of a block) uses buffer `buf`: None, "read",
+    "write" (an elementwise loop's), or "other" (any other op whose operands,
+    or whose nested ops' operands, may alias it)."""
+    info = _ew_loop(op)
+    if info is not None:
+        if any(_may_alias(b, buf, noalias_args) for _, b in info["writes"]):
+            return "write"
+        if any(_may_alias(b, buf, noalias_args) for _, b in info["reads"]):
+            return "read"
+        return None
+    for o in [op] + list(_walk_ops(op)):
+        for v in o.operands:
+            if hasattr(v.type, "element_type") and "memref" in str(v.type):
+                if _may_alias(v, buf, noalias_args):
+                    return "other"
+    return None
+
+
+def _is_temp(v):
+    from air.ir import OpResult
+
+    try:
+        return OpResult(v).owner.name == "memref.alloc"
+    except ValueError:
+        return False
+
+
+def _forward_block(block, noalias_args):
+    """One round of copy forwarding over `block`'s top-level ops; whether
+    anything changed."""
+    from air.ir import OpResult
+
+    ops = list(block.operations)
+    for i, c in enumerate(ops):
+        info = _ew_loop(c)
+        if info is None or info["copy"] is None:
+            continue
+        src, tmp = info["copy"]
+        # A loaded value: reads of the copy read the source while nothing
+        # writes the source. The first loop writing it may still read it, if
+        # it writes no other view of the source's buffer: element i is read
+        # before it is written only when both are the same view. (A copy out
+        # of a view of the temporary itself forwards nothing: its reads would
+        # still be of the temporary.)
+        if _is_temp(tmp) and _root(tmp) == tmp and _root(src) != tmp:
+            changed = False
+            for x in ops[i + 1 :]:
+                t_src = _touches(x, src, noalias_args)
+                t_tmp = _touches(x, tmp, noalias_args)
+                if t_tmp in ("write", "other") or t_src == "other":
+                    break
+                if t_tmp == "read":
+                    xi = _ew_loop(x)
+                    if t_src == "write" and any(
+                        b != src and _may_alias(b, src, noalias_args)
+                        for _, b in xi["writes"]
+                    ):
+                        break
+                    for sv, b in xi["reads"]:
+                        if b == tmp and sv.operands[0] != src:
+                            sv.operands[0] = src
+                            changed = True
+                if t_src == "write":
+                    break
+            if changed:
+                return True
+        # A stored value: the loop that computed it into the temporary writes
+        # the destination itself. (Bufferization may reuse one temporary for
+        # several values: each producer -> copy pair is a live range of its.)
+        if _is_temp(src):
+            dst = tmp
+            prod = None
+            for x in reversed(ops[:i]):
+                t = _touches(x, src, noalias_args)
+                if t is None:
+                    continue
+                xi = _ew_loop(x)
+                if (
+                    t == "write"
+                    and xi is not None
+                    and not any(b == src for _, b in xi["reads"])
+                ):
+                    prod = x
+                break
+            if prod is None:
+                continue
+            j = ops.index(prod)
+            if any(
+                _touches(x, dst, noalias_args) or _touches(x, src, noalias_args)
+                for x in ops[j + 1 : i]
+            ):
+                continue
+            # the producer writes the destination: an alloc made after the
+            # producer moves before it (it takes no operands); a view made
+            # after it forwards nothing
+            if _defined_in(dst, ops[j:]):
+                owner = OpResult(dst).owner
+                if owner.name != "memref.alloc" or len(owner.operands):
+                    continue
+                owner.move_before(prod.operation)
+            # dead after the copy: the next op touching it writes it whole
+            dead = True
+            for x in ops[i + 1 :]:
+                t = _touches(x, src, noalias_args)
+                if t is None:
+                    continue
+                xi = _ew_loop(x)
+                dead = (
+                    t == "write"
+                    and xi is not None
+                    and not any(b == src for _, b in xi["reads"])
+                )
+                break
+            if not dead:
+                continue
+            pi = _ew_loop(prod)
+            for sv, b in pi["writes"]:
+                if b == src:
+                    sv.operands[0] = dst
+            _erase_loop(c)
+            return True
+    return False
+
+
+def _defined_in(v, ops):
+    """Whether view `v`, or a view or buffer it is made from, is the result of
+    one of `ops`."""
+    from air.ir import OpResult
+
+    while True:
+        try:
+            owner = OpResult(v).owner
+        except ValueError:
+            return False
+        if any(o.operation == owner for o in ops):
+            return True
+        if owner.name not in _VIEW_OPS:
+            return False
+        v = owner.operands[0]
+
+
+def _erase_loop(loop):
+    """Erase loop `loop` (nothing uses its results)."""
+    loop.erase()
+
+
+def _drop_dead_temps(block):
+    """Buffers of `block` only written (or only allocated and freed)."""
+    changed = True
+    while changed:
+        changed = False
+        for o in list(block.operations):
+            if o.name != "memref.alloc":
+                continue
+            v = o.results[0]
+            users = [u.owner for u in v.uses]
+            loops = []
+            ok = True
+            for u in users:
+                if u.name == "memref.dealloc":
+                    continue
+                if u.name == "memref.subview":
+                    parent = u.parent
+                    info = _ew_loop(parent) if parent is not None else None
+                    if info is None or any(b == v for _, b in info["reads"]):
+                        ok = False
+                        break
+                    loops.append(parent)
+                    continue
+                ok = False
+                break
+            if not ok:
+                continue
+            # written only: the loops that write it and nothing else
+            for lp in loops:
+                info = _ew_loop(lp)
+                if info and len(info["writes"]) == 1 and not info["reads"]:
+                    continue
+                if info and info["copy"] is not None and info["copy"][1] == v:
+                    continue
+                ok = False
+            if not ok:
+                continue
+            for lp in {id(x): x for x in loops}.values():
+                lp.erase()
+            for u in [u.owner for u in v.uses]:
+                u.erase()
+            o.erase()
+            changed = True
+
+
+def _fold_views(block):
+    """In `block`'s elementwise loops, reads and writes of a view [iv, step)
+    as reads and writes of its buffer at iv (air.api's form)."""
+    for lp in list(block.operations):
+        info = _ew_loop(lp)
+        if info is None:
+            continue
+        body = lp.regions[0].blocks[0]
+        iv = body.arguments[0]
+        for o in list(body.operations):
+            if o.name == "vector.transfer_read":
+                sv = o.operands[0].owner
+                o.operands[0] = sv.operands[0]
+                o.operands[1] = iv
+            elif o.name == "vector.transfer_write":
+                sv = o.operands[1].owner
+                o.operands[1] = sv.operands[0]
+                o.operands[2] = iv
+        for o in list(body.operations):
+            if o.name == "memref.subview" and not list(o.results[0].uses):
+                o.erase()
+
+
+def _narrow_bf16_minmax(block):
+    """Max and min Triton computes in f32 on bf16 values (its promotion of
+    bf16 arithmetic) as bf16 ops, as air.api writes them: exact, since a max
+    or min picks one of its operands. `truncf(max(extf a, extf b))` is
+    `max(a, b)`; `max(extf a, c)` with c a bf16 value is `extf(max(a, c))`."""
+    import numpy as np
+    from air.dialects import arith
+    from air.ir import BF16Type, DenseElementsAttr, FloatAttr, InsertionPoint, OpResult
+    from air.ir import Operation, VectorType
+
+    kinds = ("arith.maximumf", "arith.minimumf", "arith.maxnumf", "arith.minnumf")
+
+    def ext_src(v):
+        try:
+            o = OpResult(v).owner
+        except ValueError:
+            return None
+        if o.name == "arith.extf" and "bf16" in str(o.operands[0].type):
+            return o.operands[0]
+        return None
+
+    def bf16_const(v):
+        try:
+            o = OpResult(v).owner
+        except ValueError:
+            return None
+        if o.name != "arith.constant":
+            return None
+        try:
+            d = DenseElementsAttr(o.attributes["value"])
+            if not d.is_splat:
+                return None
+            x = FloatAttr(d.get_splat_value()).value
+        except (ValueError, TypeError):
+            return None
+        b = float(np.float32(x).astype(np.float32))
+        import ml_dtypes
+
+        if float(np.float32(ml_dtypes.bfloat16(b))) != b:
+            return None
+        return x
+
+    for o in [x for x in _walk_ops(block.owner) if x.name in kinds]:
+        if "f32" not in str(o.results[0].type) or "vector" not in str(
+            o.results[0].type
+        ):
+            continue
+        a, b = o.operands
+        sa, sb = ext_src(a), ext_src(b)
+        if sa is None:
+            continue
+        vt = VectorType(sa.type)
+        with InsertionPoint(o):
+            if sb is not None:
+                other = sb
+            else:
+                c = bf16_const(b)
+                if c is None:
+                    continue
+                other = arith.ConstantOp(
+                    vt,
+                    DenseElementsAttr.get_splat(vt, FloatAttr.get(BF16Type.get(), c)),
+                ).result
+            narrow = Operation.create(o.name, results=[vt], operands=[sa, other]).result
+            wide = arith.ExtFOp(o.results[0].type, narrow).result
+        o.results[0].replace_all_uses_with(wide)
+        o.erase()
+    # truncf(extf(x)) -> x
+    for o in [x for x in _walk_ops(block.owner) if x.name == "arith.truncf"]:
+        s = ext_src(o.operands[0])
+        if s is not None and s.type == o.results[0].type:
+            o.results[0].replace_all_uses_with(s)
+            o.erase()
+    for o in [x for x in _walk_ops(block.owner) if x.name == "arith.extf"]:
+        if not list(o.results[0].uses):
+            o.erase()
+
+
+def _core_vector_code(m):
+    """The herds' and their out-of-line functions' elementwise code in air.api's
+    form (see above)."""
+    from air.ir import Location
+
+    with m.context, Location.unknown():
+        _core_vector_code_in(m)
+
+
+def _core_vector_code_in(m):
+    funcs = [
+        f
+        for f in m.body.operations
+        if f.operation.name == "func.func" and len(f.regions[0].blocks)
+    ]
+    for f in funcs:
+        helper = "air.core_helper" in f.attributes
+        noalias = helper and "air.noalias_args" in f.attributes
+
+        def visit(b, nested):
+            # a block, then the blocks of the ops it still has: a loop the
+            # rewrites of this block erase takes its blocks with it
+            _rewrite_core_block(b, noalias)
+            if nested:
+                for o in list(b.operations):
+                    for r in o.regions:
+                        for bb in r.blocks:
+                            visit(bb, True)
+
+        if helper:
+            visit(f.regions[0].blocks[0], False)
+        for h in _ops_named(f.operation, "air.herd"):
+            for r in h.regions:
+                for b in r.blocks:
+                    visit(b, True)
+
+
+def _rewrite_core_block(b, noalias):
+    """_core_vector_code's rewrites of one block's top-level ops."""
+    _narrow_bf16_minmax(b)
+    # each round erases a loop or moves a read onto another buffer: more
+    # rounds than that can make is a bug, not a slow block
+    n = len(list(b.operations))
+    rounds = 0
+    while _forward_block(b, noalias):
+        rounds += 1
+        if rounds > 4 * n * n + 16:
+            raise RuntimeError("core vector code: copy forwarding does not converge")
+    _drop_dead_temps(b)
+    _fold_views(b)
+
+
+def _check_space_herd_ints(seg, size):
+    """In an iteration space of more than one segment (air.segment with a size), a
+    herd takes no run-time int: AIR writes no herd parameter (RTP) for any instance
+    of such a space, so each core waits for its parameter forever. An int a herd is
+    passed must come from constants and the segment's own index (air.segment_id).
+    Drop this check once mlir-air#2882 is fixed."""
+    from air.ir import Block, DenseI32ArrayAttr, IndexType, IntegerType
+
+    if math.prod(size) <= 1:
+        return
+    body = seg.regions[0].blocks[0]
+    nsizes = list(DenseI32ArrayAttr(seg.attributes["operandSegmentSizes"]))[1]
+    # its block arguments: the instance's index and the extents (one each a
+    # dimension), then its args (run-time)
+    args = list(body.arguments)[2 * nsizes :]
+
+    def runtime(v):
+        if isinstance(v.owner, Block):
+            return v.owner == body and any(v == a for a in args)
+        op = v.owner
+        if op.name == "arith.constant":
+            return False
+        if op.name.startswith(("arith.", "affine.")):
+            return any(runtime(x) for x in op.operands)
+        return True
+
+    for h in _ops_named(seg, "air.herd"):
+        for v in h.operands:
+            if isinstance(v.type, (IntegerType, IndexType)) and runtime(v):
+                raise ValueError(
+                    f"herd {h.attributes['sym_name']}: in an iteration space of "
+                    f"{math.prod(size)} segments (air.segment), a herd takes no "
+                    "run-time int (AIR sets no herd parameter for such a space, "
+                    "mlir-air#2882); pass it a constexpr, or air.segment_id"
+                )
+
+
+def _herd_of(op):
+    """The air.herd around `op`, or None."""
+    p = op.parent
+    while p is not None:
+        if p.name == "air.herd":
+            return p
+        p = p.parent
+    return None
+
+
+def _erase_dead_casts(v):
+    """The cast ops behind `v` that nothing uses any more."""
+    from air.ir import OpResult
+
+    while True:
+        try:
+            c = OpResult(v).owner
+        except ValueError:
+            return
+        if len(list(v.uses)) or c.name not in (
+            "memref.cast",
+            "memref.memory_space_cast",
+            "memref.reinterpret_cast",
+        ):
+            return
+        v = c.operands[0]
+        c.erase()
+
+
+def _type_helper_args(m):
+    """The core's out-of-line functions (air.core_helper, after
+    _rank_helper_args) as air.api's air.function(minsize=True) declares one:
+    a buffer parameter every call passes a whole buffer of one static type to,
+    and that the function reads only as that whole buffer, takes that type;
+    when every call passes distinct buffers, the parameters are llvm.noalias
+    (and the function is marked air.noalias_args); the function is kept out
+    of line and compiled for size (internal, no_inline, minsize, optsize)."""
+    from air.ir import ArrayAttr, Attribute, DenseI64ArrayAttr, DictAttr
+    from air.ir import FunctionType, MemRefType, StringAttr, TypeAttr, UnitAttr
+
+    helpers = {
+        StringAttr(f.attributes["sym_name"]).value: f
+        for f in m.body.operations
+        if f.operation.name == "func.func" and "air.core_helper" in f.attributes
+    }
+    if not helpers:
+        return
+    calls = {}
+    for op in _walk_ops(m.operation):
+        if op.name == "func.call":
+            callee = str(op.attributes["callee"]).lstrip("@").strip('"')
+            if callee in helpers:
+                calls.setdefault(callee, []).append(op)
+    from air.ir import Location
+
+    with m.context, Location.unknown():
+        _type_helpers(helpers, calls)
+
+
+def _type_helpers(helpers, calls):
+    from air.ir import ArrayAttr, Attribute, DenseI64ArrayAttr, DictAttr
+    from air.ir import FunctionType, MemRefType, StringAttr, TypeAttr, UnitAttr
+
+    for name, f in helpers.items():
+        cs = calls.get(name, [])
+        block = f.regions[0].blocks[0]
+        ft = FunctionType(TypeAttr(f.attributes["function_type"]).value)
+        ins = list(ft.inputs)
+        for i, a in enumerate(block.arguments):
+            if not isinstance(a.type, MemRefType) or not cs:
+                continue
+            roots = [_root(c.operands[i]) for c in cs]
+            types = {str(r.type) for r in roots}
+            if len(types) != 1 or not isinstance(roots[0].type, MemRefType):
+                continue
+            t = MemRefType(roots[0].type)
+            if not t.has_static_shape or "strided" in str(t):
+                continue
+            shape = list(t.shape)
+            casts = [u.owner for u in a.uses]
+            if not casts or any(
+                c.name != "memref.reinterpret_cast"
+                or list(DenseI64ArrayAttr(c.attributes["static_offsets"])) != [0]
+                or list(DenseI64ArrayAttr(c.attributes["static_sizes"])) != shape
+                or list(DenseI64ArrayAttr(c.attributes["static_strides"]))
+                != _strides(shape)
+                or len(c.operands) != 1
+                for c in casts
+            ):
+                continue
+            a.set_type(t)
+            ins[i] = t
+            for c in casts:
+                c.results[0].replace_all_uses_with(a)
+                c.erase()
+            for c, r in zip(cs, roots):
+                old = c.operands[i]
+                c.operands[i] = r
+                _erase_dead_casts(old)
+        f.attributes["function_type"] = TypeAttr.get(
+            FunctionType.get(ins, list(ft.results))
+        )
+
+        # distinct buffers at every call: no parameter aliases another
+        def distinct_roots(c):
+            rs = [_root(v) for v in c.operands if isinstance(v.type, MemRefType)]
+            return all(
+                rs[x] != rs[y] for x in range(len(rs)) for y in range(x + 1, len(rs))
+            )
+
+        distinct = all(distinct_roots(c) for c in cs)
+        if cs and distinct:
+            f.attributes["arg_attrs"] = ArrayAttr.get(
+                [
+                    (
+                        DictAttr.get({"llvm.noalias": UnitAttr.get()})
+                        if isinstance(t, MemRefType)
+                        else DictAttr.get({})
+                    )
+                    for t in ins
+                ]
+            )
+            f.attributes["air.noalias_args"] = UnitAttr.get()
+        # named by its Python function, as air.api names an air.function
+        # (unless another function has that name)
+        short = re.search(
+            r"([A-Za-z_][A-Za-z0-9_]*?)__(?=[^.]|$)", name.rsplit(".", 1)[-1]
+        )
+        short = short.group(1) if short else name.rsplit(".", 1)[-1]
+        taken = {
+            StringAttr(g.attributes["sym_name"]).value
+            for g in f.parent.regions[0].blocks[0].operations
+            if "sym_name" in g.attributes
+        }
+        if short != name and short not in taken:
+            f.attributes["sym_name"] = StringAttr.get(short)
+            for c in cs:
+                c.attributes["callee"] = Attribute.parse(f"@{short}")
+        f.attributes["llvm.linkage"] = Attribute.parse("#llvm.linkage<internal>")
+        f.attributes["llvm.no_inline"] = UnitAttr.get()
+        f.attributes["llvm.passthrough"] = ArrayAttr.get(
+            [StringAttr.get("minsize"), StringAttr.get("optsize")]
+        )
 
 
 def _rank_helper_args(m):
@@ -1843,9 +3279,35 @@ def _allocate_locals(ttshared, args):
             if o.operation.name == "func.func" and len(o.regions[0].blocks)
         )
         block = f.regions[0].blocks[0]
+        # where a buffer allocated in a loop was (superkernel_jit's
+        # air.scope.<n> calls): allocated there, freed at the end of its block
+        marks = {}
+        for op in _walk_ops(f.operation):
+            if op.name == "func.call":
+                callee = FlatSymbolRefAttr(op.attributes["callee"]).value
+                if callee.startswith("air.scope."):
+                    marks[callee] = op
+        frees = {}  # block -> allocations, in order
+        # (the buffers at the function's start in the kernel's order: each
+        # before the op that was first)
+        first_op = list(block.operations)[0]
+        tops = []
         for i, b in own:
-            with InsertionPoint.at_block_begin(block):
-                a = memref.AllocOp(MemRefType.get([b.n], Type.parse(b.dtype)), [], [])
+            # (superkernel_jit._scope_symbol's name for it)
+            mark = marks.pop("air.scope." + b.symbol.replace(".", "_"), None)
+            if mark is None:
+                with InsertionPoint(first_op):
+                    a = memref.AllocOp(
+                        MemRefType.get(list(b.shape), Type.parse(b.dtype)), [], []
+                    )
+                tops.append(a)
+            else:
+                with InsertionPoint(mark):
+                    a = memref.AllocOp(
+                        MemRefType.get(list(b.shape), Type.parse(b.dtype)), [], []
+                    )
+                frees.setdefault(id(mark.parent), (mark.parent, []))[1].append(a)
+                mark.erase()
             a.attributes["air.local"] = StringAttr.get(b.symbol)
             arg = block.arguments[i]
             for u in list(arg.uses):
@@ -1913,6 +3375,24 @@ def _allocate_locals(ttshared, args):
                 op.results[0].replace_all_uses_with(cast.result)
                 op.erase()
             arg.replace_all_uses_with(a.result)
+        # the function's own buffers freed at its end, last first (as
+        # air.api's herd body frees them: a buffer a core's code no longer
+        # uses keeps its place)
+        ret = list(block.operations)[-1]
+        for a in reversed(tops):
+            with InsertionPoint(ret):
+                memref.DeallocOp(a.result)
+        # freed last first, before the block's terminator (as air.api)
+        for parent, allocs in frees.values():
+            term = list(parent.regions[0].blocks[0].operations)[-1]
+            for a in reversed(allocs):
+                with InsertionPoint(term):
+                    memref.DeallocOp(a.result)
+        for o in list(m.body.operations):
+            if o.operation.name == "func.func" and StringAttr(
+                o.attributes["sym_name"]
+            ).value.startswith("air.scope."):
+                o.operation.erase()
         return str(m)
 
 

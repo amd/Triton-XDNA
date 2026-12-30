@@ -192,7 +192,7 @@ def _allow_fp_contraction(ttsharedir: str) -> str:
 def _optimize_ttsharedir(ttsharedir: str, metadata):
     pattern = r"func.func @(\w+)\(.+"
     matches = re.findall(pattern, ttsharedir)
-    assert len(matches) == 1
+    assert len(matches) == 1, f"one public kernel function, found {matches}"
     metadata["name"] = matches[0]
     return bfp16_rewrite.rewrite(ttsharedir)
 
