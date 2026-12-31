@@ -1,28 +1,34 @@
-# Muse Glimmer 1.5 30B Q4NX prefill on the NPU, every device build and host step from Triton.
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# SPDX-License-Identifier: MIT
 #
-#   make build      The NPU builds (the GEMMs, the flash attention variants) into FUSED_DIR
-#   make prefill    300 tokens against the PyTorch reference (logits cosine, next token)
-#   make profile    Prefill timing at 1024, 2048 and 4096 tokens ([bench] lines)
-#   make test       The host steps against PyTorch (pytest; no NPU, no weights)
+# Muse Glimmer 1.5 30B Q4NX through the shared harness: the prefill on the NPU,
+# the decode on the iGPU.
 #
-# From the repo root first (a virtualenv):
+#   make run             One prompt, N_TOKENS of output  <-- start here
+#   make prefill         Prefill only + the first-token gate
+#   make bench           Prefill timing at 1024, 2048 and 4096 tokens
+#   make test            The host steps and the decode's pieces against PyTorch
 #
-#   source sandbox/bin/activate
+# Run these two lines FIRST, from the repo root, in a virtualenv:
+#
+#   source sandbox/bin/activate          # or however your venv is named
 #   source /opt/xilinx/xrt/setup.sh && source utils/env_setup.sh
+#
+# The NPU devices are built from Triton on first use and cached. There is no
+# mlir-air decode to build, so `make compile-decode` and DECODE=npu do not
+# apply, and nothing reads mlir-air's sources.
 
-FUSED_DIR ?= $(CURDIR)/build
-LLM_Q4NX  := $(abspath $(dir $(lastword $(MAKEFILE_LIST)))../llm_q4nx)
+MODEL_NAME := muse-glimmer15-30b
+TITLE      := Muse Glimmer 1.5 30B
+PROMPT     ?= The capital of France is
+AIR_SRC    :=
 
-.PHONY: build prefill profile test
+include $(dir $(lastword $(MAKEFILE_LIST)))../llm_q4nx/q4nx.mk
 
-build:
-	cd $(LLM_Q4NX) && python -m muse_superkernel.prefill build $(FUSED_DIR)
+.PHONY: bench test
 
-prefill:
-	cd $(LLM_Q4NX) && python -m muse_superkernel.prefill run $(FUSED_DIR) --prompt-len 300
-
-profile:
-	cd $(LLM_Q4NX) && python -m muse_superkernel.prefill run $(FUSED_DIR) --lengths 1024,2048,4096 --runs 3
+bench: preflight
+	@cd $(shared) && $(PYTHON) -m muse_superkernel.prefill bench --lengths 1024,2048,4096
 
 test:
-	cd $(LLM_Q4NX) && python test_muse_superkernel_host.py
+	@cd $(shared) && $(PYTHON) test_muse_superkernel_host.py && $(PYTHON) test_muse_superkernel_decode.py

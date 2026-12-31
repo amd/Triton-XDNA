@@ -1,7 +1,7 @@
-# Muse Glimmer 1.5 30B (Q4NX prefill, Triton superkernels)
+# Muse Glimmer 1.5 30B (Q4NX: NPU prefill, iGPU decode)
 
-mlir-air's Muse Glimmer prefill as a Triton program: every NPU
-build, every host step and the orchestration written in Triton.
+mlir-air's Muse Glimmer prefill as a Triton program on the NPU, and the decode on the iGPU: every NPU build, every
+host step, every iGPU kernel and the orchestration written in Triton.
 
 - **The GEMMs** (`../llm_q4nx/muse_superkernel/gemm.py`): mlir-air's run-time shape bfp16 GEMM (`rt_gemm`), one
   `tl.extra.air` superkernel per row count. Each core's inner loop is the generated microkernel mlir-air links
@@ -19,27 +19,40 @@ build, every host step and the orchestration written in Triton.
   wrote are synced back. The schedule is mlir-air's run-time shape prefill's: the next GEMM's K pieces start before the host
   folds the last ones, and a half's attention runs while the other half's GEMMs do.
 
-How it is checked:
+- **The decode** (`decode.py`): one token at a time on the iGPU, every operator a Triton kernel of
+  `../llm_q4nx/gpu_kernels.py`. The projections are GEMVs that read the bundle's Q4_K blocks (kept on the iGPU by
+  row, Codec M): q | k | v | gate as one matrix, the MLP's gate | up as another, SiLU(gate) * up taken in the down
+  GEMV's load. The head norms, RoPE and the cache append are one launch; the attention reads the cache in place,
+  from the window's first row on a sliding layer.
+- **The KV cache** is `dense_kv_layout`'s slab in pages the host and the iGPU share
+  (`triton.backends.amd_triton_npu.shared`): the prefill's host steps write each layer's K and V rows there, and
+  the decode starts from them in place.
 
-- `make test` checks each host step against PyTorch (pytest; no NPU, no weights).
-- `make prefill` runs a prompt and compares the last position's logits with `reference.py`, the model in PyTorch
-  (float32, on the dequantized weights): their cosine and the next token.
-- The devices follow mlir-air's designs at the commit `utils/mlir-air-hash.txt` pins; building both and comparing
-  the device configuration, runtime sequence and core disassembly is how a change to either is checked against
-  the other.
-
-Everything comes from the installed wheels: the generated microkernels from mlir-air's `air.generators`, the
-weights and tokenizer from the model's Hub repository; no mlir-air sources are needed.
+It runs through the Q4NX harness shared by the other examples (`../llm_q4nx/harness.py`, `muse_prefill.py`,
+`muse_superkernel/decoder.py`); the NPU devices are built from Triton on first use and cached.
 
 ```sh
 source sandbox/bin/activate
 source /opt/xilinx/xrt/setup.sh && source utils/env_setup.sh
 cd examples/muse_glimmer15_30b_q4nx
-make build      # the NPU builds into FUSED_DIR (default ./build)
-make prefill    # 300 tokens vs the PyTorch reference
-make profile    # [bench] lines at 1024, 2048, 4096 tokens
-make test       # host steps vs PyTorch (pytest; no NPU, no weights)
+make run        # one prompt, N_TOKENS of output (prefill on the NPU, decode on the iGPU)
+make prefill    # the prefill alone, gated on the first token
+make bench      # prefill timing at 1024, 2048 and 4096 tokens
+make test       # host steps (no NPU) and the decode's cache and attention (iGPU) vs PyTorch; no weights
 ```
 
-The weights are FastFlowLM's `model.q4nx` (FastFlowLM/Muse-Glimmer-1.5-30B-NPU2, pinned revision), from the Hub or
-`$Q4NX_MODEL_SOURCE` (`model.py`).
+How it is checked (`scripts/run_llm_gates.py`, nightly):
+
+- `make run`'s 10-token greedy continuation of the canonical prompt against the PyTorch reference's
+  (`config.EXPECT_IDS`; `reference.py` is the model in float32 on the dequantized weights).
+- A 300-token prompt's prefill against the reference: the last position's logits, their cosine and the next
+  token (`python -m muse_superkernel.prefill check --prompt-len 300`).
+- `make test`'s host steps and decode pieces against PyTorch.
+- The devices follow mlir-air's designs at the commit `utils/mlir-air-hash.txt` pins; building both and comparing
+  the device configuration, runtime sequence and core disassembly is how a change to either is checked against
+  the other.
+
+Everything comes from the installed wheels: the generated microkernels from mlir-air's `air.generators`, the
+weights and tokenizer from the model's Hub repository; no mlir-air sources are needed. The weights are
+FastFlowLM's `model.q4nx` (FastFlowLM/Muse-Glimmer-1.5-30B-NPU2, pinned revision), from the Hub or
+`$Q4NX_MODEL_SOURCE` (`muse_superkernel/model.py`).

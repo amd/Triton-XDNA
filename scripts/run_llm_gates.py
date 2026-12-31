@@ -63,6 +63,10 @@ MODELS = {
     # Mixture of experts with hyper-connections and Gated DeltaNet layers; no
     # mlir-air decode, and its placements are `--backend` rows.
     "qwen4_35b_a3b_q4nx": "qwen4-35b-a3b",
+    # Its decode is on the iGPU, from the KV cache the NPU prefill writes in
+    # pages the host and the iGPU share. Nightly only: its reference checks are
+    # slow.
+    "muse_glimmer15_30b_q4nx": "muse-glimmer15-30b",
 }
 
 # The dense models `--prefill-engine triton-fused` runs (fp_superkernel), by
@@ -168,11 +172,13 @@ def plan(ex, spec, fused):
         bool(spec.superkernel_decoder)
         and os.environ.get("AMD_TRITON_NPU_RUNTIME") != "hsa"
     )
+    # A decode on the iGPU needs it visible.
+    default_env = SHOW_IGPU if ex == "muse_glimmer15_30b_q4nx" else HIDE_IGPU
     cases = [
         # The defaults: the triton-fused prefill where the model has it
         # (mlir-air's fused prefill for the other fused models), and the
         # default decode, gated on the recorded continuation.
-        Case("default", entry + gen, d, HIDE_IGPU, npu_decode=not sk_default),
+        Case("default", entry + gen, d, default_env, npu_decode=not sk_default),
     ]
     # A model with an mlir-air decode as well as the superkernel one.
     both = bool(spec.superkernel_decoder) and spec.driver_api != "superkernel"
@@ -351,6 +357,36 @@ def plan(ex, spec, fused):
                 "qwen4-igpu", [sys.executable, "test_qwen4_igpu.py"], SHARED, SHOW_IGPU
             )
         )
+    if ex == "muse_glimmer15_30b_q4nx":
+        # The host steps and the decode's cache and attention against PyTorch;
+        # a 300-token prompt's prefill against the PyTorch reference.
+        cases += [
+            Case(
+                "muse-host",
+                [sys.executable, "test_muse_superkernel_host.py"],
+                SHARED,
+                HIDE_IGPU,
+            ),
+            Case(
+                "muse-decode",
+                [sys.executable, "test_muse_superkernel_decode.py"],
+                SHARED,
+                SHOW_IGPU,
+            ),
+            Case(
+                "muse-prefill",
+                [
+                    sys.executable,
+                    "-m",
+                    "muse_superkernel.prefill",
+                    "check",
+                    "--prompt-len",
+                    "300",
+                ],
+                SHARED,
+                SHOW_IGPU,
+            ),
+        ]
     if both:
         # The Triton prefill and this repo's superkernel decode, gated on the
         # same continuation. Triton builds the decode: no mlir-air build.

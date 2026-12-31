@@ -18,8 +18,9 @@ A buffer the device and the host share in parts is passed as a region (`Buffer.r
 buffer, a chunk's K tiles of the down GEMM's A, a block's rows of the attention's operands -- so a use waits for,
 and syncs, only its part.
 
-    python -m muse_superkernel.prefill build BUILD_DIR
-    python -m muse_superkernel.prefill run BUILD_DIR [--prompt-len N | --lengths 1024,2048,4096 --runs 3]
+    python -m muse_superkernel.prefill build OUT
+    python -m muse_superkernel.prefill check [--prompt-len N]
+    python -m muse_superkernel.prefill bench [--lengths 1024,2048,4096]
 """
 
 import sys
@@ -82,16 +83,31 @@ def _gu_blocks(gate, up, units):
     return out.reshape(-1, ncb, W.Q4K_BYTES)
 
 
+class HostKV:
+    """The layers' K and V rows on the host, as `dense_kv_layout` lays out one group: layer j's (K, V), each
+    [max_len, NKV * DH] bf16 bits (`decode.KVCache` is the same in pages the iGPU shares).
+    """
+
+    def __init__(self, n_layers, max_len):
+        self.rows = np.zeros((n_layers, 2, max_len, W.NKV * W.DH), np.uint16)
+
+    def host(self, j):
+        return self.rows[j, 0], self.rows[j, 1]
+
+
 class Prefill:
     """prefill(ids) -> the prompt's hidden states after the last layer, float32 [n, d], on the devices in
-    `build_dir` (build.build) and the weights `w` (model.Weights)."""
+    `build_dir` (build.build) and the weights `w` (model.Weights). Each layer's K (normed, roped) and V rows go
+    to `kv` (a decode's `decode.KVCache`, so that the decode continues from them in place), or to a `HostKV`.
+    """
 
     eps, post_eps = W.EPS, W.POST_EPS
 
-    def __init__(self, build_dir, w, layers=None):
+    def __init__(self, build_dir, w, layers=None, kv=None):
         self.w = w
         self.max_len = TA.MAX_LEN
         self.layers = list(range(W.N_LAYERS)) if layers is None else list(layers)
+        self.kv = HostKV(len(self.layers), self.max_len) if kv is None else kv
         self.prog = FusedProgram(build_dir, B.NAME)
         split = {"gu": B.GU_SPLIT}
         self.gx = {
@@ -282,7 +298,6 @@ class Prefill:
             raise ValueError(f"prompt of {n} tokens exceeds max_len {self.max_len}")
         x = H.rms(np.asarray(self.w.embed(ids), np.float32), None, W.EPS)
         chunks = [(r0, min(CHUNK, n - r0)) for r0 in range(0, n, CHUNK)]
-        self.kv = {}
         with self.prog:
             for r0, r1 in TA.blocks(n):
                 self._run(x, r0, r1, chunks)
@@ -383,12 +398,11 @@ class Prefill:
     def _attention_pre(self, j, cs, rc, r0, t):
         """Rows [r0, r0 + t) (rows rc on of the half's C buffers) of the q | gate | k | v GEMM summed into qg;
         their q (normed, roped but on a full layer, scaled to log2 units by log2e / sqrt(dh)) and K (likewise) and
-        V into the attention's operands, K and V also kept (the decode's history)."""
+        V into the attention's operands, K and V also into the layer's rows of `kv`."""
         L, nm = self.layers[j], self.norms[j]
         full = W.is_full(L)
-        nkv = W.NKV * W.DH
-        kb = np.empty((t, nkv), np.uint16)
-        vb = np.empty((t, nkv), np.uint16)
+        ks, vs = self.kv.host(j)
+        kb, vb = ks[r0 : r0 + t], vs[r0 : r0 + t]
         b0, b1 = r0 // 64, -(-(r0 + t) // 64)
         qp = self.qp.region(
             [((h * self.nb + b0) * OP, (h * self.nb + b1) * OP) for h in range(W.NQ)]
@@ -423,9 +437,6 @@ class Prefill:
             kb,
             vb,
         )
-        kv = self.kv.setdefault(j, ([], []))
-        kv[0].append(kb)
-        kv[1].append(vb)
 
     def _s_o(self, x, j, h):
         pa = self.pend.pop(("att", h))
@@ -551,44 +562,42 @@ def bench(pf, prompt, lengths, runs):
 
 
 def main():
-    """build BUILD_DIR, or run BUILD_DIR: the prefill of a prompt against the PyTorch reference (the last
-    position's logits, by cosine and next token), or [bench] lines at --lengths."""
+    """build OUT: every device into OUT. check: a prompt's prefill against the PyTorch reference (the last
+    position's logits, by cosine and next token). bench: [bench] lines at --lengths. check and bench run on the
+    cached build (`build.fused_prefill`)."""
     import argparse
 
-    if len(sys.argv) > 1 and sys.argv[1] == "build":
-        B.build(sys.argv[2])
-        return 0
     ap = argparse.ArgumentParser()
-    ap.add_argument("cmd", choices=["run"])
-    ap.add_argument("build_dir")
+    ap.add_argument("cmd", choices=["build", "check", "bench"])
+    ap.add_argument("out", nargs="?", help="build: the directory")
     ap.add_argument("--prompt", default="The capital of France is")
     ap.add_argument("--prompt-len", type=int, default=0, help="repeat to N tokens")
     ap.add_argument("--layers", type=int, default=W.N_LAYERS)
-    ap.add_argument("--runs", type=int, default=1)
-    ap.add_argument("--lengths", help="comma-separated prompt lengths: [bench] lines")
+    ap.add_argument("--runs", type=int, default=3)
+    ap.add_argument("--lengths", default="1024,2048,4096", help="bench: prompt lengths")
     args = ap.parse_args()
+    if args.cmd == "build":
+        B.build(args.out)
+        return 0
     w = W.Weights()
     base = w.tokenizer().encode(args.prompt).ids
 
     def prompt(n):
         return (base * (n // len(base) + 1))[:n]
 
-    if args.lengths:
-        pf = Prefill(args.build_dir, w)
-        bench(pf, prompt, [int(v) for v in args.lengths.split(",")], max(args.runs, 1))
+    build_dir = B.fused_prefill()["build_dir"]
+    if args.cmd == "bench":
+        pf = Prefill(build_dir, w)
+        bench(pf, prompt, [int(v) for v in args.lengths.split(",")], args.runs)
         return 0
     ids = prompt(args.prompt_len) if args.prompt_len else base
     layers = list(range(args.layers))
+    pf = Prefill(build_dir, w, layers)
     t0 = time.perf_counter()
-    pf = Prefill(args.build_dir, w, layers)
-    print(f"load {time.perf_counter() - t0:.1f} s")
-    for _ in range(args.runs):
-        pf.times = {}
-        t0 = time.perf_counter()
-        x = pf.prefill(ids)
-        dt = time.perf_counter() - t0
-        tms = {k: round(v, 3) for k, v in sorted(pf.times.items())}
-        print(f"{len(ids)} tokens: {dt:.3f} s ({len(ids) / dt:.1f} tok/s); host {tms}")
+    x = pf.prefill(ids)
+    dt = time.perf_counter() - t0
+    tms = {k: round(v, 3) for k, v in sorted(pf.times.items())}
+    print(f"{len(ids)} tokens: {dt:.3f} s; host {tms}")
     import torch
 
     from .reference import Reference

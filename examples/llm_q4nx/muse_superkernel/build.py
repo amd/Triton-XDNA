@@ -109,3 +109,21 @@ def build(out_dir):
         print("built", elf, f"{time.time() - t0:.0f} s", flush=True)
     spec.save(out, NAME)
     return out / f"{NAME}.ops.json"
+
+
+def complete(build_dir):
+    """Whether `build_dir` holds a whole build (its program, written last)."""
+    return (Path(build_dir) / f"{NAME}.ops.json").is_file()
+
+
+def fused_prefill(cache_root=None):
+    """Build (or reuse) every device, cached under a digest of what they are made of: this package's sources
+    (the superkernels, their schedules, the host steps), mlir-air's generators, and the compiler stack.
+    Returns ``build_dir`` and ``cached``."""
+    import triton_fused_build as TB
+
+    here = Path(__file__).parent
+    sources = sorted(p for p in here.iterdir() if p.suffix in (".py", ".mlir"))
+    params = ["muse-glimmer15-30b", TA.MAX_LEN]
+    name = f"muse-glimmer15-30b_{TB.fingerprint(params, sources, [TG.GENERATORS])}"
+    return TB.cached_build(name, build, complete, cache_root)
