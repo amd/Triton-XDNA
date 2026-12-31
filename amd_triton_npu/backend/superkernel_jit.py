@@ -455,6 +455,23 @@ def _inline_helpers(module, funcs, symbol):
     raise ValueError(f"{symbol}: helpers nested too deep to inline")
 
 
+def _token_ops(f, funcs):
+    """Kernel function `f`'s takes from and gives back to counting tokens
+    (calls of `air.token_op.*`, as tl.extra.air records them), by symbol:
+    the token's name, whether it is an acquire, and the amount."""
+    out = {}
+    for o in _walk(f):
+        if o.operation.name != "tt.call" or not _callee(o).startswith("air.token_op."):
+            continue
+        decl = funcs[_callee(o)]
+        out[_callee(o)] = dict(
+            token=_attr(decl, "air.token_name"),
+            acquire=bool(_attr(decl, "air.token_acquire")),
+            amount=_attr(decl, "air.token_amount"),
+        )
+    return out
+
+
 def _leaf_module(module, symbol, name):
     """The TTIR of the kernel `symbol` of `module` as a module of its own: a
     public function `name` with the functions it calls inlined (but the
@@ -490,10 +507,11 @@ def _leaf_module(module, symbol, name):
             continue  # (inlined into the kernel: its code is the kernel's)
         for o in _walk(funcs[s]):
             if o.operation.name == "tt.call" and _callee(o).startswith(
-                ("air.channel.", "air.herd_id.", "air.transfer.")
+                ("air.channel.", "air.herd_id.", "air.transfer.", "air.token_op.")
             ):
                 raise ValueError(
-                    f"{name}: a function it calls reads a herd id or a channel"
+                    f"{name}: a function it calls reads a herd id, a channel "
+                    "or a token"
                 )
     # bfp16 marks of the kernel's arguments, which the arguments' attributes
     # below are rebuilt with
@@ -534,11 +552,20 @@ def _leaf_module(module, symbol, name):
     _check_extern_buffers(funcs[symbol], funcs, name)
     # after the core's own buffers become arguments: a transfer may be of one
     transfers = _transfers_as_scalars(funcs[symbol], funcs, name)
+    tokens = _token_ops(funcs[symbol], funcs)
     for k, (_, _, _, mark, _) in enumerate(own):
         if mark is not None:
             marks[first + k] = mark
     texts = []
     for s in order:
+        if s in tokens:
+            # As a transfer's, a function of its own that the inliner leaves
+            # alone, for superkernel._lower_tokens to replace.
+            texts.append(
+                f'tt.func public @"{s}"() attributes {{noinline = true}} {{\n'
+                "  tt.return\n}"
+            )
+            continue
         if s in transfers:
             # A function of its own, which triton-shared needs a body for and
             # the inliner leaves alone; public, or triton-shared drops the
@@ -629,7 +656,7 @@ def _leaf_module(module, symbol, name):
     mod.context = ctx  # make_ttir's pass manager needs it, as in Triton's compile
     NPUBackend.make_ttir(mod, {}, None)
     own = [_Local(n, t, sym, shape) for sym, n, t, _, shape in own]
-    return str(mod), axes, chans, own, transfers
+    return str(mod), axes, chans, own, transfers, tokens
 
 
 def _check_extern_buffers(kernel, funcs, name):
@@ -709,6 +736,7 @@ def read(ttir, air_project_path, fp_fusion=False):
             if decl is not None and (
                 _attr(decl, "air.alloc_elements")
                 or _attr(decl, "air.channel_size")
+                or _callee(o).startswith("air.token.")
                 or _callee(o) in ("air.backend", "air.segment")
             ):
                 continue
@@ -822,10 +850,10 @@ def read(ttir, air_project_path, fp_fusion=False):
                 env[o.results[0]] = _SEG_ID[int(_callee(o).rsplit(".", 1)[1])]
                 continue
             if n == "tt.call" and (
-                _callee(o).startswith("air.channel.")
+                _callee(o).startswith(("air.channel.", "air.token."))
                 or _callee(o) in ("air.backend", "air.segment")
             ):
-                continue  # where a channel is declared, or the options given
+                continue  # where a channel or token is declared, or the options given
             if n.startswith("arith."):
                 try:
                     env[o.result] = _evaluate(o, env, name)
@@ -846,6 +874,17 @@ def read(ttir, air_project_path, fp_fusion=False):
             order.append(("segment", pending))
         if not parts:
             raise ValueError(f"{name}: the wave loop runs no air.herd")
+        # The counting tokens, each on a buffer made above.
+        for o in list(body.operations) + (
+            [] if loop is None else list(lbody.operations)
+        ):
+            if o.operation.name != "tt.call" or not _callee(o).startswith("air.token."):
+                continue
+            tname = _callee(o)[len("air.token.") :]
+            buf = env.get(o.operands[0])
+            if not isinstance(buf, Tensor) or not buf.onchip or buf.space != 2:
+                raise ValueError(f"token {tname}: on an L1 buffer from air.alloc")
+            sk.token(tname, buf, _attr(funcs[_callee(o)], "air.token_init"))
 
         # Herds of one name run in turn
         # on the same cores.
@@ -902,7 +941,10 @@ def read(ttir, air_project_path, fp_fusion=False):
                 kname = _kernel_name(sym)
                 if sym not in leaves:
                     leaves[sym] = _leaf_module(module, sym, kname)
-                leaf, axes, used, own, transfers = leaves[sym]
+                leaf, axes, used, own, transfers, tokens = leaves[sym]
+                for t in tokens.values():
+                    if t["token"] not in sk.tokens:
+                        raise ValueError(f"{kname}: token {t['token']} is not declared")
                 missing = [n for n in used if n not in chans]
                 missing += [
                     t["channel"]
@@ -949,6 +991,7 @@ def read(ttir, air_project_path, fp_fusion=False):
                     p["cores"],
                     transfers,
                     rounding_mode=p["rounding_mode"],
+                    token_ops=tokens,
                 )
         return sk, kinds
 
