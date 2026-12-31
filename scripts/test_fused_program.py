@@ -105,6 +105,32 @@ def devices(d, rng):
         "a program of devices: each op's output is right",
     )
 
+    # Two devices and room for one context: each call closes the other's,
+    # and an op's idle launch runs again once its device is reopened.
+    spec = ProgramSpec()
+    for t, dv in zip(TAGS, ("x", "y")):
+        name = f"add_{t}"
+        spec.xclbin(
+            dv, os.path.join(d, "dev.xclbin"), built["nargs"], {name: seqs[name]}
+        )
+        spec.ops[name] = dict(built["ops"][name], device=dv, seq=name)
+    spec.save(d, "evict")
+    prog = FusedProgram(d, "evict")
+    prog.CONTEXTS = 1
+    a, b = filled(prog, N, rng), filled(prog, N, rng)
+    outs = {t: prog.empty(N, bfloat16) for t in TAGS}
+    ok = True
+    with prog:
+        for _ in range(3):
+            for t in TAGS:
+                outs[t].host(write=True)[...] = 0
+                vecadd[(1,)](a, b, outs[t], t, N)
+                ok &= np.array_equal(outs[t].host(), ref(a, b))
+    check(
+        ok and len([c for c in prog.contexts() if c.ctx is not None]) == 1,
+        "past CONTEXTS: a device closed and reopened runs its op's launches again",
+    )
+
 
 def main():
     rng = np.random.default_rng(0)

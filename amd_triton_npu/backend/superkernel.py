@@ -2607,6 +2607,38 @@ def _root(v):
         return v
 
 
+def _is_arg(v):
+    from air.ir import BlockArgument
+
+    try:
+        BlockArgument(v)
+        return True
+    except ValueError:
+        return False
+
+
+def _origin(v):
+    """The buffer behind view `v`, through the arguments of the herds,
+    segments and launches around it to the operands they are given: a
+    function's argument, or a buffer the function allocates."""
+    from air.ir import BlockArgument
+
+    while True:
+        v = _root(v)
+        try:
+            a = BlockArgument(v)
+        except ValueError:
+            return v
+        op = a.owner.owner
+        if op.operation.name not in ("air.herd", "air.segment", "air.launch"):
+            return v
+        # (an op's last operands are its body's last arguments)
+        back = len(a.owner.arguments) - a.arg_number
+        if back > len(op.operands):
+            return v
+        v = op.operands[len(op.operands) - back]
+
+
 def _may_alias(a, b, noalias_args):
     """Whether buffers `a` and `b` may overlap: one root, or two arguments of
     a function not known to take distinct buffers."""
@@ -2640,6 +2672,18 @@ def _touches(op, buf, noalias_args):
                 if _may_alias(v, buf, noalias_args):
                     return "other"
     return None
+
+
+def _span(loop):
+    """The elements [lo, hi) an elementwise loop (`_ew_loop`) reads and
+    writes of each buffer it accesses: every step a view of `step` lanes at
+    the induction variable, the last one whole."""
+    lb, ub, st = (_const_index(v) for v in loop.operands[:3])
+    return lb, lb + max(0, -(-(ub - lb) // st)) * st
+
+
+def _covers(outer, inner):
+    return outer[0] <= inner[0] and inner[1] <= outer[1]
 
 
 def _is_temp(v):
@@ -2677,6 +2721,9 @@ def _forward_block(block, noalias_args):
                     break
                 if t_tmp == "read":
                     xi = _ew_loop(x)
+                    # elements the copy left alone hold the temporary's own
+                    if not _covers(_span(c), _span(x)):
+                        break
                     if t_src == "write" and any(
                         b != src and _may_alias(b, src, noalias_args)
                         for _, b in xi["writes"]
@@ -2710,6 +2757,13 @@ def _forward_block(block, noalias_args):
                 break
             if prod is None:
                 continue
+            # the producer writes the destination where, and only where, the
+            # copy would: the same elements, through the temporary itself
+            if _span(prod) != _span(c) or any(
+                b != src and _may_alias(b, src, noalias_args)
+                for _, b in _ew_loop(prod)["writes"]
+            ):
+                continue
             j = ops.index(prod)
             if any(
                 _touches(x, dst, noalias_args) or _touches(x, src, noalias_args)
@@ -2735,6 +2789,11 @@ def _forward_block(block, noalias_args):
                     t == "write"
                     and xi is not None
                     and not any(b == src for _, b in xi["reads"])
+                    and not any(
+                        b != src and _may_alias(b, src, noalias_args)
+                        for _, b in xi["writes"]
+                    )
+                    and _covers(_span(x), _span(prod))
                 )
                 break
             if not dead:
@@ -3108,11 +3167,14 @@ def _type_helpers(helpers, calls):
             FunctionType.get(ins, list(ft.results))
         )
 
-        # distinct buffers at every call: no parameter aliases another
+        # distinct buffers at every call: no parameter aliases another. Two
+        # parameters of the function making the call may be one buffer.
         def distinct_roots(c):
-            rs = [_root(v) for v in c.operands if isinstance(v.type, MemRefType)]
+            rs = [_origin(v) for v in c.operands if isinstance(v.type, MemRefType)]
             return all(
-                rs[x] != rs[y] for x in range(len(rs)) for y in range(x + 1, len(rs))
+                rs[x] != rs[y] and not (_is_arg(rs[x]) and _is_arg(rs[y]))
+                for x in range(len(rs))
+                for y in range(x + 1, len(rs))
             )
 
         distinct = all(distinct_roots(c) for c in cs)
@@ -3287,7 +3349,7 @@ def _allocate_locals(ttshared, args):
                 callee = FlatSymbolRefAttr(op.attributes["callee"]).value
                 if callee.startswith("air.scope."):
                     marks[callee] = op
-        frees = {}  # block -> allocations, in order
+        frees = []  # (block, its allocations in order)
         # (the buffers at the function's start in the kernel's order: each
         # before the op that was first)
         first_op = list(block.operations)[0]
@@ -3306,7 +3368,14 @@ def _allocate_locals(ttshared, args):
                     a = memref.AllocOp(
                         MemRefType.get(list(b.shape), Type.parse(b.dtype)), [], []
                     )
-                frees.setdefault(id(mark.parent), (mark.parent, []))[1].append(a)
+                # the block the allocation is in: a branch's own (an else
+                # region's is not its op's first)
+                at = mark.operation.block
+                entry = next((e for e in frees if e[0] == at), None)
+                if entry is None:
+                    entry = (at, [])
+                    frees.append(entry)
+                entry[1].append(a)
                 mark.erase()
             a.attributes["air.local"] = StringAttr.get(b.symbol)
             arg = block.arguments[i]
@@ -3383,8 +3452,8 @@ def _allocate_locals(ttshared, args):
             with InsertionPoint(ret):
                 memref.DeallocOp(a.result)
         # freed last first, before the block's terminator (as air.api)
-        for parent, allocs in frees.values():
-            term = list(parent.regions[0].blocks[0].operations)[-1]
+        for at, allocs in frees:
+            term = list(at.operations)[-1]
             for a in reversed(allocs):
                 with InsertionPoint(term):
                     memref.DeallocOp(a.result)

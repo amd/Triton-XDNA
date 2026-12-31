@@ -782,9 +782,17 @@ module {{
 _loops = [0]  # loops made, for SSA names of their own
 
 
-def loop_text(src, dst, op="copy", st="memref<32xbf16, 2>", dt="memref<32xbf16, 2>"):
-    """An elementwise loop over [0, 32) by 16: dst = src (`op` "copy"),
-    src + src ("twice") or a constant ("fill", src unused)."""
+def loop_text(
+    src,
+    dst,
+    op="copy",
+    st="memref<32xbf16, 2>",
+    dt="memref<32xbf16, 2>",
+    lo="%c0",
+    hi="%c32",
+):
+    """An elementwise loop over [lo, hi) (of 0, 16, 32) by 16: dst = src
+    (`op` "copy"), src + src ("twice") or a constant ("fill", src unused)."""
     n = _loops[0] = _loops[0] + 1
     view = "memref<16xbf16, strided<[1], offset: ?>, 2>"
     read = f"""
@@ -801,7 +809,7 @@ def loop_text(src, dst, op="copy", st="memref<32xbf16, 2>", dt="memref<32xbf16, 
             f"%w{n}",
         ),
     }[op]
-    return f"""      scf.for %i{n} = %c0 to %c32 step %c16 {{{val[0]}
+    return f"""      scf.for %i{n} = {lo} to {hi} step %c16 {{{val[0]}
         %d{n} = memref.subview {dst}[%i{n}] [16] [1] : {dt} to {view}
         vector.transfer_write {val[1]}, %d{n}[%c0] {{in_bounds = [true]}} : vector<16xbf16>, {view}
       }}
@@ -992,6 +1000,67 @@ def copy_forwarding():
         len(t) == 1 and len(S._ops_named(h, "scf.for")) == 2,
         "copy forwarding: a loop writing the source at another offset keeps "
         "the copy",
+    )
+
+    # (g) a copy of part of the temporary: a read of all of it reads the
+    # temporary's own values past the copy; a read inside the copy forwards
+    for rd_hi, want, what in (
+        ("%c32", False, "a read past a partial copy keeps reading the temporary"),
+        ("%c16", True, "a read within a partial copy reads the source"),
+    ):
+        m, h = run(
+            buf("%a")
+            + get("%a")
+            + buf("%t")
+            + get("%t")
+            + loop_text("%a", "%t", hi="%c16")
+            + buf("%o")
+            + get("%o")
+            + loop_text("%t", "%o", "twice", hi=rd_hi)
+            + put("%o")
+        )
+        a = S._ops_named(h, "memref.alloc")[0].results[0]
+        last = S._ops_named(h, "scf.for")[-1]
+        check((reads_of(last) == [a]) == want, f"copy forwarding: {what}")
+
+    # (h) a stored value copied out in part: the producer writes all of the
+    # temporary, the copy half of the destination
+    m, h = run(
+        buf("%a")
+        + get("%a")
+        + buf("%t")
+        + buf("%d")
+        + get("%d")
+        + loop_text("%a", "%t", "twice")
+        + loop_text("%t", "%d", hi="%c16")
+        + put("%d")
+    )
+    check(
+        len(S._ops_named(h, "scf.for")) == 2,
+        "copy forwarding: a partial copy of a stored value stays",
+    )
+
+    # (i) the temporary written again only in part after the copy: the
+    # producer's other elements are still read
+    m, h = run(
+        buf("%a")
+        + get("%a")
+        + buf("%t")
+        + buf("%d")
+        + loop_text("%a", "%t", "twice")
+        + loop_text("%t", "%d")
+        + loop_text("", "%t", "fill", hi="%c16")
+        + buf("%o")
+        + loop_text("%t", "%o", "twice")
+        + put("%d")
+        + put("%o")
+    )
+    t = S._ops_named(h, "memref.alloc")[1].results[0]
+    loops = S._ops_named(h, "scf.for")
+    check(
+        len(loops) == 4 and writes_of(loops[0]) == [t],
+        "copy forwarding: a temporary rewritten in part after the copy keeps "
+        "its producer",
     )
 
 
@@ -1276,6 +1345,62 @@ def helper_types():
             "helper types: internal, not inlined, minsize and optsize",
         )
     check(verifies(m), "helper types: the module verifies")
+
+    # Buffers a call is given through a herd's arguments are the herd's
+    # operands; two parameters of a function making the call may be one.
+    t16 = "memref<16xf32, 2 : i32>"
+    m = Module.parse(
+        "module {"
+        + helper("d")
+        + helper("s")
+        + helper("w")
+        + f"""
+  func.func private @o(%x: {t16}, %y: {t16}) attributes {{air.core_helper}} {{
+    %n = arith.constant 3 : i32
+    %r = memref.alloc() : {t16}
+"""
+        + ptr("%xa", "%x")
+        + ptr("%ya", "%y")
+        + ptr("%ra", "%r")
+        + call.format("w", "%xa", "%ya", "%ra")
+        + f"""    return
+  }}
+  func.func @f() {{
+    %c1 = arith.constant 1 : index
+    %p = memref.alloc() : {t16}
+    %q = memref.alloc() : {t16}
+    air.herd tile (%tx, %ty) in (%sx=%c1, %sy=%c1) args(%hp=%p, %hq=%q, %hs=%p) : {t16}, {t16}, {t16} {{
+      %n = arith.constant 3 : i32
+      %r = memref.alloc() : {t16}
+"""
+        + ptr("%pa", "%hp")
+        + ptr("%qa", "%hq")
+        + ptr("%sa", "%hs")
+        + ptr("%ra", "%r")
+        + call.format("d", "%pa", "%qa", "%ra")
+        + call.format("s", "%pa", "%sa", "%ra")
+        + """    }
+    return
+  }
+}
+"""
+    )
+    S._type_helper_args(m)
+    funcs = {
+        StringAttr(f.attributes["sym_name"]).value: f
+        for f in S._ops_named(m.operation, "func.func")
+    }
+    check(
+        "air.noalias_args" in funcs["d"].attributes
+        and "air.noalias_args" not in funcs["s"].attributes,
+        "helper types: a herd's arguments are its operands: distinct ones "
+        "noalias, one buffer given twice not",
+    )
+    check(
+        "air.noalias_args" not in funcs["w"].attributes
+        and "llvm.noalias" not in str(funcs["w"].attributes),
+        "helper types: two parameters of the calling function: no noalias",
+    )
 
 
 def main():

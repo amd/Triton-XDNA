@@ -41,6 +41,7 @@ segment's at a dynamic offset), as air.api's does.
 import hashlib
 import inspect
 import os
+import shutil
 import threading
 from pathlib import Path
 
@@ -133,7 +134,12 @@ class objects:
                     )
                 final = d / f"{self.name}.o"
                 os.replace(out, final)
-                done.write_text(final.name)
+                # the marker appears whole: another process sharing the cache
+                # reads it as soon as it exists
+                mark = tmp / "done"
+                mark.write_text(final.name)
+                os.replace(mark, done)
+                shutil.rmtree(tmp, ignore_errors=True)
             self._path = d / done.read_text()
         return self._path
 

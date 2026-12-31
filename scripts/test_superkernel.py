@@ -1048,6 +1048,33 @@ def loop_alloc(X, Y, n, S: tl.constexpr):
 
 
 @triton.jit
+def branch_alloc_core(n):
+    """A buffer allocated in the else branch of an if in a loop."""
+    offs = tl.arange(0, 32)
+    acc = air.alloc([32], tl.float32, memory_space=air.L1)
+    _get_32(acc)
+    for kk in range(n):
+        if kk % 2 == 0:
+            tl.store(acc + offs, tl.load(acc + offs) * 2.0)
+        else:
+            t = air.alloc([32], tl.float32, memory_space=air.L1)
+            _get_32(t)
+            tl.store(acc + offs, tl.load(acc + offs) + tl.load(t + offs))
+    air.ChannelPut("laOut", acc, sizes=[32])
+
+
+@triton.jit(do_not_specialize=["n"])
+def branch_alloc(X, Y, n, S: tl.constexpr):
+    air.Channel("laIn")
+    air.Channel("laOut")
+    for wave in range(1):
+        for i in range(n + 1):
+            air.ChannelPut("laIn", X, offsets=[i * 32], sizes=[32])
+        air.herd(branch_alloc_core, (n,), 1, S, name="branch_alloc")
+        air.ChannelGet("laOut", Y, offsets=[0], sizes=[32])
+
+
+@triton.jit
 def guard_core(X, CASE: tl.constexpr):
     buf = air.alloc([32], tl.float32, memory_space=air.L1)
     air.ChannelGet("gIn", buf, sizes=[32])
@@ -1843,6 +1870,27 @@ def run_frontend(script, proj):
         "with the core's own",
     )
 
+    text = module_text(branch_alloc, (x, y, 3), dict(S=script), proj + "_branch")
+    lines = text.splitlines()
+    at = next(i for i, ln in enumerate(lines) if "} else {" in ln)
+    other = "\n".join(region(lines, at))
+    t = re.search(r"(%\S+) = memref\.alloc\(\) \{air\.local", other)
+    check(
+        bool(t)
+        and f"memref.dealloc {t[1]} " in other
+        and text.count(f"memref.dealloc {t[1]} ") == 1,
+        "branch alloc: a buffer allocated in an else branch is freed in it",
+    )
+    from air.ir import Context, Module
+
+    with Context():
+        try:
+            Module.parse(text)
+            valid = True
+        except Exception as e:
+            valid = str(e).splitlines()[0]
+    check(valid is True, f"branch alloc: the module verifies ({valid})")
+
     check(
         _kernel_name("__main__.core__i32_1.5") == "core",
         "names: __main__ and a float constexpr",
@@ -1876,6 +1924,25 @@ def run_frontend(script, proj):
             )
             p3 = air.objects("x", gen, key=(2,)).path()
             check(len(runs) == 2 and p3 != p1, "objects: another key generates anew")
+            # Another process may read the marker the moment it exists: it is
+            # written elsewhere and renamed into place, whole.
+            from pathlib import Path
+
+            written, write_text = [], Path.write_text
+            Path.write_text = lambda f, *a, **k: (
+                written.append(f),
+                write_text(f, *a, **k),
+            )[1]
+            try:
+                p4 = air.objects("x", gen, key=(3,)).path()
+            finally:
+                Path.write_text = write_text
+            check(
+                written
+                and all(f.parent != p4.parent for f in written)
+                and sorted(f.name for f in p4.parent.iterdir()) == ["done", "x.o"],
+                "objects: the marker is renamed into place, and nothing else is left",
+            )
             try:
                 air.objects("y", no_file).path()
                 check(False, "objects: a generator that writes no file: no error")

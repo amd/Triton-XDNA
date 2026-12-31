@@ -297,7 +297,11 @@ class _Op:
         as it is), else a new one with them, else any (its stream rewritten).
         Runs are known to be done only once waited for, which the host does
         before it reads their output, so the launches grow to as many as are
-        in flight at once (and one a set of run-time values in use)."""
+        in flight at once (and one a set of run-time values in use).
+
+        The device comes first: an idle launch of a device closed since (past
+        `FusedProgram.CONTEXTS`) runs only once the device is open again."""
+        dv = program.device_of(self)
         if self.busy:
             still = []
             for la, run in self.busy:
@@ -311,7 +315,7 @@ class _Op:
                 return self.idle.pop(i)
         if self.idle and len(self.idle) + len(self.busy) >= self.LAUNCHES:
             return self.idle.pop()
-        return program.device_of(self).launch(self.seq, {}, rt=rt)
+        return dv.launch(self.seq, {}, rt=rt)
 
 
 class FusedProgram:
