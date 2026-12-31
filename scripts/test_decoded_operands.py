@@ -51,6 +51,7 @@ func.func @mxfp4(%a: tensor<32x32xi8>, %as: tensor<32x2xi8>,
   %half = arith.constant 16128 : i16
   %c6 = arith.constant 6 : i16
   %c7 = arith.constant 7 : i16
+  %c64 = arith.constant 64 : i16
   %c15 = arith.constant 15 : i8
   %c0_8 = arith.constant 0 : i8
   %c4 = arith.constant 4 : i8
@@ -72,7 +73,7 @@ func.func @mxfp4(%a: tensor<32x32xi8>, %as: tensor<32x2xi8>,
 """
 
 # The decode of one element: the byte's low or high 4 bits as the index along
-# K is even or odd, e2m1 to bf16, times the scale (0xFF: NaN).
+# K is even or odd, e2m1 to bf16, times the scale (0: 2^-127, 0xFF: NaN).
 BODY = """%k = linalg.index {k} : index
     %odd = arith.remui %k, %c2 : index
     %isodd = arith.cmpi ne, %odd, %c0 : index
@@ -93,7 +94,9 @@ BODY = """%k = linalg.index {k} : index
     %v = arith.bitcast %bits : i16 to bf16
     %s16 = arith.extui %s : i8 to i16
     %e = arith.shli %s16, %c7 : i16
-    %sc = arith.bitcast %e : i16 to bf16
+    %tiny = arith.cmpi eq, %s, %c0_8 : i8
+    %ebits = arith.select %tiny, %c64, %e : i16
+    %sc = arith.bitcast %ebits : i16 to bf16
     %isnan = arith.cmpi eq, %s, %m1 : i8
     %scale = arith.select %isnan, %nan, %sc : bf16
     %x = arith.mulf %v, %scale : bf16
@@ -116,6 +119,83 @@ func.func @converted(%a: tensor<32x64xf32>, %b: tensor<64x32xbf16>,
   return %r : tensor<32x32xf32>
 }
 """
+
+
+def mxfp4_k32():
+    """MXFP4 with K of 32: one scale along K, scales of 32 x 1."""
+    text = MXFP4.replace("BODY(1)", BODY.format(k=1)).replace(
+        "BODY(0)", BODY.format(k=0)
+    )
+    for old, new in (
+        (
+            "%a: tensor<32x32xi8>, %as: tensor<32x2xi8>",
+            "%a: tensor<32x16xi8>, %as: tensor<32x1xi8>",
+        ),
+        (
+            "%b: tensor<32x32xi8>, %bs: tensor<32x2xi8>",
+            "%b: tensor<16x32xi8>, %bs: tensor<32x1xi8>",
+        ),
+        (
+            "%as : tensor<32x32xi8>, tensor<32x2xi8>",
+            "%as : tensor<32x16xi8>, tensor<32x1xi8>",
+        ),
+        (
+            "%bs : tensor<32x32xi8>, tensor<32x2xi8>",
+            "%bs : tensor<16x32xi8>, tensor<32x1xi8>",
+        ),
+        ("tensor<32x64xbf16>", "tensor<32x32xbf16>"),
+        ("tensor<64x32xbf16>", "tensor<32x32xbf16>"),
+    ):
+        assert old in text, old
+        text = text.replace(old, new)
+    return text
+
+
+def evaluate(e, point):
+    """The affine expression `e` at the dims' values `point`."""
+    from air.ir import (
+        AffineAddExpr,
+        AffineCeilDivExpr,
+        AffineConstantExpr,
+        AffineDimExpr,
+        AffineFloorDivExpr,
+        AffineModExpr,
+        AffineMulExpr,
+    )
+
+    e = e.maybe_downcast()
+    if isinstance(e, AffineDimExpr):
+        return point[e.position]
+    if isinstance(e, AffineConstantExpr):
+        return e.value
+    lhs, rhs = evaluate(e.lhs, point), evaluate(e.rhs, point)
+    if isinstance(e, AffineAddExpr):
+        return lhs + rhs
+    if isinstance(e, AffineMulExpr):
+        return lhs * rhs
+    if isinstance(e, AffineModExpr):
+        return lhs % rhs
+    if isinstance(e, AffineFloorDivExpr):
+        return lhs // rhs
+    if isinstance(e, AffineCeilDivExpr):
+        return -(-lhs // rhs)
+    raise ValueError(e)
+
+
+def reads_in_bounds(op):
+    """Whether every input of the generic `op` is read within its shape at
+    every point of the iteration space (that of its output)."""
+    import itertools
+
+    maps = maps_of(op)
+    space = list(op.results[0].type.shape)
+    for point in itertools.product(*map(range, space)):
+        for m, v in zip(maps[:-1], op.operands):
+            shape = list(v.type.shape)
+            idx = [evaluate(e, point) for e in m.results]
+            if any(not 0 <= i < n for i, n in zip(idx, shape)):
+                return False
+    return True
 
 
 def walk(op):
@@ -169,6 +249,42 @@ def main():
     text = MXFP4.replace("BODY(1)", BODY.format(k=1)).replace(
         "BODY(0)", BODY.format(k=0)
     )
+    print("a decode the kernel also returns:")
+    with Context() as ctx, Location.unknown():
+        ctx.allow_unregistered_dialects = True
+        both = text.replace(
+            "-> tensor<32x32xf32> {", "-> (tensor<32x32xf32>, tensor<32x64xbf16>) {"
+        ).replace(
+            "return %r : tensor<32x32xf32>",
+            "return %r, %da : tensor<32x32xf32>, tensor<32x64xbf16>",
+        )
+        flags = decoded_operands.decoded_operands(Module.parse(both))
+        check(flags == ((), ("i8", "i8")), f"  only B's decode rewritten: {flags}")
+
+    print("K of 32 (scales of 32 x 1):")
+    with Context() as ctx, Location.unknown():
+        ctx.allow_unregistered_dialects = True
+        module = Module.parse(mxfp4_k32())
+        decoded_operands.rewrite(module, b_k_contiguous=True)
+        module.operation.verify()
+        generics = [
+            o
+            for o in walk(module.operation)
+            if o.name == "linalg.generic"
+            and any(
+                k in o.attributes
+                for m in decoded_operands.DECODED
+                for k in (m, m + "_input")
+            )
+        ]
+        check(
+            len(generics) == 4, f"  two decodes, two scale conversions: {len(generics)}"
+        )
+        check(
+            all(reads_in_bounds(o) for o in generics),
+            "  each input read within its shape",
+        )
+
     with Context() as ctx, Location.unknown():
         ctx.allow_unregistered_dialects = True
         module = Module.parse(text)

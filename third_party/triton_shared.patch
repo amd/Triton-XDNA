@@ -166,7 +166,7 @@ index d4e6675..98a8034 100644
  
    ChangeResult meet(const AbstractSparseLattice &other) override {
 diff --git a/include/triton-shared/Conversion/TritonArithToLinalg/ConversionPatterns.hpp b/include/triton-shared/Conversion/TritonArithToLinalg/ConversionPatterns.hpp
-index f8e066a..6f7dd98 100644
+index f8e066a..3b896e0 100644
 --- a/include/triton-shared/Conversion/TritonArithToLinalg/ConversionPatterns.hpp
 +++ b/include/triton-shared/Conversion/TritonArithToLinalg/ConversionPatterns.hpp
 @@ -774,6 +774,21 @@ struct AssertConverter : public OpConversionPattern<triton::AssertOp> {
@@ -213,7 +213,7 @@ index f8e066a..6f7dd98 100644
  struct SplitConverter : public OpConversionPattern<triton::SplitOp> {
    using OpConversionPattern<triton::SplitOp>::OpConversionPattern;
  
-@@ -1042,6 +1042,173 @@ struct MulHiUIOpConverter : public OpConversionPattern<triton::MulhiUIOp> {
+@@ -1042,6 +1042,180 @@ struct MulHiUIOpConverter : public OpConversionPattern<triton::MulhiUIOp> {
    }
  };
  
@@ -272,7 +272,14 @@ index f8e066a..6f7dd98 100644
 +    auto i16 = b.getI16Type();
 +    Value wide = arith::ExtUIOp::create(b, loc, i16, s);
 +    Value seven = arith::ConstantOp::create(b, loc, b.getIntegerAttr(i16, 7));
-+    Value bits = arith::ShLIOp::create(b, loc, wide, seven);
++    Value shifted = arith::ShLIOp::create(b, loc, wide, seven);
++    // 0 is 2^-127, below bf16's normal range: the subnormal 0x0040.
++    Value byteZero =
++        arith::ConstantOp::create(b, loc, b.getIntegerAttr(s.getType(), 0));
++    Value isTiny =
++        arith::CmpIOp::create(b, loc, arith::CmpIPredicate::eq, s, byteZero);
++    Value tiny = arith::ConstantOp::create(b, loc, b.getIntegerAttr(i16, 0x40));
++    Value bits = arith::SelectOp::create(b, loc, isTiny, tiny, shifted);
 +    Value v = arith::BitcastOp::create(b, loc, bf16, bits);
 +    if (fastMath)
 +      return v;
@@ -2189,10 +2196,10 @@ index 0000000..e9efe37
 +} // namespace
 diff --git a/test/Conversion/TritonArithToLinalg/dot_scaled.mlir b/test/Conversion/TritonArithToLinalg/dot_scaled.mlir
 new file mode 100644
-index 0000000..197ee2c
+index 0000000..70596cc
 --- /dev/null
 +++ b/test/Conversion/TritonArithToLinalg/dot_scaled.mlir
-@@ -0,0 +1,60 @@
+@@ -0,0 +1,67 @@
 +// RUN: triton-shared-opt --split-input-file --triton-arith-to-linalg %s | FileCheck %s
 +
 +// mxfp4 x mxfp4 (tutorial 10's CDNA4 kernel): A is 32x64 e2m1, two per byte
@@ -2225,7 +2232,13 @@ index 0000000..197ee2c
 +// CHECK:           arith.cmpi eq, [[M]], %c0_i16 : i16
 +// CHECK:           arith.cmpi uge, {{.*}}, %c8_i16 : i16
 +// CHECK:           arith.bitcast {{.*}} : i16 to bf16
-+// CHECK:           arith.cmpi eq, {{.*}} : i8
++// The scale: its byte as a bf16 exponent; 0 (2^-127) the subnormal 0x0040,
++// 0xFF NaN.
++// CHECK:           [[EXP:%.+]] = arith.shli {{.*}}, %c7_i16 : i16
++// CHECK:           [[TINY:%.+]] = arith.cmpi eq, %{{.*}}, %c0_i8{{.*}} : i8
++// CHECK:           arith.select [[TINY]], %c64_i16, [[EXP]] : i16
++// CHECK:           arith.bitcast {{.*}} : i16 to bf16
++// CHECK:           arith.cmpi eq, %{{.*}}, %c-1_i8 : i8
 +// CHECK:           arith.select {{.*}} : bf16
 +// CHECK:           arith.mulf {{.*}} : bf16
 +// CHECK:         [[DB:%.+]] = linalg.generic {indexing_maps = [[[B_BYTE]], [[B_SCALE]], [[ID]]], {{.*}} ins(%arg2, %arg3 : tensor<32x32xi8>, tensor<32x2xi8>) outs({{.*}} : tensor<64x32xbf16>)
@@ -2248,7 +2261,8 @@ index 0000000..197ee2c
 +// CHECK:         [[DA:%.+]] = linalg.generic {{.*}} ins(%arg0, %arg1 : tensor<16x64xf8E4M3FN>, tensor<16x2xi8>)
 +// CHECK-NOT:       linalg.index
 +// CHECK:           arith.extf {{.*}} : f8E4M3FN to bf16
-+// CHECK-NOT:       arith.select
++// CHECK:           arith.select {{.*}}, %c64_i16, {{.*}} : i16
++// CHECK-NOT:       arith.select {{.*}} : bf16
 +// CHECK:           arith.mulf {{.*}} : bf16
 +// B has no scale and is bf16 already: the matmul reads it.
 +// CHECK-NOT:     linalg.generic

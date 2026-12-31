@@ -1717,8 +1717,12 @@ def _matmul_transform_params(info, npu_version):
             # to 256 keep those few. A step is whole blocks of a scale's 32
             # elements along K (16 for some formats), and the schedule has
             # no K tail for the decodes.)
+            # The decodes write 8x8 blocks (decoded_operands.PACK), the
+            # schedule's packs on npu2.
             steps = [d for d in range(32, min(k, 256) + 1, 32) if k % d == 0]
             if not steps or info.get("k_tail"):
+                return None
+            if (pack_m, pack_n) != (decoded_operands.PACK,) * 2:
                 return None
             l1_k = max(steps)
     # With a K tail each core step is one K block, so the tail's last, padded

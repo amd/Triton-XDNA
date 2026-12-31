@@ -258,6 +258,9 @@ def _is_decode(op):
 
     if op is None or _name(op) != "linalg.generic" or len(op.results) != 1:
         return False
+    # (the rewrite replaces the decode's one use, the matmul's operand)
+    if len(list(op.results[0].uses)) != 1:
+        return False
     out = RankedTensorType(op.results[0].type)
     if out.rank != 2 or str(out.element_type) != "bf16":
         return False
@@ -443,6 +446,12 @@ def rewrite(module, b_k_contiguous=False):
                 fields = [on_split(x) for x in fields]
                 view, groups, exprs = [], [], []
                 for size, x in zip(_static_shape(ins[j]), fields):
+                    if size == 1:
+                        # (a unit dim, as a scale's along a K of 32, stays)
+                        groups.append([len(view)])
+                        view.append(1)
+                        exprs.append(AffineConstantExpr.get(0))
+                        continue
                     cuts = {0, _log2(size)}
                     for k, _, n, sh in x.fields:
                         if k in in_block:

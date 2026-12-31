@@ -14,12 +14,14 @@ The kernel multiplies mxfp4 operands (two e2m1 values a byte, along K) with
 e8m0 scales, one per 32 values along K, shuffled in memory for CDNA4's matrix
 cores and unshuffled by the kernel. On the NPU the cores decode each K step's
 operands to bf16 and multiply them in bf16 with f32 accumulation: the decoded
-values and their products are exact, as on CDNA4.
+values and their products are exact, as on CDNA4, down to bf16's smallest
+normal value (the cores have no subnormals).
 
 The unit test runs the kernel through the normal compiler path, with no
 transform script, as the tutorial's `validate_block_scaled_amd` does (its
 sizes, 8192 x 8192 x 8192, for both `mfma_nonkdim`), and on smaller sizes,
-one of a single K step; each result checked as the tutorial checks it.
+one of a single K step, one with scales near both ends of e8m0; each result
+checked as the tutorial checks it.
 """
 
 import os
@@ -186,6 +188,14 @@ CASES = [
     (256, 256, 256, 16),
 ]
 
+#: the scale bytes drawn for A and B (from, up to but excluding): the
+#: tutorial's, and A's near the bottom of e8m0 against B's near the top, whose
+#: products are near 1. A's start at 2^-125, where e2m1's smallest value, 0.5,
+#: decodes to 2^-126, bf16's smallest normal value: the cores flush bf16
+#: values below it to zero (a block scaled by e8m0's 0, 2^-127, contributes
+#: nothing). B's stop at 2^123, where 6 times it is still finite.
+SCALES = {"tutorial": ((124, 128), (124, 128)), "extreme": ((2, 5), (248, 251))}
+
 
 def e8m0_to_f32(x):
     x_f32 = 2 ** ((x - 127).to(torch.float32))
@@ -193,14 +203,15 @@ def e8m0_to_f32(x):
     return x_f32
 
 
-def run(M, N, K, mfma_nonkdim):
+def run(M, N, K, mfma_nonkdim, scales="tutorial"):
     """The kernel's result and the tutorial's reference
     (validate_block_scaled_amd's run_torch), on its operands."""
     torch.manual_seed(5)
     x = MXFP4Tensor(size=(M, K), device=DEVICE).random()
     w = MXFP4Tensor(size=(N, K), device=DEVICE).random()
-    x_scales = torch.randint(124, 128, (K // 32, M), dtype=torch.uint8).T
-    w_scales = torch.randint(124, 128, (K // 32, N), dtype=torch.uint8).T
+    (x_lo, x_hi), (w_lo, w_hi) = SCALES[scales]
+    x_scales = torch.randint(x_lo, x_hi, (K // 32, M), dtype=torch.uint8).T
+    w_scales = torch.randint(w_lo, w_hi, (K // 32, N), dtype=torch.uint8).T
     x_scales_triton = shuffle_scales_cdna4(x_scales, mfma_nonkdim)
     w_scales_triton = shuffle_scales_cdna4(w_scales, mfma_nonkdim)
 
@@ -246,9 +257,10 @@ def run(M, N, K, mfma_nonkdim):
 
 if __name__ == "__main__":
     failed = 0
-    for M, N, K, nonk in CASES:
-        out, ref = run(M, N, K, nonk)
-        name = f"mxfp4 {M}x{N}x{K} mfma_nonkdim {nonk}"
+    cases = [(*c, "tutorial") for c in CASES] + [(256, 256, 512, 16, "extreme")]
+    for M, N, K, nonk, scales in cases:
+        out, ref = run(M, N, K, nonk, scales)
+        name = f"mxfp4 {M}x{N}x{K} mfma_nonkdim {nonk}, {scales} scales"
         try:
             torch.testing.assert_close(ref, out)
             print(f"✅ {name}")

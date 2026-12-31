@@ -173,6 +173,13 @@ def check_detection(driver):
         is None,
         "decoded operands with a K tail: declined",
     )
+    check(
+        driver._matmul_transform_params(
+            dict(driver._detect_matmul(module(k=256)), decoded=decoded), "npu1"
+        )
+        is None,
+        "decoded operands on npu1 (packs of 4 rows or columns): declined",
+    )
     f16 = driver._detect_matmul(module().replace("xbf16", "xf16"))
     check(
         driver._matmul_transform_params(f16, "npu2") is not None,
