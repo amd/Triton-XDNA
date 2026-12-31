@@ -633,7 +633,9 @@ def _codec_m(G, dev):
     inter = 256
     b = _random_q4k_blocks(gen, 2 * inter, 6656)
     w = G.q4k_to_codec_m(b, 2 * inter, 6656).to(dev)
-    for M in (37, 1100):
+    # 1100 takes a 128 + 32 tail block; 1024 and 2100 (three row groups) the
+    # long-prompt GLU tile
+    for M in (37, 1024, 1100, 2100):
         x = torch.randn(M, 6656, device=dev)
         gu = G.gemm_w4a8(x, w)
         want = torch.nn.functional.silu(gu[:, :inter]) * gu[:, inter:]
