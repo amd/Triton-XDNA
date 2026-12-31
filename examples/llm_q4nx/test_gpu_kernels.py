@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Check `gpu_kernels` against torch, at the shapes Gemma4-E2B decode uses,
-and the GQA kernels at every dense model's attention geometry (`DENSE`).
+the GQA kernels at every dense model's attention geometry (`DENSE`), and
+Codec M at Muse Glimmer's widths.
 
 torch is the oracle here, which is the role `README.md` gives it. Every case is
 a real shape from the model -- both head dims, both FFN widths, the sliding
@@ -566,6 +567,68 @@ def _codec_r(G, dev):
     return ok
 
 
+def _random_q4k_blocks(gen, N, K):
+    """FastFlowLM Q4_K blocks `[N / 32, K / 256, 4736]` of random codes, with
+    d and dmin of either sign and magnitudes a model has."""
+    nbi, nbj = N // 32, K // 256
+    b = torch.randint(0, 256, (nbi, nbj, 4736), dtype=torch.uint8, generator=gen)
+    dm = (torch.randn(nbi, nbj, 64, generator=gen) * 1e-3).to(torch.bfloat16)
+    b[..., 4608:] = dm.view(torch.uint8).view(nbi, nbj, 128)
+    return b
+
+
+def _q4k_values(b, N, K):
+    """The weights `[N, K]` Q4_K blocks hold, from the block layout itself in
+    float64: d * sc * q + dmin * m."""
+    nbi, nbj = N // 32, K // 256
+    b = b.view(nbi, nbj, 4736)
+    sc = b[..., :256].double().view(nbi, nbj, 8, 32)  # [grp][row]
+    mn = b[..., 256:512].double().view(nbi, nbj, 8, 32)
+    q = b[..., 512:4608].view(nbi, nbj, 256, 16)  # [col][byte]: rows 2k, 2k + 1
+    q = torch.stack([q & 0xF, q >> 4], -1).view(nbi, nbj, 256, 32).double()
+    dd = b[..., 4608:].contiguous().view(torch.bfloat16).double().view(nbi, nbj, 2, 32)
+    s = (dd[:, :, 0, None, :] * sc).repeat_interleave(32, 2)  # [i, j, col, row]
+    m = (dd[:, :, 1, None, :] * mn).repeat_interleave(32, 2)
+    w = q * s + m  # [i, j, col, row]
+    return w.permute(0, 3, 1, 2).reshape(N, K)
+
+
+def _codec_m(G, dev):
+    """Codec M: Q4_K blocks re-laid out by row, against the values the blocks
+    define (computed from the block layout, not through `dequant_q4nx`); its
+    GEMV and SiLU GLU at Muse Glimmer's widths; and the post-norm with a next
+    norm of its own epsilon."""
+    print("\nCodec M  Q4_K blocks by row: q4k_to_codec_m, gemv_q4nx")
+    ok = True
+    gen = torch.Generator().manual_seed(7)
+    for K, N in ((6656, 128), (4096, 64), (19968, 64), (256, 32)):
+        b = _random_q4k_blocks(gen, N, K)
+        want = _q4k_values(b, N, K)
+        w = G.q4k_to_codec_m(b, N, K)
+        # (float32 values: d * sc * q and dmin * m are exact, their sum rounds)
+        ok &= check(f"K={K} N={N} values", G.dequant_q4nx(w).T, want, tol=1e-6)
+        x = torch.randn(1, K, device=dev)
+        ref = x.to(torch.bfloat16).double() @ want.T.to(dev)
+        got = G.gemv_q4nx(x, w.to(dev))
+        ok &= check(f"gemv K={K} N={N}", got, ref.float(), tol=1e-4)
+    inter, D_ = 19968, 256
+    down = G.q4k_to_codec_m(_random_q4k_blocks(gen, D_, inter), D_, inter).to(dev)
+    gu = torch.randn(1, 2 * inter, device=dev)
+    act = torch.nn.functional.silu(gu[:, :inter]) * gu[:, inter:]
+    ref = G.gemv_q4nx(act, down)
+    got = G.gemv_q4nx(gu, down, glu_in=True, act="silu")
+    ok &= check(f"silu -> down K={inter} fused", got, ref, tol=1e-4)
+
+    x, r = torch.randn(1, 6656, device=dev), torch.randn(1, 6656, device=dev)
+    w1, w2 = torch.rand(6656, device=dev), torch.rand(6656, device=dev)
+    y, nxt = G.rmsnorm_residual(x, w1, 1e-8, r, next_norm=w2, next_eps=1e-5)
+    ry = r + x * torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + 1e-8) * w1
+    ok &= check("rmsnorm_residual", y, ry, 1e-6)
+    rn = ry * torch.rsqrt(ry.pow(2).mean(-1, keepdim=True) + 1e-5) * w2
+    ok &= check("rmsnorm_residual next_eps", nxt, rn, 1e-5)
+    return ok
+
+
 #: (name, n_q, n_kv, dh, KV groups, RoPE lanes, head norm, bias): each dense
 #: model's attention, with the KV groups `dense_kv_layout.for_model` gives it.
 DENSE = [
@@ -831,6 +894,7 @@ def main():
     ok &= _gqa_slab(G, dev)
     ok &= _gemm_w4a8(G, dev)
     ok &= _codec_r(G, dev)
+    ok &= _codec_m(G, dev)
     ok &= _vision(G, dev)
 
     # --- rmsnorm, weighted and weightless ---

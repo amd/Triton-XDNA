@@ -226,6 +226,18 @@ Q4K_CHUNK_BYTES = 4608
 #: keeps each program's reads contiguous: a flat row-major matrix had a
 #: program reading 32 rows K/2 bytes apart and ran 25% slower.
 Q4NX_R = "r"
+#: Codec M: llama.cpp-style Q4_K values (FastFlowLM's Q4_K blocks, 4736 bytes
+#: for 32 rows by 256 columns) in Codec R's row layout:
+#:
+#:     [0, 64)       d, bf16 [32 rows]        a row's scale of scales
+#:     [64, 128)     dmin, bf16 [32 rows]     a row's scale of mins
+#:     [128, 384)    sc, uint8 [32 rows][8 groups]
+#:     [384, 640)    m, uint8 [32 rows][8 groups]
+#:     [640, 4736)   nibbles as Codec R's
+#:
+#: weight = d * sc * q + dmin * m, the products exact in float32 (a bf16 times
+#: a byte). 4.625 bits a weight; `q4k_to_codec_m` converts the blocks.
+Q4KM_CHUNK_BYTES = 4736
 #: Where the endpoint bytes' log2 scales start: scales from 2^-16, ratios 2^-8.
 _Q4K_S_OFF = 16.0
 _Q4K_R_OFF = 8.0
@@ -257,9 +269,12 @@ class Q4NXWeight:
     def __init__(self, data, N, K, codec="b"):
         if N % Q4NX_ROWS or K % Q4NX_COLS:
             raise ValueError(f"Codec B needs N % 32 == K % 256 == 0, got {N}x{K}")
-        chunk = {"b": Q4NX_CHUNK_BYTES, "k": Q4K_CHUNK_BYTES, "r": Q4NX_CHUNK_BYTES}[
-            codec
-        ]
+        chunk = {
+            "b": Q4NX_CHUNK_BYTES,
+            "k": Q4K_CHUNK_BYTES,
+            "r": Q4NX_CHUNK_BYTES,
+            "m": Q4KM_CHUNK_BYTES,
+        }[codec]
         nb = (N // Q4NX_ROWS) * (K // Q4NX_COLS)
         if data.numel() != nb * chunk or data.dtype != torch.uint8:
             raise ValueError(
@@ -373,6 +388,31 @@ class Q4NXWeight:
         for i in range(0, c.shape[0], n):
             out[i : i + n] = _chunks_to_r(c[i : i + n])
         return Q4NXWeight(out.reshape(-1), self.N, self.K, "r")
+
+
+def q4k_to_codec_m(blocks, N, K):
+    """FastFlowLM Q4_K blocks (uint8 `[N / 32, K / 256, 4736]`, a torch tensor:
+    per (group, row) scale and min bytes, group-major; the nibbles by column,
+    a byte holding rows 2k (low) and 2k + 1 (high); per row bf16 d and dmin)
+    as a Codec M `Q4NXWeight`: the same values, laid out by row."""
+    nb = blocks.shape[0] * blocks.shape[1]
+    c = blocks.reshape(nb, Q4KM_CHUNK_BYTES)
+    out = torch.empty_like(c)
+    n = 16384  # chunks at a time: the nibbles widen to a byte each on the way
+    for i in range(0, nb, n):
+        b = c[i : i + n]
+        k = b.shape[0]
+        out[i : i + n, :128] = b[:, 4608:4736]
+        out[i : i + n, 128:384] = (
+            b[:, :256].view(k, 8, 32).transpose(1, 2).reshape(k, 256)
+        )
+        out[i : i + n, 384:640] = (
+            b[:, 256:512].view(k, 8, 32).transpose(1, 2).reshape(k, 256)
+        )
+        q = b[:, 512:4608].view(k, 256, 16)  # [col][byte]: rows 2k, 2k + 1
+        q = torch.stack([q & 0xF, q >> 4], -1).view(k, 256, 32).transpose(1, 2)
+        out[i : i + n, 640:] = (q[..., 0::2] | (q[..., 1::2] << 4)).reshape(k, 4096)
+    return Q4NXWeight(out.reshape(-1), N, K, "m")
 
 
 @triton.jit
@@ -518,7 +558,7 @@ def gemv_q4nx(x, w, glu_in=False, act="gelu_tanh"):
     x = x.reshape(-1).contiguous()
     if x.numel() != w.K * (2 if glu_in else 1):
         raise ValueError(f"activation is {x.numel()} wide, weight K is {w.K}")
-    if w.codec == "r":
+    if w.codec in ("r", "m"):
         return _gemv_q4r(x, w, glu_in, act)
     nbj = w.K // Q4NX_COLS
     split = _q4nx_split(nbj)
@@ -841,8 +881,9 @@ def gemm_w4a8_glu_q8(x, w, act="gelu_tanh"):
 # Codec R: the decode's GEMV and the prefill's GEMM
 # ---------------------------------------------------------------------------
 @triton.jit
-def _gemv_q4r_kernel(X, W, C, NBJ, J, SPLIT: tl.constexpr):
-    """One 32-row block of `[1, K] @ Codec R [N, K]^T` over `J` of its chunks.
+def _gemv_q4r_kernel(X, W, C, NBJ, J, SPLIT: tl.constexpr, CODEC_M: tl.constexpr):
+    """One 32-row block of `[1, K] @ Codec R [N, K]^T` over `J` of its chunks
+    (with `CODEC_M`, Codec M's: the same nibbles, the scales as d * sc).
 
     The low and high nibbles are a row's even and odd columns, so the
     activation is loaded as its even and odd halves rather than the codes
@@ -861,12 +902,24 @@ def _gemv_q4r_kernel(X, W, C, NBJ, J, SPLIT: tl.constexpr):
         kk = j * 256 + grp * 32 + 2 * i  # [1, 8, 16]
         xe = tl.load(X + kk).to(tl.bfloat16).to(tl.float32)
         xo = tl.load(X + kk + 1).to(tl.bfloat16).to(tl.float32)
-        base = W + (blk * NBJ + j).to(tl.int64) * 5120
-        b = tl.load(base + 1024 + r * 128 + grp * 16 + i)  # [32, 8, 16]
+        if CODEC_M:
+            base = W + (blk * NBJ + j).to(tl.int64) * 4736
+            b = tl.load(base + 640 + r * 128 + grp * 16 + i)  # [32, 8, 16]
+            dp = base.to(tl.pointer_type(tl.bfloat16))
+            rr = tl.arange(0, 32)[:, None]
+            s = tl.load(dp + rr).to(tl.float32) * tl.load(base + 128 + so).to(
+                tl.float32
+            )
+            m = tl.load(dp + 32 + rr).to(tl.float32) * tl.load(base + 384 + so).to(
+                tl.float32
+            )
+        else:
+            base = W + (blk * NBJ + j).to(tl.int64) * 5120
+            b = tl.load(base + 1024 + r * 128 + grp * 16 + i)  # [32, 8, 16]
+            sp = base.to(tl.pointer_type(tl.bfloat16))
+            s = tl.load(sp + so).to(tl.float32)
+            m = tl.load(sp + 256 + so).to(tl.float32)
         dot = tl.sum(xe * (b & 0xF).to(tl.float32) + xo * (b >> 4).to(tl.float32), 2)
-        sp = base.to(tl.pointer_type(tl.bfloat16))
-        s = tl.load(sp + so).to(tl.float32)
-        m = tl.load(sp + 256 + so).to(tl.float32)
         acc += s * dot + m * tl.sum(xe + xo, 2)
     rows = blk * 32 + tl.arange(0, 32)
     if SPLIT == 1:
@@ -894,7 +947,10 @@ def _gemv_q4r(x, w, glu_in, act):
     # nothing. Swept on gfx1152 (Radeon 860M).
     split = 1
     if nbj >= 24:
-        split = max(d for d in range(1, nbj + 1) if nbj % d == 0 and d * nblk <= 1024)
+        split = max(
+            (d for d in range(1, nbj + 1) if nbj % d == 0 and d * nblk <= 1024),
+            default=1,
+        )
     out = (torch.zeros if split > 1 else torch.empty)(
         w.N, dtype=torch.float32, device=x.device
     )
@@ -903,7 +959,14 @@ def _gemv_q4r(x, w, glu_in, act):
     # head 75 -> 102 against four; one warp was no better. Timed in HIP graphs:
     # launched from Python, the small GEMVs time the launch, not the GPU.
     _gemv_q4r_kernel[(nblk, split)](
-        x, w.data, out, nbj, nbj // split, SPLIT=split, num_warps=2
+        x,
+        w.data,
+        out,
+        nbj,
+        nbj // split,
+        SPLIT=split,
+        CODEC_M=w.codec == "m",
+        num_warps=2,
     )
     return out.reshape(1, w.N)
 
@@ -1060,6 +1123,17 @@ def dequant_q4nx(w):
     """A `Q4NXWeight` as float32 `[K, N]`, in torch -- the reference for tests."""
     N, K = w.N, w.K
     nbi, nbj = N // Q4NX_ROWS, K // Q4NX_COLS
+    if w.codec == "m":
+        c = w.data.view(nbi, nbj, Q4KM_CHUNK_BYTES)
+        dd = (
+            c[..., :128].contiguous().view(torch.bfloat16).float().view(nbi, nbj, 2, 32)
+        )
+        sm = c[..., 128:640].float().view(nbi, nbj, 2, 32, 8) * dd[..., None]
+        sm = sm.repeat_interleave(32, 4)  # [.., row, col]
+        nib = c[..., 640:].reshape(nbi, nbj, 32, 128)
+        q = torch.stack([nib & 0xF, nib >> 4], -1).view(nbi, nbj, 32, 256).float()
+        wt = q * sm[:, :, 0] + sm[:, :, 1]
+        return wt.permute(0, 2, 1, 3).reshape(N, K).T
     if w.codec == "r":
         c = w.data.view(nbi, nbj, Q4NX_CHUNK_BYTES)
         sm = c[..., :1024].contiguous().view(torch.bfloat16).float()
@@ -1141,6 +1215,7 @@ def _rmsnorm_residual_kernel(
     N,
     eps,
     scale,
+    eps2,
     BLOCK_N: tl.constexpr,
     HAS_NEXT: tl.constexpr,
 ):
@@ -1169,19 +1244,26 @@ def _rmsnorm_residual_kernel(
     y = (r + x * inv * w) * scale
     tl.store(Y + row + offs, y, mask=mask)
     if HAS_NEXT:
-        inv2 = 1.0 / tl.sqrt(tl.sum(y * y) / N + eps)
+        inv2 = 1.0 / tl.sqrt(tl.sum(y * y) / N + eps2)
         w2 = tl.load(W2 + offs, mask=mask, other=0.0).to(tl.float32)
         tl.store(Y2 + row + offs, y * inv2 * w2, mask=mask)
 
 
 def rmsnorm_residual(
-    x, weight, eps, residual, scale=1.0, next_norm=None, next_dtype=torch.float32
+    x,
+    weight,
+    eps,
+    residual,
+    scale=1.0,
+    next_norm=None,
+    next_dtype=torch.float32,
+    next_eps=None,
 ):
     """`(residual + rmsnorm(x) * weight) * scale` per row of `[rows, N]`, f32.
 
     With `next_norm`, returns `(result, rmsnorm(result) * next_norm)`, the
-    second in `next_dtype`. One row is the decode; the prefill passes the
-    whole prompt.
+    second in `next_dtype`, normed with `next_eps` (default `eps`). One row is
+    the decode; the prefill passes the whole prompt.
     """
     N = weight.numel()
     x = x.reshape(-1, N).contiguous()
@@ -1202,6 +1284,7 @@ def rmsnorm_residual(
         N,
         eps,
         scale,
+        eps if next_eps is None else next_eps,
         BLOCK_N=_pow2(N),
         HAS_NEXT=next_norm is not None,
     )
