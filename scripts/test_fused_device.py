@@ -396,7 +396,6 @@ def test_link_rejects_conflicting_declarations():
         _link([LINKED.replace("%NAME%", "a"), other])
 
 
-
 def test_file_constexpr_matched_by_content():
     import os
     import tempfile
@@ -411,6 +410,7 @@ def test_file_constexpr_matched_by_content():
         assert canonical(a).startswith("file sha256 "), canonical(a)
     assert canonical("not/a/file") == "not/a/file"
     assert canonical(3) == 3 and canonical((1, 2)) == "(1, 2)"
+
 
 if __name__ == "__main__":
     for name, f in list(globals().items()):
