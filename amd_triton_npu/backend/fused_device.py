@@ -10,6 +10,7 @@ prebuilt modules' herds already use.
 """
 
 import json
+import hashlib
 import os
 
 from .arg_access import written_args
@@ -340,7 +341,12 @@ def dtype_name(dtype):
 
 
 def canonical(v):
-    """A bound argument as it is recorded and matched: JSON's types."""
+    """A bound argument as it is recorded and matched: JSON's types. A string
+    naming a file (a transform script) is its content's hash, so that a build
+    matches the same script wherever the sources are checked out."""
+    if isinstance(v, str) and os.path.isfile(v):
+        with open(v, "rb") as f:
+            return "file sha256 " + hashlib.sha256(f.read()).hexdigest()
     return v if isinstance(v, (bool, int, float, str)) else str(v)
 
 
