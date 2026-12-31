@@ -139,6 +139,47 @@ def check_detection(driver):
         params["k_tail"] == 36 and params["l1_k"] == 8 and params["k_loop"],
         f"with a K tail each core step is one K block: {params['l1_k']}",
     )
+    # Operands the cores decode (tl.dot_scaled) with K one step: triton-shared
+    # folds the one-trip K loop away, and the kernel is that step.
+    one_step = dict(
+        driver._detect_matmul(module(k=256)), decoded=(("i8", "i8"), ("i8", "i8"))
+    )
+    params = driver._matmul_transform_params(one_step, "npu2")
+    check(params["k_loop"], "decoded operands, one K step: a K loop's step")
+    from triton.backends.amd_triton_npu import matmul_transform
+
+    check(
+        "decoded_lhs" in matmul_transform.generate_matmul_transform(**params),
+        "decoded operands, one K step: a schedule",
+    )
+    check(
+        params["l1_k"] == 256,
+        f"decoded operands: a core step of whole scale blocks: {params['l1_k']}",
+    )
+    # (a core step of whole blocks of 32 along K, and no K tail: the decodes
+    # read a scale per 32 values)
+    decoded = (("i8", "i8"), ("i8", "i8"))
+    check(
+        driver._matmul_transform_params(
+            dict(driver._detect_matmul(module(k=48)), decoded=decoded), "npu2"
+        )
+        is None,
+        "decoded operands, K not whole blocks of 32: declined",
+    )
+    check(
+        driver._matmul_transform_params(
+            dict(driver._detect_matmul(tail, k_tail=36), decoded=decoded), "npu2"
+        )
+        is None,
+        "decoded operands with a K tail: declined",
+    )
+    check(
+        driver._matmul_transform_params(
+            dict(driver._detect_matmul(module(k=256)), decoded=decoded), "npu1"
+        )
+        is None,
+        "decoded operands on npu1 (packs of 4 rows or columns): declined",
+    )
     f16 = driver._detect_matmul(module().replace("xbf16", "xf16"))
     check(
         driver._matmul_transform_params(f16, "npu2") is not None,

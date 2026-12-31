@@ -50,6 +50,9 @@ def generate_matmul_transform(
     epilogue: bool = False,
     k_tail: Optional[int] = None,
     b_k_contiguous: bool = False,
+    decoded: tuple = ((), ()),
+    decoded_tiles: tuple = ((), ()),
+    decoded_views: tuple = ((), ()),
 ) -> str:
     """Generate a matmul transform dialect MLIR script.
 
@@ -111,12 +114,28 @@ def generate_matmul_transform(
             contiguous, as a transposed view gives). Its blocks are then kept
             in that order, K innermost, so that the DMAs filling them move
             runs of elements; the contraction reads them transposed.
+        decoded: For A and B, the element types of the tensors the cores
+            decode the operand from (empty: the operand is loaded as it is). A decoded
+            operand's generic writes it in packed order, followed by an unpack
+            (decoded_operands.py); the unpack folds with the schedule's pack,
+            and the decode takes the pack's place: it is tiled with the packed
+            matmul and runs on the cores, after its inputs are copied to L1.
+            Requires k_loop and no k_tail.
+        decoded_tiles: For A and B, the tile sizes a core decodes the
+            operand by (decoded_operands.py): a part of one block at a time.
+        decoded_views: For A and B, whether each input of the decode is a
+            view (an expand_shape) of a tensor the kernel loaded: the cores
+            take a copy of that tensor's tile, and the decode reads the view
+            of the copy. An input the core computes first, from a tensor of
+            its own (a generic marked `<decode mark>_input`), is (its tile
+            sizes, whether its input is such a view).
 
     Returns:
         Complete MLIR module string with transform.with_named_sequence.
     """
     pack_m, pack_n, pack_k = pack_sizes
     b_inner_perm = "" if b_k_contiguous else " inner_perm = [1, 0]"
+    assert not any(decoded) or (k_loop and not k_tail), decoded
 
     # bf16_emulation is shorthand for contract_input_type="bf16"
     if bf16_emulation and contract_input_type is None:
@@ -462,6 +481,161 @@ def generate_matmul_transform(
         %innermost_for_updated_5 = transform.air.hoist_vector_transfer_pointers %innermost_for_updated_4 : (!transform.any_op) -> !transform.any_op
 """
 
+    # Decoded operands: the decodes write the packed operands; after their
+    # unpacks fold with the packs they take the packs' place, and their
+    # inputs are copied to L1 before them.
+    decode_fold = promote_decoded = decoded_dmas = ""
+    bubble_up = decode_vector_tiling = decode_transfers = fuse_preps = ""
+    packed_c, pack_c, src_a, src_b = "%packed_c", "%pack_c", "%pack_a", "%pack_b"
+    if any(decoded):
+        packed_c, pack_c = "%packed_c_d", "%pack_c_d"
+        rematch = ""
+        for i, src in enumerate("ab"):
+            if not decoded[i]:
+                rematch += f"""        transform.annotate %pack_{src} "pack_{src}" : !transform.any_op
+"""
+        rematch_after = ""
+        for i, (src, mark) in enumerate((("a", "decoded_lhs"), ("b", "decoded_rhs"))):
+            op, attr = (
+                ("linalg.generic", mark)
+                if decoded[i]
+                else ("linalg.pack", f"pack_{src}")
+            )
+            rematch_after += f"""        %src_{src}_d = transform.structured.match ops{{["{op}"]}} attributes{{{attr}}} in %arg1 : (!transform.any_op) -> !transform.any_op
+"""
+        src_a, src_b = "%src_a_d", "%src_b_d"
+        # (a decode split within its blocks writes them through a collapse:
+        # the slices the tiling takes of it move above the collapse, onto the
+        # decode, which can then be fused)
+        bubble_up = """        %func_bubble = transform.structured.match ops{["func.func"]} in %arg1 : (!transform.any_op) -> !transform.any_op
+        transform.apply_patterns to %func_bubble {
+            transform.apply_patterns.tensor.bubble_up_extract_slice
+        } : !transform.any_op
+"""
+        # What a decode computes from an input alone, computed before it on
+        # the core (decoded_operands.py): fused with it, and run a part of a
+        # block at a time like it.
+        for i, mark in enumerate(("decoded_lhs", "decoded_rhs")):
+            preps = [v for v in decoded_views[i] if isinstance(v, tuple)]
+            if not preps:
+                continue
+            fuse_preps += f"""        %{mark}_inputs_TAG = transform.structured.match ops{{["linalg.generic"]}} attributes{{{mark}_input}} in %arg1 : (!transform.any_op) -> !transform.any_op
+        %{mark}_inputs_TAG_fused, %{mark}_inputs_TAG_loop = transform.structured.fuse_into_containing_op %{mark}_inputs_TAG into LOOP : (!transform.any_op, !transform.any_op) -> (!transform.any_op, !transform.any_op)
+"""
+            # (one match takes them all: they are tiled alike)
+            assert len({p[0] for p in preps}) == 1, preps
+            ptiles = preps[0][0]
+            if ptiles:
+                n = len(ptiles)
+                decode_vector_tiling += f"""        %{mark}_in0_v = transform.structured.match ops{{["linalg.generic"]}} attributes{{{mark}_input}} in %arg1 : (!transform.any_op) -> !transform.any_op
+        %{mark}_in0_block, %{mark}_in0_loops:{n} = transform.structured.tile_using_for %{mark}_in0_v tile_sizes [{", ".join(map(str, ptiles))}]
+          : (!transform.any_op) -> (!transform.any_op{", !transform.any_op" * n})
+        transform.annotate %{mark}_in0_loops#0 "decode_loop" : !transform.any_op
+"""
+        # A decode runs a block at a time: tiled to one along the blocks'
+        # dims, which then drop out, its inputs are read through projected
+        # permutations (decoded_operands.py) and it vectorizes.
+        for i, mark in enumerate(("decoded_lhs", "decoded_rhs")):
+            nb = len(decoded_tiles[i])
+            ones = ", ".join(str(t) for t in decoded_tiles[i])
+            if decoded[i] and nb:
+                decode_vector_tiling += f"""        %{mark}_v = transform.structured.match ops{{["linalg.generic"]}} attributes{{{mark}}} in %arg1 : (!transform.any_op) -> !transform.any_op
+        %{mark}_block, %{mark}_loops:{nb} = transform.structured.tile_using_for %{mark}_v tile_sizes [{ones}]
+          : (!transform.any_op) -> (!transform.any_op{", !transform.any_op" * nb})
+        transform.annotate %{mark}_loops#0 "decode_loop" : !transform.any_op
+"""
+                # (four parts of blocks a trip, independent of one another:
+                # the core's schedule overlaps their multiplies' latencies;
+                # eight spill)
+                for loop, factor in ((nb - 1, 2), (nb - 2, 2)):
+                    if loop >= 0:
+                        decode_vector_tiling += f"""        transform.loop.unroll %{mark}_loops#{loop} factor = {factor} : !transform.any_op
+"""
+        # A decode reads its inputs through broadcasts and transposes: as
+        # reads in memory order, then shuffles of the vectors read.
+        decode_transfers = """        %func_decode_transfers = transform.structured.match ops{["func.func"]} in %arg1 : (!transform.any_op) -> !transform.any_op
+        transform.apply_patterns to %func_decode_transfers {
+            transform.apply_patterns.vector.transfer_permutation_patterns
+        } : !transform.any_op
+        // (the decodes' vectors made rank 1, the matmul's left as they are)
+        %decode_loops = transform.structured.match ops{["scf.for"]} attributes{decode_loop} in %arg1 : (!transform.any_op) -> !transform.any_op
+        %decode_loops_1 = transform.air.linearize_vectors %decode_loops arch = "aie2p" : (!transform.any_op) -> !transform.any_op
+        transform.apply_patterns to %func_decode_transfers {
+            transform.apply_patterns.canonicalization
+        } : !transform.any_op
+        // (again, on the shift amounts the canonicalization folded to
+        // constants: a nibble's shift unpacks the bytes)
+        %decode_loops_2 = transform.structured.match ops{["scf.for"]} attributes{decode_loop} in %arg1 : (!transform.any_op) -> !transform.any_op
+        %decode_loops_3 = transform.air.linearize_vectors %decode_loops_2 arch = "aie2p" : (!transform.any_op) -> !transform.any_op
+        transform.apply_patterns to %func_decode_transfers {
+            transform.apply_patterns.canonicalization
+        } : !transform.any_op
+"""
+        # (before the matmul's tiling for vectorization makes unit dims of
+        # its own)
+        decode_vector_tiling += """        %func_decoded_blocks = transform.structured.match ops{["func.func"]} in %arg1 : (!transform.any_op) -> !transform.any_op
+        %func_decoded_blocks_1 = transform.air.fold_unit_extent_dims %func_decoded_blocks : (!transform.any_op) -> !transform.any_op
+"""
+        decoded_dmas = """        // The copies of the decodes' inputs into L1 are DMAs (vectorizing
+        // would make them the cores' reads of L2)
+        %decoded_herds = transform.structured.match ops{["air.herd"]} attributes{compute_herd} in %arg1 : (!transform.any_op) -> !transform.any_op
+        %decoded_copies = transform.structured.match ops{["memref.copy"]} in %decoded_herds : (!transform.any_op) -> !transform.any_op
+        %decoded_dmas = transform.air.copy_to_dma %decoded_copies : (!transform.any_op) -> !transform.any_op
+
+"""
+        decode_fold = f"""
+        // The decodes write the packed operands (decoded_operands.py): their
+        // unpacks fold with the packs, and the decodes take the packs' place.
+        transform.annotate %packed_c "packed_matmul" : !transform.any_op
+        transform.annotate %pack_c "acc_pack" : !transform.any_op
+{rematch}        %func_decoded = transform.structured.match ops{{["func.func"]}} in %arg1 : (!transform.any_op) -> !transform.any_op
+        transform.apply_patterns to %func_decoded {{
+            transform.apply_patterns.canonicalization
+        }} : !transform.any_op
+        %packed_c_d = transform.structured.match ops{{["linalg.generic"]}} attributes{{packed_matmul}} in %arg1 : (!transform.any_op) -> !transform.any_op
+        // (the accumulator's pack, or, with the K loop of one step folded
+        // away, the fill of the packed accumulator it folds into)
+        %pack_c_d = transform.get_producer_of_operand %packed_c_d[2] : (!transform.any_op) -> !transform.any_op
+{rematch_after}"""
+        if any(any(v) for v in decoded_views):
+            # (the tiles of the tensors the decodes read, under the views)
+            promote_decoded += bubble_up.replace("%func_bubble", "%func_bubble_l1")
+        for i, side in enumerate("ab"):
+            if not decoded[i]:
+                continue
+            handle = ("%fused_lhs_l1_pack2", "%fused_rhs_l1_pack2")[i]
+            views = decoded_views[i] or (False,) * len(decoded[i])
+            promote_decoded += f"""
+        // The tensors {side.upper()}'s decode reads, copied to L1
+"""
+            for j, view in enumerate(views):
+                value = f"%decoded_{side}_in{j}"
+                if isinstance(view, tuple):
+                    # (computed on the core from a tensor of its own: in L1,
+                    # and that tensor copied to L1 in its turn)
+                    prep = f"%decoded_{side}_prep{j}"
+                    promote_decoded += f"""        {prep} = transform.get_producer_of_operand {handle}[{j}]
+          : (!transform.any_op) -> !transform.any_op
+        {prep}_buf, {prep}_l1 = transform.structured.bufferize_to_allocation {prep}
+          <{{memory_space = 2, bufferize_destination_only, emit_dealloc}}> : !transform.any_op
+        {value} = transform.get_operand {prep}[0]
+          : (!transform.any_op) -> !transform.any_value
+"""
+                    view = view[1]
+                else:
+                    promote_decoded += f"""        {value} = transform.get_operand {handle}[{j}]
+          : (!transform.any_op) -> !transform.any_value
+"""
+                if view:
+                    promote_decoded += f"""        {value}_view = transform.get_defining_op {value} : (!transform.any_value) -> !transform.any_op
+        {value}_tile = transform.get_operand {value}_view[0]
+          : (!transform.any_op) -> !transform.any_value
+"""
+                    value += "_tile"
+                promote_decoded += f"""        {value}_l1 = transform.structured.promote_tensor to 2 {value}
+          : !transform.any_value
+"""
+
     phase_11_12 = f"""\
     //==========================================================================
     // PHASE 11: HOIST LOOP-INVARIANT VECTOR TRANSFERS
@@ -548,24 +722,24 @@ module attributes {{transform.with_named_sequence}} {{
           transform.structured.pack_transpose %unpack with_compute_op(%packed_b)
           outer_perm = [1, 0] : (!transform.any_op, !transform.any_op)
           -> (!transform.any_op, !transform.any_op, !transform.any_op)
-
+{decode_fold}
 {"" if not k_loop else """        // The K loop carries the packed accumulator: pack once before it and
         // unpack once after. A loop of one step has been folded away, and then
-        // the pack is already outside any loop.
-        transform.annotate %pack_c "acc_pack" : !transform.any_op
+        // the pack is already outside any loop (or is a fill, above).
+        transform.annotate PACK_C "acc_pack" : !transform.any_op
         %k_loop = transform.structured.match ops{["scf.for"]} attributes{kernel_k_loop} in %arg1 : (!transform.any_op) -> !transform.any_op
         transform.foreach %k_loop : !transform.any_op {
         ^bb0(%loop: !transform.any_op):
           %k_loop_packed, %hoisted_pack = transform.air.hoist_loop_carried_pack %loop : (!transform.any_op) -> (!transform.any_op, !transform.any_op)
         }
-        %acc_pack = transform.structured.match ops{["linalg.pack"]} attributes{acc_pack} in %arg1 : (!transform.any_op) -> !transform.any_op
+        %acc_pack = transform.structured.match ops{["linalg.pack", "linalg.fill"]} attributes{acc_pack} in %arg1 : (!transform.any_op) -> !transform.any_op
 
-"""}        // Promote C pack to L1
+""".replace("PACK_C", pack_c)}        // Promote C pack to L1
         %output_l1_pack_op_source_buffer, %output_l1_pack_op_new = transform.structured.bufferize_to_allocation {acc_pack}
             <{{memory_space = 2, bufferize_destination_only, memcpy_op = "linalg.copy", emit_dealloc}}> : !transform.any_op
 
         // Annotate for robust matching after K-tiling
-        transform.annotate %packed_c "packed_matmul" : !transform.any_op
+        transform.annotate {packed_c} "packed_matmul" : !transform.any_op
 {tail_pack}{ep_dlp}
     //==========================================================================
     // PHASE 4: TILE K REDUCTION AND FUSE PACK OPERATIONS
@@ -573,13 +747,13 @@ module attributes {{transform.with_named_sequence}} {{
     //==========================================================================
 
         %tiled_reduction, %outer_for_loop =
-          transform.structured.tile_using_for %packed_c tile_sizes [0, 0, {packed_k_tile}]
+          transform.structured.tile_using_for {packed_c} tile_sizes [0, 0, {packed_k_tile}]
           : (!transform.any_op) -> (!transform.any_op, !transform.any_op)
         transform.annotate %outer_for_loop "k_reduction_loop" : !transform.any_op
 
-        %fused_lhs_l1_pack, %2 = transform.structured.fuse_into_containing_op %pack_a into %outer_for_loop : (!transform.any_op, !transform.any_op) -> (!transform.any_op, !transform.any_op)
-        %fused_rhs_l1_pack, %3 = transform.structured.fuse_into_containing_op %pack_b into %outer_for_loop : (!transform.any_op, !transform.any_op) -> (!transform.any_op, !transform.any_op)
-{k_l1_tiling}{tail_k_tiling}
+{bubble_up.replace("%func_bubble", "%func_bubble_k")}        %fused_lhs_l1_pack, %2 = transform.structured.fuse_into_containing_op {src_a} into %outer_for_loop : (!transform.any_op, !transform.any_op) -> (!transform.any_op, !transform.any_op)
+        %fused_rhs_l1_pack, %3 = transform.structured.fuse_into_containing_op {src_b} into %outer_for_loop : (!transform.any_op, !transform.any_op) -> (!transform.any_op, !transform.any_op)
+{fuse_preps.replace("LOOP", "%outer_for_loop").replace("TAG", "k")}{k_l1_tiling}{tail_k_tiling}
     //==========================================================================
     // PHASE 5: TILE FOR MULTI-CORE PARALLELISM
     // Tile [{forall_l1_m}, {forall_l1_n}, 0] for herd distribution.
@@ -591,9 +765,9 @@ module attributes {{transform.with_named_sequence}} {{
         transform.annotate %inner_forall "compute_forall" : !transform.any_op
         transform.annotate %tiled_matmul_1 "matmul_compute" : !transform.any_op
 
-        %fused_lhs_l1_pack2, %6 = transform.structured.fuse_into_containing_op {lhs_pack} into %inner_forall : (!transform.any_op, !transform.any_op) -> (!transform.any_op, !transform.any_op)
+{bubble_up.replace("%func_bubble", "%func_bubble_herd")}        %fused_lhs_l1_pack2, %6 = transform.structured.fuse_into_containing_op {lhs_pack} into %inner_forall : (!transform.any_op, !transform.any_op) -> (!transform.any_op, !transform.any_op)
         %fused_rhs_l1_pack2, %7 = transform.structured.fuse_into_containing_op {rhs_pack} into %inner_forall : (!transform.any_op, !transform.any_op) -> (!transform.any_op, !transform.any_op)
-{tail_forall}
+{fuse_preps.replace("LOOP", "%inner_forall").replace("TAG", "herd")}{tail_forall}
         %func_2 = transform.structured.match ops{{["func.func"]}} in %arg1 : (!transform.any_op) -> !transform.any_op
         transform.apply_patterns to %func_2 {{
             transform.apply_patterns.linalg.tiling_canonicalization
@@ -606,7 +780,7 @@ module attributes {{transform.with_named_sequence}} {{
     // PHASE 6: PROMOTE INPUTS TO L1 AND TILE PROLOGUE/EPILOGUE
     //==========================================================================
 
-        // Promote A and B to L1
+{promote_decoded}        // Promote A and B to L1
         %buffer_a, %new_a = transform.structured.bufferize_to_allocation %fused_lhs_l1_pack2
           <{{memory_space = 2, bufferize_destination_only, emit_dealloc}}> : !transform.any_op
         %buffer_b, %new_b = transform.structured.bufferize_to_allocation %fused_rhs_l1_pack2
@@ -664,7 +838,7 @@ module attributes {{transform.with_named_sequence}} {{
     // PHASE 9: TILE FOR VECTORIZATION
     //==========================================================================
 
-        %generic1 = transform.structured.match ops{{["linalg.generic"]}} attributes{{init_fill}} in %arg1 : (!transform.any_op) -> !transform.any_op
+{decode_vector_tiling}        %generic1 = transform.structured.match ops{{["linalg.generic"]}} attributes{{init_fill}} in %arg1 : (!transform.any_op) -> !transform.any_op
 {matmul_vector_tiling}{ep_vector_tiling}        %inner_most_fills, %vec_fill_loops:2 =
           transform.structured.tile_using_for %generic1 tile_sizes [1, 1, 0, 0]
           : (!transform.any_op) -> (!transform.any_op, !transform.any_op, !transform.any_op)
@@ -690,9 +864,9 @@ module attributes {{transform.with_named_sequence}} {{
         %herd3 = transform.air.par_to_herd %parallel3 : (!transform.any_op) -> !transform.any_op
         transform.annotate %herd3 "epilogue_herd" : !transform.any_op
 
-        %herds = transform.structured.match ops{{["air.herd"]}}{herd_vectorize_filter} in %arg1 : (!transform.any_op) -> !transform.any_op
+{decoded_dmas}        %herds = transform.structured.match ops{{["air.herd"]}}{herd_vectorize_filter} in %arg1 : (!transform.any_op) -> !transform.any_op
         %vectorized_herds = transform.structured.vectorize_children_and_apply_patterns %herds : (!transform.any_op) -> !transform.any_op
-{ep_herd_cast}
+{decode_transfers}{ep_herd_cast}
         %func7 = transform.structured.match ops{{["func.func"]}} in %arg1 : (!transform.any_op) -> !transform.any_op
         transform.apply_patterns to %func7 {{
             transform.apply_patterns.linalg.tiling_canonicalization
