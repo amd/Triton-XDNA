@@ -7,7 +7,10 @@
 #   make run             One prompt, N_TOKENS of output  <-- start here
 #   make prefill         Prefill only + the first-token gate
 #   make bench           Prefill timing at 1024, 2048 and 4096 tokens
+#   make bench-igpu      The same for the iGPU prefill
 #   make test            The host steps and the decode's pieces against PyTorch
+#
+#   make run ENGINE=igpu DECODE=gpu   the prefill on the iGPU as well
 #
 # Run these two lines FIRST, from the repo root, in a virtualenv:
 #
@@ -25,10 +28,13 @@ AIR_SRC    :=
 
 include $(dir $(lastword $(MAKEFILE_LIST)))../llm_q4nx/q4nx.mk
 
-.PHONY: bench test
+.PHONY: bench bench-igpu test
 
 bench: preflight
 	@cd $(shared) && $(PYTHON) -m muse_superkernel.prefill bench --lengths 1024,2048,4096
+
+bench-igpu: preflight
+	@cd $(shared) && $(PYTHON) -m muse_superkernel.igpu_prefill bench --lengths 1024,2048,4096
 
 test:
 	@cd $(shared) && $(PYTHON) test_muse_superkernel_host.py && $(PYTHON) test_muse_superkernel_decode.py

@@ -386,6 +386,19 @@ def plan(ex, spec, fused):
                 SHARED,
                 SHOW_IGPU,
             ),
+            Case(
+                "muse-igpu-prefill",
+                [
+                    sys.executable,
+                    "-m",
+                    "muse_superkernel.igpu_prefill",
+                    "check",
+                    "--prompt-len",
+                    "300",
+                ],
+                SHARED,
+                SHOW_IGPU,
+            ),
         ]
     if both:
         # The Triton prefill and this repo's superkernel decode, gated on the
