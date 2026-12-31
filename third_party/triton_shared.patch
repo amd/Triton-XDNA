@@ -166,7 +166,7 @@ index d4e6675..98a8034 100644
  
    ChangeResult meet(const AbstractSparseLattice &other) override {
 diff --git a/include/triton-shared/Conversion/TritonArithToLinalg/ConversionPatterns.hpp b/include/triton-shared/Conversion/TritonArithToLinalg/ConversionPatterns.hpp
-index f8e066a..85b0414 100644
+index f8e066a..6f7dd98 100644
 --- a/include/triton-shared/Conversion/TritonArithToLinalg/ConversionPatterns.hpp
 +++ b/include/triton-shared/Conversion/TritonArithToLinalg/ConversionPatterns.hpp
 @@ -774,6 +774,21 @@ struct AssertConverter : public OpConversionPattern<triton::AssertOp> {
@@ -212,6 +212,180 @@ index f8e066a..85b0414 100644
 -
  struct SplitConverter : public OpConversionPattern<triton::SplitOp> {
    using OpConversionPattern<triton::SplitOp>::OpConversionPattern;
+ 
+@@ -1042,6 +1042,173 @@ struct MulHiUIOpConverter : public OpConversionPattern<triton::MulhiUIOp> {
+   }
+ };
+ 
++// tt.dot_scaled as a tt.dot of bf16 operands, as upstream's
++// DecomposeScaledBlocked does for GPUs without scaled MMA. Each operand is
++// decoded by one linalg.generic over its elements (M x K for A, K x N for B):
++// its value (e2m1 unpacked from its byte, fp8 extended) times the scale of
++// its block along K. bf16 holds e2m1 and fp8 e4m3/e5m2 values and the scales'
++// powers of two exactly, so the products are exact.
++//
++// The generic reads a byte holding two e2m1 values through `floordiv 2` on
++// the axis they are packed along, and takes its low or high 4 bits as the
++// element's index there is even or odd; it reads the scale through
++// `floordiv` the scale factor on K (B's scale, N x K/f, transposed by its
++// map).
++struct DotScaledConverter : public OpConversionPattern<triton::DotScaledOp> {
++  using OpConversionPattern<triton::DotScaledOp>::OpConversionPattern;
++
++  // An e2m1 value, the low 4 bits of an i8: sign, a 2-bit exponent with bias
++  // 1 and a 1-bit mantissa; exponent 0 is 0 or 0.5. A magnitude m (the low 3
++  // bits) from 2 up is 2^(m/2 - 1) * (1 + (m % 2) / 2), whose bf16 bits are
++  // m * 64 + 0x3F00; 1 is 0.5 (0x3F00) and 0 is 0.
++  static Value e2m1ToBF16(OpBuilder &b, Location loc, Value nibble) {
++    auto i16 = b.getI16Type();
++    auto c = [&](int64_t v) {
++      return arith::ConstantOp::create(b, loc, b.getIntegerAttr(i16, v));
++    };
++    auto is = [&](arith::CmpIPredicate p, Value x, int64_t v) {
++      return arith::CmpIOp::create(b, loc, p, x, c(v));
++    };
++    // (each op created in a statement of its own, so that their order does
++    // not depend on the order the compiler evaluates arguments in)
++    Value n = arith::ExtUIOp::create(b, loc, i16, nibble);
++    Value m = arith::AndIOp::create(b, loc, n, c(7));
++    Value m64 = arith::ShLIOp::create(b, loc, m, c(6));
++    Value half = c(0x3F00);
++    Value normal = arith::AddIOp::create(b, loc, m64, half);
++    Value zero = c(0);
++    Value isZero = is(arith::CmpIPredicate::eq, m, 0);
++    Value isOne = is(arith::CmpIPredicate::eq, m, 1);
++    Value nonZero = arith::SelectOp::create(b, loc, isOne, half, normal);
++    Value magnitude = arith::SelectOp::create(b, loc, isZero, zero, nonZero);
++    Value isNeg = is(arith::CmpIPredicate::uge, n, 8);
++    Value negZero = c(-0x8000);
++    Value sign = arith::SelectOp::create(b, loc, isNeg, negZero, zero);
++    Value bits = arith::OrIOp::create(b, loc, magnitude, sign);
++    return arith::BitcastOp::create(b, loc, b.getBF16Type(), bits);
++  }
++
++  // A scale as bf16: e8m0 is a biased exponent alone (0xFF is NaN unless
++  // fastMath); a float scale is extended.
++  static Value scaleToBF16(OpBuilder &b, Location loc, Value s, bool fastMath) {
++    auto bf16 = b.getBF16Type();
++    if (!s.getType().isInteger(8))
++      return arith::ExtFOp::create(b, loc, bf16, s);
++    auto i16 = b.getI16Type();
++    Value wide = arith::ExtUIOp::create(b, loc, i16, s);
++    Value seven = arith::ConstantOp::create(b, loc, b.getIntegerAttr(i16, 7));
++    Value bits = arith::ShLIOp::create(b, loc, wide, seven);
++    Value v = arith::BitcastOp::create(b, loc, bf16, bits);
++    if (fastMath)
++      return v;
++    Value isNaN = arith::CmpIOp::create(
++        b, loc, arith::CmpIPredicate::eq, s,
++        arith::ConstantOp::create(b, loc, b.getIntegerAttr(s.getType(), -1)));
++    Value nan = arith::ConstantOp::create(
++        b, loc,
++        b.getFloatAttr(bf16, APFloat::getNaN(bf16.getFloatSemantics())));
++    return arith::SelectOp::create(b, loc, isNaN, nan, v);
++  }
++
++  // Operand `idx` (0: A, M x K; 1: B, K x N) times its scale, in bf16.
++  static FailureOr<Value> decode(ConversionPatternRewriter &rewriter,
++                                 triton::DotScaledOp op, Value v, Value scale,
++                                 int idx, int64_t scaleFactor) {
++    Location loc = op.getLoc();
++    auto format = idx ? op.getBElemType() : op.getAElemType();
++    bool kPack = idx ? op.getRhsKPack() : op.getLhsKPack();
++    auto type = cast<RankedTensorType>(v.getType());
++    if (type.getRank() != 2)
++      return failure();
++    bool fp4 = format == triton::ScaleDotElemType::E2M1;
++    if (!fp4 && format != triton::ScaleDotElemType::E4M3 &&
++        format != triton::ScaleDotElemType::E5M2 &&
++        format != triton::ScaleDotElemType::BF16)
++      return failure();
++
++    int kAxis = idx ? 0 : 1;
++    int pairAxis = !fp4 ? -1 : kPack ? kAxis : 1 - kAxis;
++    SmallVector<int64_t> shape(type.getShape());
++    if (fp4)
++      shape[pairAxis] *= 2;
++    if (shape[kAxis] % scaleFactor)
++      return failure();
++    if (format == triton::ScaleDotElemType::BF16 && !scale)
++      return v;
++
++    MLIRContext *ctx = rewriter.getContext();
++    AffineExpr d[2] = {getAffineDimExpr(0, ctx), getAffineDimExpr(1, ctx)};
++    SmallVector<AffineExpr> valueExprs{d[0], d[1]};
++    if (fp4)
++      valueExprs[pairAxis] = d[pairAxis].floorDiv(2);
++    SmallVector<Value> ins{v};
++    SmallVector<AffineMap> maps{AffineMap::get(2, 0, valueExprs, ctx)};
++    if (scale) {
++      auto scaleType = cast<RankedTensorType>(scale.getType());
++      if (scaleType.getRank() != 2 ||
++          scaleType.getShape() !=
++              ArrayRef<int64_t>{shape[1 - kAxis], shape[kAxis] / scaleFactor})
++        return failure();
++      ins.push_back(scale);
++      maps.push_back(AffineMap::get(
++          2, 0, {d[1 - kAxis], d[kAxis].floorDiv(scaleFactor)}, ctx));
++    }
++
++    auto bf16 = rewriter.getBF16Type();
++    Value init = tensor::EmptyOp::create(rewriter, loc, shape, bf16);
++    maps.push_back(rewriter.getMultiDimIdentityMap(2));
++    SmallVector<utils::IteratorType> iterators(2,
++                                               utils::IteratorType::parallel);
++    bool fastMath = op.getFastMath();
++    auto generic = linalg::GenericOp::create(
++        rewriter, loc, TypeRange{init.getType()}, ins, ValueRange{init}, maps,
++        iterators, [&](OpBuilder &b, Location l, ValueRange args) {
++          Value x = args[0];
++          if (fp4) {
++            // The pair's first value in the byte's low bits.
++            Value index = linalg::IndexOp::create(b, l, pairAxis);
++            Value two = arith::ConstantIndexOp::create(b, l, 2);
++            Value parity = arith::RemUIOp::create(b, l, index, two);
++            Value none = arith::ConstantIndexOp::create(b, l, 0);
++            Value odd = arith::CmpIOp::create(b, l, arith::CmpIPredicate::ne,
++                                              parity, none);
++            auto i8 = b.getI8Type();
++            auto c = [&](int64_t n) {
++              return arith::ConstantOp::create(b, l, b.getIntegerAttr(i8, n));
++            };
++            Value four = c(4), noShift = c(0), low4 = c(15);
++            Value shift = arith::SelectOp::create(b, l, odd, four, noShift);
++            Value shifted = arith::ShRUIOp::create(b, l, x, shift);
++            x = e2m1ToBF16(b, l, arith::AndIOp::create(b, l, shifted, low4));
++          } else if (x.getType() != bf16) {
++            x = arith::ExtFOp::create(b, l, bf16, x);
++          }
++          if (args.size() > 2)
++            x = arith::MulFOp::create(b, l, x,
++                                      scaleToBF16(b, l, args[1], fastMath));
++          linalg::YieldOp::create(b, l, x);
++        });
++    return generic.getResult(0);
++  }
++
++  LogicalResult
++  matchAndRewrite(triton::DotScaledOp op, OpAdaptor adaptor,
++                  ConversionPatternRewriter &rewriter) const override {
++    int64_t scaleFactor = op.deduceScaleFactor();
++    auto a = decode(rewriter, op, adaptor.getA(), adaptor.getAScale(), 0,
++                    scaleFactor);
++    if (failed(a))
++      return rewriter.notifyMatchFailure(op, "unsupported operand A");
++    auto b = decode(rewriter, op, adaptor.getB(), adaptor.getBScale(), 1,
++                    scaleFactor);
++    if (failed(b))
++      return rewriter.notifyMatchFailure(op, "unsupported operand B");
++    rewriter.replaceOpWithNewOp<triton::DotOp>(op, op.getType(), *a, *b,
++                                               adaptor.getC());
++    return success();
++  }
++};
++
+ struct MatmulConverter : public OpConversionPattern<triton::DotOp> {
+   using OpConversionPattern<triton::DotOp>::OpConversionPattern;
  
 diff --git a/include/triton-shared/Transform/CMakeLists.txt b/include/triton-shared/Transform/CMakeLists.txt
 index 3f1a38e..2088828 100644
@@ -507,10 +681,10 @@ index d2e8e77..35a9d88 100644
  
  void PtrAnalysis::rewriteForOp(
 diff --git a/lib/Conversion/TritonArithToLinalg/TritonArithToLinalg.cpp b/lib/Conversion/TritonArithToLinalg/TritonArithToLinalg.cpp
-index 2359a27..c600093 100644
+index 2359a27..52709f9 100644
 --- a/lib/Conversion/TritonArithToLinalg/TritonArithToLinalg.cpp
 +++ b/lib/Conversion/TritonArithToLinalg/TritonArithToLinalg.cpp
-@@ -64,11 +64,14 @@ void mlir::triton::populateTritonArithToLinalgConversionPatterns(
+@@ -64,16 +64,20 @@ void mlir::triton::populateTritonArithToLinalgConversionPatterns(
    patterns.add<MakeRangeConverter>(patterns.getContext());
    patterns.add<ExpandDimsConverter>(patterns.getContext());
    patterns.add<BitcastConverter>(patterns.getContext());
@@ -526,6 +700,12 @@ index 2359a27..c600093 100644
    patterns.add<SplitConverter>(patterns.getContext());
    patterns.add<JoinConverter>(patterns.getContext());
    patterns.add<FpToFpConverter>(patterns.getContext());
+   patterns.add<ClampConverter>(patterns.getContext());
+   patterns.add<MatmulConverter>(patterns.getContext());
++  patterns.add<DotScaledConverter>(patterns.getContext());
+   patterns.add<SplatConverter>(patterns.getContext());
+   patterns.add<UnsplatConverter>(patterns.getContext());
+   patterns.add<DenseConstantConverter>(patterns.getContext());
 diff --git a/lib/Conversion/TritonArithToLinalg/TritonArithToLinalgPass.cpp b/lib/Conversion/TritonArithToLinalg/TritonArithToLinalgPass.cpp
 index c7186df..bbc9e00 100644
 --- a/lib/Conversion/TritonArithToLinalg/TritonArithToLinalgPass.cpp
@@ -2007,6 +2187,72 @@ index 0000000..e9efe37
 +};
 +
 +} // namespace
+diff --git a/test/Conversion/TritonArithToLinalg/dot_scaled.mlir b/test/Conversion/TritonArithToLinalg/dot_scaled.mlir
+new file mode 100644
+index 0000000..197ee2c
+--- /dev/null
++++ b/test/Conversion/TritonArithToLinalg/dot_scaled.mlir
+@@ -0,0 +1,60 @@
++// RUN: triton-shared-opt --split-input-file --triton-arith-to-linalg %s | FileCheck %s
++
++// mxfp4 x mxfp4 (tutorial 10's CDNA4 kernel): A is 32x64 e2m1, two per byte
++// along K; B is 64x32 e2m1, two per byte along K (its rows); e8m0 scales,
++// one per 32 elements of K. Each operand is decoded by one generic over its
++// elements: the byte read through floordiv 2 on K, its low or high 4 bits as
++// K is even or odd, the scale through floordiv 32 on K (B's scale, N x K/32,
++// transposed by its map). The decoded operands feed a bf16 matmul.
++
++tt.func public @mxfp4(%a: tensor<32x32xi8>, %as: tensor<32x2xi8>,
++                      %b: tensor<32x32xi8>, %bs: tensor<32x2xi8>,
++                      %c: tensor<32x32xf32>) -> tensor<32x32xf32> {
++  %d = tt.dot_scaled %a scale %as, %b scale %bs, %c lhs = e2m1 rhs = e2m1 {fastMath = false} : tensor<32x32xi8>, tensor<32x2xi8> * tensor<32x32xi8>, tensor<32x2xi8> -> tensor<32x32xf32>
++  tt.return %d : tensor<32x32xf32>
++}
++
++// CHECK-DAG: [[A_BYTE:#map[0-9]*]] = affine_map<(d0, d1) -> (d0, d1 floordiv 2)>
++// CHECK-DAG: [[A_SCALE:#map[0-9]*]] = affine_map<(d0, d1) -> (d0, d1 floordiv 32)>
++// CHECK-DAG: [[ID:#map[0-9]*]] = affine_map<(d0, d1) -> (d0, d1)>
++// CHECK-DAG: [[B_BYTE:#map[0-9]*]] = affine_map<(d0, d1) -> (d0 floordiv 2, d1)>
++// CHECK-DAG: [[B_SCALE:#map[0-9]*]] = affine_map<(d0, d1) -> (d1, d0 floordiv 32)>
++// CHECK-LABEL: func.func @mxfp4
++// CHECK-NOT:     tt.dot_scaled
++// CHECK:         [[DA:%.+]] = linalg.generic {indexing_maps = [[[A_BYTE]], [[A_SCALE]], [[ID]]], {{.*}} ins(%arg0, %arg1 : tensor<32x32xi8>, tensor<32x2xi8>) outs({{.*}} : tensor<32x64xbf16>)
++// CHECK:           [[K:%.+]] = linalg.index 1
++// CHECK:           arith.remui [[K]], %c2
++// CHECK:           arith.shrui
++// CHECK:           [[M:%.+]] = arith.andi {{.*}}, %c7_i16 : i16
++// CHECK:           arith.addi {{.*}}, %c16128_i16 : i16
++// CHECK:           arith.cmpi eq, [[M]], %c0_i16 : i16
++// CHECK:           arith.cmpi uge, {{.*}}, %c8_i16 : i16
++// CHECK:           arith.bitcast {{.*}} : i16 to bf16
++// CHECK:           arith.cmpi eq, {{.*}} : i8
++// CHECK:           arith.select {{.*}} : bf16
++// CHECK:           arith.mulf {{.*}} : bf16
++// CHECK:         [[DB:%.+]] = linalg.generic {indexing_maps = [[[B_BYTE]], [[B_SCALE]], [[ID]]], {{.*}} ins(%arg2, %arg3 : tensor<32x32xi8>, tensor<32x2xi8>) outs({{.*}} : tensor<64x32xbf16>)
++// CHECK:           linalg.index 0
++// CHECK:         linalg.matmul ins([[DA]], [[DB]] : tensor<32x64xbf16>, tensor<64x32xbf16>) outs({{.*}} : tensor<32x32xf32>)
++// CHECK-NOT:     tt.dot_scaled
++
++// -----
++
++// mxfp8 A with fastMath (no NaN select) and an unscaled bf16 B.
++
++tt.func public @mxfp8_bf16(%a: tensor<16x64xf8E4M3FN>, %as: tensor<16x2xi8>,
++                           %b: tensor<64x16xbf16>,
++                           %c: tensor<16x16xf32>) -> tensor<16x16xf32> {
++  %d = tt.dot_scaled %a scale %as, %b, %c lhs = e4m3 rhs = bf16 {fastMath = true} : tensor<16x64xf8E4M3FN>, tensor<16x2xi8> * tensor<64x16xbf16> -> tensor<16x16xf32>
++  tt.return %d : tensor<16x16xf32>
++}
++
++// CHECK-LABEL: func.func @mxfp8_bf16
++// CHECK:         [[DA:%.+]] = linalg.generic {{.*}} ins(%arg0, %arg1 : tensor<16x64xf8E4M3FN>, tensor<16x2xi8>)
++// CHECK-NOT:       linalg.index
++// CHECK:           arith.extf {{.*}} : f8E4M3FN to bf16
++// CHECK-NOT:       arith.select
++// CHECK:           arith.mulf {{.*}} : bf16
++// B has no scale and is bf16 already: the matmul reads it.
++// CHECK-NOT:     linalg.generic
++// CHECK:         linalg.matmul ins([[DA]], %arg2 : tensor<16x64xbf16>, tensor<64x16xbf16>) outs({{.*}} : tensor<16x16xf32>)
 diff --git a/test/Conversion/TritonArithToLinalg/grid_dependency.mlir b/test/Conversion/TritonArithToLinalg/grid_dependency.mlir
 new file mode 100644
 index 0000000..1f8f348

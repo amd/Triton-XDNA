@@ -174,6 +174,19 @@ def count_gathers(ttsharedir) -> int:
     return len(_GATHER_READ.findall(ttsharedir))
 
 
+#: an offset triton-shared wraps around a modulo (`(pid * B + arange) % M`):
+#: the block's load or store split in two at it, with sizes known at run time
+_WRAP = re.compile(r"arith\.remsi [^\n]*: index")
+
+
+def count_wraps(ttsharedir) -> int:
+    """How many offsets in `ttsharedir` triton-shared wraps around a modulo,
+    each a load or store split in two."""
+    if isinstance(ttsharedir, bytes):
+        ttsharedir = ttsharedir.decode()
+    return len(_WRAP.findall(ttsharedir))
+
+
 def _allow_fp_contraction(ttsharedir: str) -> str:
     """`ttsharedir` with its float multiplies, adds and subtracts marked
     `contract` (`enable_fp_fusion`): the AIE lowering may then fuse a multiply

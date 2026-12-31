@@ -446,6 +446,61 @@ check(
     "an add of the program's id from outside the op: declined",
 )
 
+
+def relowered_wraps(M, N):
+    """(wraps lowered for any M and N, wraps lowered again for a launch over
+    M x N in 64 x 64 tiles or None when not taken) of a product wrapping its
+    operands' rows and columns at M and N, as Triton's matmul tutorial
+    does."""
+    import triton
+    import triton.language as tl
+    from triton.backends.amd_triton_npu.compiler import count_wraps
+
+    @triton.jit
+    def wrap_tiles(a_ptr, b_ptr, c_ptr, M, N, BLOCK: tl.constexpr):
+        pid = tl.program_id(0)
+        tiles_n = tl.cdiv(N, BLOCK)
+        pid_m, pid_n = pid // tiles_n, pid % tiles_n
+        offs_m = (pid_m * BLOCK + tl.arange(0, BLOCK)) % M
+        offs_n = (pid_n * BLOCK + tl.arange(0, BLOCK)) % N
+        k = tl.arange(0, 16)
+        a = tl.load(a_ptr + offs_m[:, None] * 16 + k[None, :])
+        b = tl.load(b_ptr + k[:, None] * N + offs_n[None, :])
+        rm = pid_m * BLOCK + tl.arange(0, BLOCK)
+        rn = pid_n * BLOCK + tl.arange(0, BLOCK)
+        mask = (rm[:, None] < M) & (rn[None, :] < N)
+        tl.store(c_ptr + rm[:, None] * N + rn[None, :], tl.dot(a, b), mask=mask)
+
+    src = triton.compiler.ASTSource(
+        fn=wrap_tiles,
+        signature={
+            "a_ptr": "*bf16",
+            "b_ptr": "*bf16",
+            "c_ptr": "*fp32",
+            "M": "i32",
+            "N": "i32",
+            "BLOCK": "constexpr",
+        },
+        constexprs={"BLOCK": 64},
+    )
+    target = triton.runtime.driver.active.get_current_target()
+    k = triton.compile(src, target=target)
+    ttir, asm = k.asm["ttir"], k.asm["ttsharedir"]
+    grid = (-(-M // 64) * -(-N // 64), 1, 1)
+    text = drv.relower(ttir, asm, {3: M, 4: N}, grid, False)
+    return count_wraps(asm), None if text is None else count_wraps(text)
+
+
+print("A kernel wrapping its tiles at M and N, lowered again for a launch:")
+before, after = relowered_wraps(256, 256)
+check(before > 0, f"lowered for any M and N, its offsets wrap ({before})")
+check(after == 0, f"whole tiles: no wrap left, taken ({after})")
+_, after = relowered_wraps(300, 256)
+check(
+    after is None,
+    f"300 rows: the last row of tiles still wraps, not taken ({after})",
+)
+
 if failures:
     print(f"{len(failures)} check(s) failed")
     sys.exit(1)

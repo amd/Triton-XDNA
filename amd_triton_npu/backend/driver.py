@@ -72,6 +72,7 @@ from .codegen import (
 )
 from .transform_inject import _inject_transform_library
 from .bfp16_rewrite import emulate_f16
+from . import decoded_operands
 
 IS_WINDOWS = sys.platform == "win32"
 
@@ -1703,10 +1704,23 @@ def _matmul_transform_params(info, npu_version):
             break
 
     # In a kernel K loop each step is one L2 tile, and the tile above is the
-    # per-core one inside it.
+    # per-core one inside it. The decodes run in such a loop, a step at a
+    # time; a kernel of one K step has had its loop folded away, and is that
+    # step.
     l1_k = None
-    if info.get("k_loop", False):
+    k_loop = info.get("k_loop", False) or bool(info.get("decoded"))
+    if k_loop:
         l1_k, l2_k = l2_k, k
+        if info.get("decoded"):
+            # (a core decodes its operands a K step at a time, and each step
+            # takes a transfer of each tensor it decodes from: steps of up
+            # to 256 keep those few. A step is whole blocks of a scale's 32
+            # elements along K (16 for some formats), and the schedule has
+            # no K tail for the decodes.)
+            steps = [d for d in range(32, min(k, 256) + 1, 32) if k % d == 0]
+            if not steps or info.get("k_tail"):
+                return None
+            l1_k = max(steps)
     # With a K tail each core step is one K block, so the tail's last, padded
     # block has the L1 shape of a loop step and can share its channel.
     if info.get("k_tail"):
@@ -1721,9 +1735,10 @@ def _matmul_transform_params(info, npu_version):
         "accum_type": accum_type,
         "contract_input_type": contract_input_type,
         "bf16_emulation": bf16_emulation,
-        "k_loop": info.get("k_loop", False),
+        "k_loop": k_loop,
         "epilogue": info.get("epilogue", False),
         "k_tail": info.get("k_tail"),
+        **({"decoded": info["decoded"]} if info.get("decoded") else {}),
     }
 
 
@@ -1968,6 +1983,10 @@ def _detect_rows(module):
 
 #: marks a module whose loops share channels (aircc --fuse-sequential-loops)
 _SEQUENTIAL_LOOPS = "npu.fuse_sequential_loops"
+#: a module whose matmul operands the cores decode (decoded_operands.py):
+#: each core takes a tensor's bytes and its scales on one channel, and a
+#: memtile its inputs from the host likewise (--air-channel-multiplexing)
+_DECODED_OPERANDS = "npu.decoded_operands"
 
 #: marks a module whose cores read several blocks from the host in each trip
 #: of a loop (see _reads_host_blocks_in_turn)
@@ -3171,7 +3190,14 @@ def _column_major_b(mm):
     "tensor" (the to_tensor), "slice", "pad" (or None), "alloc", "views" (the
     buffer's subviews, outer first), "copies"}; None when B is not such a
     buffer, or a copy into it is not from a view with K contiguous."""
-    v = mm.operands[1]
+    chain = _column_major_tile(mm.operands[1])
+    return None if chain is None else {"matmul": mm, **chain}
+
+
+def _column_major_tile(v):
+    """`_column_major_b` of a 2-D tensor `v` read from a tile buffer (without
+    "matmul"): None when it is not such a buffer, or a copy into it is not
+    from a view whose first dim is the contiguous one."""
     pad = _owner(v)
     if pad is not None and pad.name == "tensor.pad":
         if len(pad.operands) != 1 or len(list(pad.results[0].uses)) != 1:
@@ -3221,7 +3247,6 @@ def _column_major_b(mm):
     if any(_contiguous_dim(c.operands[0], 2) != 0 for c in copies):
         return None
     return {
-        "matmul": mm,
         "tensor": tt,
         "slice": cut,
         "pad": pad,
@@ -4681,8 +4706,8 @@ def normalize_boundary(asm_src, grid, pack_k=8):
     path takes (see the module's doc): (the source, the grid it is then
     compiled for, the actual sizes and tile sizes along the launch's dims or
     None for whole tiles, the K tail's extent in bounds (its tiles are padded
-    to a multiple of `pack_k`) or None for none). None when it has no
-    boundary tile or is not of that form."""
+    to a multiple of `pack_k`) or None for none). For whole tiles everywhere,
+    `_delinearized`'s result. None when it is not of that form."""
     with Context() as ctx, Location.unknown():
         m = Module.parse(asm_src.decode("utf-8"))
         func = _kernel_func(m)
@@ -4697,6 +4722,7 @@ def normalize_boundary(asm_src, grid, pack_k=8):
             return None  # (a persistent program's tiles: distribute_rows)
         pm = air.passmanager.PassManager.parse(_PIPELINE, context=ctx)
         new_grid, actual, tile = tuple(grid), None, None
+        whole = False
         try:
             tile = _stored_tile(func)
         except _Decline:
@@ -4724,12 +4750,28 @@ def normalize_boundary(asm_src, grid, pack_k=8):
                 func = _kernel_func(m)
             k_tail = _peel_k_tail(m, func, new_grid, pm, pack_k)
             if whole and k_tail is None:
-                return None  # whole tiles everywhere
+                return _delinearized(asm_src, grid)  # whole tiles everywhere
         except (_Decline, _Unknown) as e:
             _log(e)
-            return None
+            return _delinearized(asm_src, grid) if whole else None
         pm.run(m.operation)
         return str(m).encode("utf-8"), new_grid, actual, tile, k_tail
+
+
+def _delinearized(asm_src, grid):
+    """For a kernel whose tiles are all whole: `asm_src` launched over the
+    grid of tile coordinates, as normalize_boundary returns it, or None when
+    the grid is not 1-D or the kernel computes no such coordinates. The
+    host's transfers are then affine in the launch's indices rather than a
+    division and a remainder of one, so they fold into DMA strides instead
+    of being unrolled per program."""
+    with Context() as ctx, Location.unknown():
+        m = Module.parse(asm_src.decode("utf-8"))
+        new_grid = delinearize(_kernel_func(m), grid)
+        if new_grid is None:
+            return None
+        air.passmanager.PassManager.parse(_PIPELINE, context=ctx).run(m.operation)
+        return str(m).encode("utf-8"), new_grid, None, None, None
 
 
 def _tile_grid(func, grid, pm, m):
@@ -7488,6 +7530,32 @@ def _ttshared_to_air(
             with air_context:
                 if not n_padded and _transposed_b_operands(air_module):
                     matmul_info = {**matmul_info, "b_k_contiguous": True}
+            if (matmul_info.get("decoded") or ((), ()))[1]:
+                # A decoded B's blocks K-innermost: a byte holds two values
+                # along K (tl.dot_scaled packs along K), and the core decodes
+                # a block's rows from runs of bytes into runs of values.
+                matmul_info = {**matmul_info, "b_k_contiguous": True}
+            if matmul_info.get("decoded"):
+                # (the decodes write the packed operands; see
+                # decoded_operands.py)
+                with air_context, air.ir.Location.unknown():
+                    rewritten = decoded_operands.rewrite(
+                        air_module, matmul_info.get("b_k_contiguous", False)
+                    )
+                    if rewritten is None:
+                        raise RuntimeError(
+                            "the decodes of the matmul's operands were not found "
+                            "after the conversion to AIR"
+                        )
+                    tiles, views = rewritten
+                    air_module.operation.attributes[_DECODED_OPERANDS] = UnitAttr.get(
+                        air_context
+                    )
+                matmul_info = {
+                    **matmul_info,
+                    "decoded_tiles": tuple(tiles),
+                    "decoded_views": tuple(views),
+                }
         pm = air.passmanager.PassManager.parse(pipeline, context=air_context)
         pm.run(air_module.operation)
         # MLIR-AIR compilation step 2: tiling the launch body
@@ -8999,8 +9067,9 @@ def relower(
 ):
     """`ttir` lowered to triton-shared's IR again, specialized for a launch
     giving the scalars `specialized` ({position: value}) over `grid`, or None
-    when that leaves no fewer loads lowered element by element than
-    `asm_src`. A kernel clamping a block's offsets with tl.where(offs < M,
+    when that is no better than `asm_src` (`_relowered_better`: fewer loads
+    lowered element by element, or as many and no block left split in two at
+    a modulo). A kernel clamping a block's offsets with tl.where(offs < M,
     offs, 0) (Triton's persistent matmul tutorial) has its loads lowered as
     gathers until M and the programs' ids are known; for a launch whose
     programs keep the offsets in bounds, the clamp folds away and the loads
@@ -9035,9 +9104,24 @@ def relower(
             or (after[0] * parts[0], after[1] * parts[1]) != before[:2]
         ):
             return None
-    elif count_gathers(text) >= count_gathers(asm_src):
+    elif not _relowered_better(text, asm_src):
         return None
     return text.encode() if isinstance(asm_src, bytes) else text
+
+
+def _relowered_better(text, asm_src):
+    """Whether `text`, the kernel lowered again for a launch, is to be taken
+    over `asm_src`: fewer loads lowered as gathers, or as many and no block
+    split in two at a modulo where `asm_src` has some (`% M` on the offsets of
+    programs that all keep them in bounds folds away). With some wraps left,
+    the launch's boundary programs still wrap, and the boundary normalization
+    takes the kernel in its own form."""
+    from .compiler import count_gathers, count_wraps
+
+    gathers, before = count_gathers(text), count_gathers(asm_src)
+    return gathers < before or (
+        gathers == before and count_wraps(text) == 0 < count_wraps(asm_src)
+    )
 
 
 #: the most a core's buffers of one program's block of a product may take:
@@ -9671,11 +9755,16 @@ def compile_module(
         matmul_dtype = None
         # (programs put on cores take the tile schedule, products included)
         if not user_script and not on_cores:
-            _mm_info = _detect_matmul(
-                asm_src.decode("utf-8", errors="ignore"), k_tail=k_tail
+            # (operands the cores decode, such as tl.dot_scaled's: detected
+            # as the plain matmul they feed)
+            decoded, mm_text = decoded_operands.plain(
+                asm_src.decode("utf-8", errors="ignore")
             )
+            _mm_info = _detect_matmul(mm_text, k_tail=k_tail)
             if _mm_info is not None:
                 matmul_dtype = _mm_info["in_elem"]
+                if decoded:
+                    _mm_info["decoded"] = decoded
             matmul_params = _matmul_transform_params(_mm_info, detect_npu_version())
         effective_bf16 = npu_config.bf16_emulation or matmul_dtype == "f32"
 
@@ -9922,6 +10011,14 @@ def compile_module(
                             ]
                             if _FEEDS_IN_PROGRAM_ORDER
                             in air_output.operation.attributes
+                            else []
+                        )
+                        + (
+                            [
+                                "--air-channel-multiplexing=L1",
+                                "--air-channel-multiplexing=L2",
+                            ]
+                            if _DECODED_OPERANDS in air_output.operation.attributes
                             else []
                         )
                         or None
