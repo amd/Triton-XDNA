@@ -20,6 +20,10 @@ root    := $(realpath $(srcdir)/../..)
 # Dispatch runtime: xrt, or hsa for models with `supports_hsa` in
 # registry.py. Under hsa the decode is a full ELF, whose context length the
 # host writes into its scratchpad (hsa_decode.py); it also gets the xclbin pair.
+# The prerequisite that fetches mlir-air's sources for `run`; a model whose
+# example reads none of them sets it empty before the include.
+AIR_SRC  ?= air-src
+
 RUNTIME  ?= xrt
 export AMD_TRITON_NPU_RUNTIME = $(RUNTIME)
 # Under xrt, DECODE_ELF=1 builds and runs mlir-air's full-ELF decode instead
@@ -105,7 +109,7 @@ endif
 # air-src: every decode runs under mlir-air's driver, which comes from its
 # sources; compile-decode fetches them for mlir-air's decode, but the default
 # superkernel decode needs no compile-decode.
-run: preflight air-src
+run: preflight $(AIR_SRC)
 	@cd $(srcdir) && $(PYTHON) $(DRIVER) $(COMMON) $(RUN_PROMPT) \
 		--max-tokens $(N_TOKENS) --greedy
 

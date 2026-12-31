@@ -26,6 +26,7 @@ from triton.backends.amd_triton_npu.fused_device import (
     _ops_named,
     _set_multiplexing,
     _shift_buffers,
+    canonical,
 )
 
 
@@ -393,6 +394,22 @@ def test_link_rejects_conflicting_declarations():
     )
     with _raises("differently"):
         _link([LINKED.replace("%NAME%", "a"), other])
+
+
+def test_file_constexpr_matched_by_content():
+    import os
+    import tempfile
+
+    with tempfile.TemporaryDirectory() as d:
+        a, b, c = (os.path.join(d, n) for n in ("a.mlir", "b.mlir", "c.mlir"))
+        for path, text in ((a, "x"), (b, "x"), (c, "y")):
+            with open(path, "w") as f:
+                f.write(text)
+        assert canonical(a) == canonical(b), "one script at two paths"
+        assert canonical(a) != canonical(c), "two scripts"
+        assert canonical(a).startswith("file sha256 "), canonical(a)
+    assert canonical("not/a/file") == "not/a/file"
+    assert canonical(3) == 3 and canonical((1, 2)) == "(1, 2)"
 
 
 if __name__ == "__main__":

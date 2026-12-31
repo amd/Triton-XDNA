@@ -56,6 +56,15 @@ class _Run:
         if "COMPLETED" not in str(st):
             raise RuntimeError(f"{self.seq}: {st}")
 
+    def poll(self):
+        """Whether the run has ended, without waiting (an error state raises)."""
+        st = str(self.run.state())
+        if "COMPLETED" in st:
+            return True
+        if any(k in st for k in ("ERROR", "ABORT", "TIMEOUT")):
+            raise RuntimeError(f"{self.seq}: {st}")
+        return False
+
 
 class _Launches:
     """A device's dispatches: `launch` makes one of `LAUNCH` (its class),
@@ -80,7 +89,7 @@ class Launch(_Run):
         words = device.words(seq, *rt)
         x = _xrt()
         self.ib = x.bo(
-            device.dev, words.nbytes, x.bo.cacheable, device.kern.group_id(1)
+            device.dev, words.nbytes, x.bo.cacheable, device.kernel(seq).group_id(1)
         )
         self.iv = view(self.ib, np.uint32, words.shape)
         self._set_words(words, tuple(rt))
@@ -95,7 +104,7 @@ class Launch(_Run):
 
     def make(self):
         x = _xrt()
-        self.run = x.run(self.device.kern)
+        self.run = x.run(self.device.kernel(self.seq))
         for i, v in enumerate([3, self.ib, self.iv.size, *self.bos]):
             self.run.set_arg(i, v)
 
@@ -110,35 +119,61 @@ class Launch(_Run):
 
 class Device(_Launches):
     """An xclbin on its own hw_context, kernel MLIR_AIE with `nargs` buffer
-    arguments. `txn_h` is the TXN builder header of its sequences."""
+    arguments. `txn_h` is the TXN builder header of its sequences.
+
+    An xclbin of several kernels (as aircc appends them with
+    --xclbin-input) gives `seqs`, {sequence: (kernel name, TXN builder
+    header[, the header's function])}: each sequence runs on its kernel, its
+    stream from its header's function (seg_<sequence> if not given); they
+    share the one hw_context. `dev`: the XRT device to open it on --
+    one device shared by several hw_contexts lets a buffer allocated on it
+    be any of their arguments."""
 
     LAUNCH = Launch
 
-    def __init__(self, xclbin, nargs, txn_h):
+    def __init__(self, xclbin, nargs, txn_h=None, dev=None, seqs=None):
         from air.backend.txn_builder import TxnBuilder
 
         x = _xrt()
-        self.dev = x.device(0)
+        self.dev = dev if dev is not None else x.device(0)
         self.xb = x.xclbin(str(xclbin))
         self.dev.register_xclbin(self.xb)
         self.nargs = nargs
-        self.txn = TxnBuilder(str(txn_h))
+        # sequence -> (kernel name, TXN builder, its function); others are
+        # MLIR_AIE's, in txn_h
+        self.seqs = {
+            q: (v[0], TxnBuilder(str(v[1])), v[2] if len(v) > 2 else f"seg_{q}")
+            for q, v in (seqs or {}).items()
+        }
+        self.txn = TxnBuilder(str(txn_h)) if txn_h is not None else None
         self.launches = []
         self.ctx = self.kern = None
+        self.kerns = {}
         self.open()
         self.dummy = [self.bo(4096, i) for i in range(nargs)]
 
     def open(self):
         x = _xrt()
         self.ctx = x.hw_context(self.dev, self.xb.get_uuid())
-        self.kern = x.kernel(self.ctx, "MLIR_AIE")
+        self.kerns = {}
+        self.kern = self._kernel("MLIR_AIE")
         for la in self.launches:
             la.make()
+
+    def _kernel(self, name):
+        if name not in self.kerns:
+            self.kerns[name] = _xrt().kernel(self.ctx, name)
+        return self.kerns[name]
+
+    def kernel(self, seq):
+        """The kernel sequence `seq` runs on."""
+        return self._kernel(self.seqs[seq][0]) if seq in self.seqs else self.kern
 
     def close(self):
         for la in self.launches:
             la.run = None
         self.kern = self.ctx = None
+        self.kerns = {}
 
     def bo(self, nbytes, arg):
         """A host-only buffer for kernel argument `arg`."""
@@ -151,7 +186,11 @@ class Device(_Launches):
         )
 
     def words(self, seq, *rt):
-        return np.asarray(self.txn(f"seg_{seq}", *rt), np.uint32)
+        if seq in self.seqs:
+            _, txn, fn = self.seqs[seq]
+        else:
+            txn, fn = self.txn, f"seg_{seq}"
+        return np.asarray(txn(fn, *rt), np.uint32)
 
 
 def sub_bo(bo, offset):
@@ -284,11 +323,11 @@ class ElfDevice(_Launches):
 
     LAUNCH = ElfLaunch
 
-    def __init__(self, elf, nargs, proj):
+    def __init__(self, elf, nargs, proj, dev=None):
         from air.backend.xrt import _HostSide
 
         x = _xrt()
-        self.dev = x.device(0)
+        self.dev = dev if dev is not None else x.device(0)
         self.elf = x.elf(str(elf))
         self.nargs = nargs
         self.host = _HostSide(os.path.join(proj, "air_project", "host"))

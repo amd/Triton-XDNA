@@ -765,6 +765,20 @@ QWEN4_35B_A3B = ModelSpec(
     supports_igpu=True,
 )
 
+MUSE_GLIMMER15_30B = ModelSpec(
+    name="muse-glimmer15-30b",
+    # No mlir-air driver or decode build: the prefill is muse_superkernel's on
+    # the NPU, the decode muse_superkernel's on the iGPU.
+    decode_env={},
+    model_type="",
+    engine="",
+    air_package="",
+    air_inference="",
+    tokenizer_fallback="FastFlowLM/Muse-Glimmer-1.5-30B-NPU2",
+    driver_api="superkernel",
+    superkernel_decoder="muse_superkernel.decoder:SuperkernelDecoder",
+)
+
 SPECS = {
     s.name: s
     for s in (
@@ -781,6 +795,7 @@ SPECS = {
         GEMMA4_E4B,
         HY_MEMORY_30B_A3B,
         QWEN4_35B_A3B,
+        MUSE_GLIMMER15_30B,
     )
 }
 

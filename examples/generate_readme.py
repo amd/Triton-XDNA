@@ -356,6 +356,21 @@ EXAMPLES = [
         ),
     },
     {
+        "kind": "model",
+        "name": "Muse Glimmer 1.5 30B",
+        "path": "muse_glimmer15_30b_q4nx",
+        "datatypes": "bfp16 prefill (q4_k weights), q4_k decode",
+        "description": (
+            "The prefill on the NPU as Triton superkernels -- mlir-air's "
+            "run-time shape bfp16 GEMMs and flash attention, their cores "
+            "calling mlir-air's generated microkernels (air.extern) -- with "
+            "the host steps on triton-cpu; the decode on the iGPU, from the "
+            "KV cache the prefill writes in pages the host and the iGPU "
+            "share. Run through the shared Q4NX harness and gated on a "
+            "PyTorch reference's greedy continuation."
+        ),
+    },
+    {
         "kind": "benchmark",
         "name": "KernelBench Level 1",
         "path": "kernel_bench",

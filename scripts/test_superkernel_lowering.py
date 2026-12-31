@@ -26,6 +26,27 @@
   rounding        a herd's rounding_mode goes on its vector ops that round
                   to bf16 (truncf, mulf, ...) as arith's roundingmode; float32
                   and scalar ops keep none; an unknown mode is an error
+  channel index   `ty - 1` in a channel's address is index ty - 1; a
+                  constant index of 200 is index 200, with no dest; a
+                  constant -1 is an error
+  copy forwarding a core's reads of a copied buffer read its source while
+                  nothing writes the source, and the copy goes; a value
+                  computed into a buffer only copied out is computed where
+                  it goes (its alloc moved ahead of the producer if made
+                  after it); a copy out of the buffer itself, a write of the
+                  source before the read, and a helper's arguments not known
+                  distinct keep the copy; so does a loop writing the source
+                  at another offset than it reads the copy
+  nested copies   the same inside a loop of the herd
+  bf16 max        truncf(max(extf a, extf b)) is a bf16 max; a constant
+                  bf16 cannot hold keeps the float32 max
+  index loops     an i32 loop with run-time bounds is an index loop, its
+                  bounds affine.apply of the ints; no unused arithmetic stays
+  herd operands   a herd's operands in the order of the func's arguments
+  helper types    a helper's parameter passed and read as a whole buffer
+                  takes its type, one read through a part of it stays a
+                  pointer; noalias when every call passes distinct buffers;
+                  helpers kept out of line, internal, for size
 
 Needs no NPU.
 
@@ -695,6 +716,693 @@ def rounding():
         check(True, "an unknown mode is no mode")
 
 
+def channel_indices():
+    from air.ir import InsertionPoint
+
+    m = Module.parse("""
+module {
+  func.func @f(%ty: index) {
+    %c16 = arith.constant 16 : index
+    %a = arith.muli %ty, %c16 : index
+    %o = arith.subi %a, %c16 : index
+    return
+  }
+}
+""")
+    block = m.body.operations[0].regions[0].blocks[0]
+    ty = block.arguments[0]
+    off = S._ops_named(m.operation, "arith.subi")[0].results[0]
+    c = S._Channel("c", [4], None, None, None)
+    with InsertionPoint.at_block_terminator(block):
+        (i,), dest = S._channel_indices(c, off, 16)
+        (k,), kdest = S._channel_indices(c, 200 * 16, 16)
+        try:
+            S._channel_indices(c, -16, 16)
+            negative = ""
+        except ValueError as e:
+            negative = str(e)
+    const, terms = S._linear(i)
+    check(
+        const == -1 and len(terms) == 1 and terms[0] == (ty, 1) and dest is None,
+        "channel index: `ty - 1` is index ty - 1",
+    )
+    check(
+        "more indices than its rank" in negative,
+        "channel index: a constant -1 is no channel index: an error",
+    )
+    check(
+        S._linear(k) == (200, []) and kdest is None,
+        f"channel index: a constant 200 is index 200, no dest "
+        f"(got {S._linear(k)}, dest {kdest and S._linear(kdest)})",
+    )
+
+
+def ew_module(body, helpers=""):
+    """A module of a herd of `body` and the functions `helpers`, with the
+    constants loop_text's loops use."""
+    return Module.parse(f"""
+module {{
+  air.channel @c [1]
+{helpers}
+  func.func @f() {{
+    %c1 = arith.constant 1 : index
+    air.herd tile (%tx, %ty) in (%sx=%c1, %sy=%c1) {{
+      %c0 = arith.constant 0 : index
+      %c16 = arith.constant 16 : index
+      %c32 = arith.constant 32 : index
+      %pad = arith.constant 0.0 : bf16
+{body}
+    }}
+    return
+  }}
+}}
+""")
+
+
+_loops = [0]  # loops made, for SSA names of their own
+
+
+def loop_text(
+    src,
+    dst,
+    op="copy",
+    st="memref<32xbf16, 2>",
+    dt="memref<32xbf16, 2>",
+    lo="%c0",
+    hi="%c32",
+):
+    """An elementwise loop over [lo, hi) (of 0, 16, 32) by 16: dst = src
+    (`op` "copy"), src + src ("twice") or a constant ("fill", src unused)."""
+    n = _loops[0] = _loops[0] + 1
+    view = "memref<16xbf16, strided<[1], offset: ?>, 2>"
+    read = f"""
+        %s{n} = memref.subview {src}[%i{n}] [16] [1] : {st} to {view}
+        %v{n} = vector.transfer_read %s{n}[%c0], %pad {{in_bounds = [true]}} : {view}, vector<16xbf16>"""
+    val = {
+        "copy": (read, f"%v{n}"),
+        "twice": (
+            read + f"\n        %w{n} = arith.addf %v{n}, %v{n} : vector<16xbf16>",
+            f"%w{n}",
+        ),
+        "fill": (
+            f"\n        %w{n} = arith.constant dense<1.0> : vector<16xbf16>",
+            f"%w{n}",
+        ),
+    }[op]
+    return f"""      scf.for %i{n} = {lo} to {hi} step %c16 {{{val[0]}
+        %d{n} = memref.subview {dst}[%i{n}] [16] [1] : {dt} to {view}
+        vector.transfer_write {val[1]}, %d{n}[%c0] {{in_bounds = [true]}} : vector<16xbf16>, {view}
+      }}
+"""
+
+
+def buf(name, n=32):
+    return f"      {name} = memref.alloc() : memref<{n}xbf16, 2>\n"
+
+
+def get(name, n=32):
+    return f"      air.channel.get @c[%c0] ({name}[] [] []) : (memref<{n}xbf16, 2>)\n"
+
+
+def put(name, n=32):
+    return f"      air.channel.put @c[%c0] ({name}[] [] []) : (memref<{n}xbf16, 2>)\n"
+
+
+def verifies(m):
+    try:
+        return m.operation.verify()
+    except Exception as e:
+        print(f"    {str(e).splitlines()[0:2]}")
+        return False
+
+
+def reads_of(op):
+    return [r.operands[0] for r in S._ops_named(op, "vector.transfer_read")]
+
+
+def writes_of(op):
+    return [w.operands[1] for w in S._ops_named(op, "vector.transfer_write")]
+
+
+def copy_forwarding():
+    print("copy forwarding")
+
+    def run(body, helpers=""):
+        m = ew_module(body, helpers)
+        S._core_vector_code(m)
+        return m, herd_of(m)
+
+    # (a) a loaded value: the read of the copy reads the source
+    m, h = run(
+        buf("%a")
+        + get("%a")
+        + buf("%t")
+        + loop_text("%a", "%t")
+        + buf("%o")
+        + loop_text("%t", "%o", "twice")
+        + put("%o")
+    )
+    allocs = [o.results[0] for o in S._ops_named(h, "memref.alloc")]
+    loops = S._ops_named(h, "scf.for")
+    check(
+        len(allocs) == 2 and len(loops) == 1 and reads_of(loops[0]) == [allocs[0]],
+        "copy forwarding: a read of a copy reads its source, the copy and its "
+        "buffer go",
+    )
+    check(verifies(m), "copy forwarding: the module verifies")
+
+    # (b) the source written between the copy and the read
+    m, h = run(
+        buf("%a")
+        + get("%a")
+        + buf("%t")
+        + loop_text("%a", "%t")
+        + loop_text("%a", "%a", "twice")
+        + buf("%o")
+        + loop_text("%t", "%o", "twice")
+        + put("%o")
+    )
+    allocs = [o.results[0] for o in S._ops_named(h, "memref.alloc")]
+    loops = S._ops_named(h, "scf.for")
+    check(
+        len(allocs) == 3 and len(loops) == 3 and reads_of(loops[2]) == [allocs[1]],
+        "copy forwarding: a source written before the read keeps the copy",
+    )
+
+    # (c) a stored value: the producer writes the destination, which is
+    # allocated before it, or after it (the producer cannot write a buffer
+    # not yet allocated)
+    for d_first in (True, False):
+        where = "before" if d_first else "after"
+        m, h = run(
+            buf("%a")
+            + get("%a")
+            + buf("%t")
+            + (buf("%d") if d_first else "")
+            + loop_text("%a", "%t", "twice")
+            + ("" if d_first else buf("%d"))
+            + loop_text("%t", "%d")
+            + put("%d")
+        )
+        d = S._ops_named(h, "air.channel.put")[0].operands[-1]
+        loops = S._ops_named(h, "scf.for")
+        check(
+            len(S._ops_named(h, "memref.alloc")) == 2
+            and len(loops) == 1
+            and writes_of(loops[0]) == [d],
+            "copy forwarding: a value only copied out is computed into the "
+            f"destination, the copy goes (destination allocated {where})",
+        )
+        check(
+            verifies(m),
+            f"copy forwarding: the module verifies (destination allocated {where})",
+        )
+
+    # (d) a copy out of a view of the temporary itself
+    tv = "memref<32xbf16, strided<[1], offset: 32>, 2>"
+    m, h = run(
+        buf("%t", 64)
+        + get("%t", 64)
+        + "      %tv = memref.subview %t[32] [32] [1] : memref<64xbf16, 2> to "
+        + tv
+        + "\n"
+        + loop_text("%tv", "%t", st=tv, dt="memref<64xbf16, 2>")
+        + buf("%o")
+        + loop_text("%t", "%o", "twice", st="memref<64xbf16, 2>")
+        + put("%o")
+    )
+    loops = S._ops_named(h, "scf.for")
+    t = S._ops_named(h, "memref.alloc")[0].results[0]
+    check(
+        len(loops) == 2
+        and [r.owner.name for r in reads_of(loops[0])] == ["memref.subview"]
+        and reads_of(loops[1]) == [t],
+        "copy forwarding: a copy out of a view of its own buffer stays",
+    )
+
+    # (e) a helper's two buffer arguments, written between the copy and the
+    # read: may be one buffer unless the helper says they are distinct
+    def helper(noalias):
+        attrs = "air.core_helper" + (", air.noalias_args" if noalias else "")
+        body = (
+            buf("%t")
+            + loop_text("%x", "%t")
+            + loop_text("", "%y", "fill")
+            + loop_text("%t", "%y", "twice")
+        )
+        return f"""
+  func.func private @h(%x: memref<32xbf16, 2>, %y: memref<32xbf16, 2>) attributes {{{attrs}}} {{
+    %c0 = arith.constant 0 : index
+    %c16 = arith.constant 16 : index
+    %c32 = arith.constant 32 : index
+    %pad = arith.constant 0.0 : bf16
+{body}    return
+  }}
+"""
+
+    for noalias, want, what in (
+        (False, False, "arguments not known distinct keep the copy"),
+        (True, True, "distinct arguments: the read reads the source"),
+    ):
+        m = ew_module("", helper(noalias))
+        S._core_vector_code(m)
+        f = next(
+            o
+            for o in S._ops_named(m.operation, "func.func")
+            if "air.core_helper" in o.attributes
+        )
+        x = f.regions[0].blocks[0].arguments[0]
+        forwarded = not S._ops_named(f, "memref.alloc") and reads_of(
+            S._ops_named(f, "scf.for")[-1]
+        ) == [x]
+        check(forwarded == want, f"copy forwarding: a helper's {what}")
+
+    # (f) the read loop writes the source at another offset than the copy
+    # read it: reading the source there would read elements already written
+    a0 = "memref<32xbf16, strided<[1]>, 2>"
+    a1 = "memref<32xbf16, strided<[1], offset: 16>, 2>"
+    m, h = run(
+        buf("%a", 64)
+        + get("%a", 64)
+        + f"      %a0 = memref.subview %a[0] [32] [1] : memref<64xbf16, 2> to {a0}\n"
+        + f"      %a1 = memref.subview %a[16] [32] [1] : memref<64xbf16, 2> to {a1}\n"
+        + buf("%t")
+        + loop_text("%a0", "%t", st=a0)
+        + loop_text("%t", "%a1", "twice", dt=a1)
+        + put("%a", 64)
+    )
+    t = [
+        o
+        for o in S._ops_named(h, "memref.alloc")
+        if "32xbf16" in str(o.results[0].type)
+    ]
+    check(
+        len(t) == 1 and len(S._ops_named(h, "scf.for")) == 2,
+        "copy forwarding: a loop writing the source at another offset keeps "
+        "the copy",
+    )
+
+    # (g) a copy of part of the temporary: a read of all of it reads the
+    # temporary's own values past the copy; a read inside the copy forwards
+    for rd_hi, want, what in (
+        ("%c32", False, "a read past a partial copy keeps reading the temporary"),
+        ("%c16", True, "a read within a partial copy reads the source"),
+    ):
+        m, h = run(
+            buf("%a")
+            + get("%a")
+            + buf("%t")
+            + get("%t")
+            + loop_text("%a", "%t", hi="%c16")
+            + buf("%o")
+            + get("%o")
+            + loop_text("%t", "%o", "twice", hi=rd_hi)
+            + put("%o")
+        )
+        a = S._ops_named(h, "memref.alloc")[0].results[0]
+        last = S._ops_named(h, "scf.for")[-1]
+        check((reads_of(last) == [a]) == want, f"copy forwarding: {what}")
+
+    # (h) a stored value copied out in part: the producer writes all of the
+    # temporary, the copy half of the destination
+    m, h = run(
+        buf("%a")
+        + get("%a")
+        + buf("%t")
+        + buf("%d")
+        + get("%d")
+        + loop_text("%a", "%t", "twice")
+        + loop_text("%t", "%d", hi="%c16")
+        + put("%d")
+    )
+    check(
+        len(S._ops_named(h, "scf.for")) == 2,
+        "copy forwarding: a partial copy of a stored value stays",
+    )
+
+    # (i) the temporary written again only in part after the copy: the
+    # producer's other elements are still read
+    m, h = run(
+        buf("%a")
+        + get("%a")
+        + buf("%t")
+        + buf("%d")
+        + loop_text("%a", "%t", "twice")
+        + loop_text("%t", "%d")
+        + loop_text("", "%t", "fill", hi="%c16")
+        + buf("%o")
+        + loop_text("%t", "%o", "twice")
+        + put("%d")
+        + put("%o")
+    )
+    t = S._ops_named(h, "memref.alloc")[1].results[0]
+    loops = S._ops_named(h, "scf.for")
+    check(
+        len(loops) == 4 and writes_of(loops[0]) == [t],
+        "copy forwarding: a temporary rewritten in part after the copy keeps "
+        "its producer",
+    )
+
+
+def nested_copies():
+    print("nested copies")
+    body = (
+        buf("%a")
+        + get("%a")
+        + buf("%t")
+        + loop_text("%a", "%t")
+        + buf("%o")
+        + loop_text("%t", "%o", "twice")
+        + put("%o")
+    )
+    inner = "".join("  " + line + "\n" for line in body.splitlines())
+    m = ew_module("      scf.for %j = %c0 to %c32 step %c16 {\n" + inner + "      }\n")
+    S._core_vector_code(m)
+    h = herd_of(m)
+    outer = [
+        o for o in S._ops_named(h, "scf.for") if o.parent.operation.name == "air.herd"
+    ]
+    allocs = [o.results[0] for o in S._ops_named(h, "memref.alloc")]
+    inner_loops = S._ops_named(outer[0], "scf.for") if outer else []
+    check(
+        len(outer) == 1
+        and len(allocs) == 2
+        and len(inner_loops) == 1
+        and reads_of(inner_loops[0]) == [allocs[0]],
+        "nested copies: a copy in a loop of the herd is forwarded",
+    )
+    check(verifies(m), "nested copies: the module verifies")
+
+
+def bf16_minmax():
+    print("bf16 max")
+
+    def run(const=None):
+        # max(extf x, extf y), or max(extf x, const), truncated to bf16
+        k = (
+            f"""
+      %k = arith.constant dense<{const}> : vector<16xf32>"""
+            if const
+            else ""
+        )
+        m = Module.parse(
+            herd_module(
+                f"""      %a = memref.alloc() : memref<16xbf16, 2>
+      %b = memref.alloc() : memref<16xbf16, 2>
+      %x = vector.transfer_read %a[%c0], %pad {{in_bounds = [true]}} : memref<16xbf16, 2>, vector<16xbf16>
+      %y = vector.transfer_read %b[%c0], %pad {{in_bounds = [true]}} : memref<16xbf16, 2>, vector<16xbf16>
+      %ex = arith.extf %x : vector<16xbf16> to vector<16xf32>
+      %ey = arith.extf %y : vector<16xbf16> to vector<16xf32>{k}
+      %m = arith.maximumf %ex, {"%k" if const else "%ey"} : vector<16xf32>
+      %r = arith.truncf %m : vector<16xf32> to vector<16xbf16>
+      vector.transfer_write %r, %a[%c0] {{in_bounds = [true]}} : vector<16xbf16>, memref<16xbf16, 2>"""
+            )
+        )
+        h = herd_of(m)
+        S._narrow_bf16_minmax(h.regions[0].blocks[0])
+        maxes = S._ops_named(h, "arith.maximumf")
+        types = [str(o.results[0].type) for o in maxes]
+        return m, h, types
+
+    m, h, types = run()
+    check(
+        types == ["vector<16xbf16>"]
+        and not S._ops_named(h, "arith.extf")
+        and not S._ops_named(h, "arith.truncf"),
+        "bf16 max: truncf(max(extf a, extf b)) is one bf16 max",
+    )
+    check(verifies(m), "bf16 max: the module verifies")
+    m, h, types = run("0.1")
+    check(
+        types == ["vector<16xf32>"] and len(S._ops_named(h, "arith.truncf")) == 1,
+        "bf16 max: a constant bf16 cannot hold keeps the float32 max",
+    )
+    m, h, types = run("0.5")
+    check(
+        types == ["vector<16xbf16>"] and not S._ops_named(h, "arith.truncf"),
+        "bf16 max: a constant bf16 holds is a bf16 operand",
+    )
+    check(verifies(m), "bf16 max: the module verifies (constant)")
+
+
+def index_loops():
+    print("index loops")
+    m = Module.parse("""
+module {
+  func.func @f(%n: i32) {
+    %c1 = arith.constant 1 : index
+    air.herd tile (%tx, %ty) in (%sx=%c1, %sy=%c1) args(%k=%n) : i32 {
+      %c0 = arith.constant 0 : i32
+      %one = arith.constant 1 : i32
+      %c2 = arith.constant 2 : i32
+      %c4 = arith.constant 4 : i32
+      %a = arith.muli %k, %c2 : i32
+      %ub = arith.divsi %a, %c4 : i32
+      %buf = memref.alloc() : memref<64xf32, 2>
+      scf.for %i = %c0 to %ub step %one : i32 {
+        %x = arith.sitofp %i : i32 to f32
+        %ii = arith.index_cast %i : i32 to index
+        memref.store %x, %buf[%ii] : memref<64xf32, 2>
+      }
+    }
+    return
+  }
+}
+""")
+    S._index_loops(m)
+    h = herd_of(m)
+    loops = S._ops_named(h, "scf.for")
+    bounds = [str(v.type) for v in loops[0].operands[:3]] if loops else []
+    ub = loops[0].operands[1].owner if loops else None
+    check(
+        len(loops) == 1 and bounds == ["index"] * 3,
+        "index loops: an i32 loop with run-time bounds is an index loop",
+    )
+    check(
+        ub is not None
+        and ub.name == "affine.apply"
+        and "floordiv 4" in str(ub.attributes["map"]),
+        f"index loops: its bound an affine.apply of the int "
+        f"({ub and str(ub.attributes['map'])})",
+    )
+    arith = [o for o in S._walk_ops(h) if o.name.startswith("arith.")]
+    check(
+        all(any(list(r.uses) for r in o.results) for o in arith)
+        and not any(o.name in ("arith.muli", "arith.divsi") for o in arith),
+        "index loops: no unused arithmetic stays",
+    )
+    store = S._ops_named(h, "memref.store")[0]
+    check(
+        store.operands[2] == loops[0].regions[0].blocks[0].arguments[0],
+        "index loops: an index cast of the loop's index is the index",
+    )
+    check(verifies(m), "index loops: the module verifies")
+
+
+def herd_operands():
+    print("herd operands")
+    from air.ir import BlockArgument
+
+    m = Module.parse("""
+module {
+  func.func @f(%p: memref<8xf32, 2>, %q: memref<8xf32, 2>, %r: memref<8xf32, 2>, %s: memref<8xf32, 2>) {
+    %c1 = arith.constant 1 : index
+    air.herd tile (%tx, %ty) in (%sx=%c1, %sy=%c1) args(%x=%s, %y=%q) : memref<8xf32, 2>, memref<8xf32, 2> {
+      %c0 = arith.constant 0 : index
+      %v = memref.load %x[%c0] : memref<8xf32, 2>
+      memref.store %v, %y[%c0] : memref<8xf32, 2>
+    }
+    return
+  }
+}
+""")
+    S._order_herd_operands(m)
+    h = herd_of(m)
+    ops = list(h.operands)[2:]
+    check(
+        [BlockArgument(v).arg_number for v in ops] == [1, 3],
+        "herd operands: in the order of the func's arguments",
+    )
+    body = h.regions[0].blocks[0]
+    first = len(body.arguments) - len(h.operands)
+    load = S._ops_named(h, "memref.load")[0]
+    store = S._ops_named(h, "memref.store")[0]
+    check(
+        load.operands[0] == body.arguments[first + 3]
+        and store.operands[1] == body.arguments[first + 2],
+        "herd operands: the body reads argument 3 and writes argument 1",
+    )
+    check(verifies(m), "herd operands: the module verifies")
+
+
+def helper_types():
+    print("helper types")
+    from air.ir import ArrayAttr, FunctionType, StringAttr, TypeAttr
+
+    def helper(name):
+        return f"""
+  func.func private @{name}(%a: memref<1xf32, 2 : i32>, %b: memref<1xf32, 2 : i32>, %c: memref<1xf32, 2 : i32>, %n: i32) attributes {{air.core_helper}} {{
+    %c0 = arith.constant 0 : index
+    %va = memref.reinterpret_cast %a to offset: [0], sizes: [16], strides: [1] : memref<1xf32, 2 : i32> to memref<16xf32, 2 : i32>
+    %vb = memref.reinterpret_cast %b to offset: [0], sizes: [16], strides: [1] : memref<1xf32, 2 : i32> to memref<16xf32, 2 : i32>
+    %vc = memref.reinterpret_cast %c to offset: [4], sizes: [4], strides: [1] : memref<1xf32, 2 : i32> to memref<4xf32, strided<[1], offset: 4>, 2 : i32>
+    %x = memref.load %va[%c0] : memref<16xf32, 2 : i32>
+    memref.store %x, %vb[%c0] : memref<16xf32, 2 : i32>
+    memref.store %x, %vc[%c0] : memref<4xf32, strided<[1], offset: 4>, 2 : i32>
+    return
+  }}"""
+
+    def ptr(v, buf):
+        return (
+            f"      {v} = memref.reinterpret_cast {buf} to offset: [0], sizes: [1], "
+            f"strides: [1] : memref<16xf32, 2 : i32> to memref<1xf32, 2 : i32>\n"
+        )
+
+    call = (
+        "      func.call @{}({}, {}, {}, %n) : (memref<1xf32, 2 : i32>, "
+        "memref<1xf32, 2 : i32>, memref<1xf32, 2 : i32>, i32) -> ()\n"
+    )
+    m = Module.parse(
+        "module {"
+        + helper("d")
+        + helper("s")
+        + """
+  func.func @f() {
+    %c1 = arith.constant 1 : index
+    air.herd tile (%tx, %ty) in (%sx=%c1, %sy=%c1) {
+      %n = arith.constant 3 : i32
+      %p = memref.alloc() : memref<16xf32, 2 : i32>
+      %q = memref.alloc() : memref<16xf32, 2 : i32>
+      %r = memref.alloc() : memref<16xf32, 2 : i32>
+"""
+        + ptr("%pa", "%p")
+        + ptr("%qa", "%q")
+        + ptr("%ra", "%r")
+        + ptr("%pb", "%p")
+        + call.format("d", "%pa", "%qa", "%ra")
+        + call.format("s", "%pa", "%qa", "%ra")
+        + call.format("s", "%pa", "%pb", "%ra")
+        + """    }
+    return
+  }
+}
+"""
+    )
+    S._type_helper_args(m)
+    funcs = {
+        StringAttr(f.attributes["sym_name"]).value: f
+        for f in S._ops_named(m.operation, "func.func")
+    }
+    d, s = funcs["d"], funcs["s"]
+
+    def inputs(f):
+        ft = FunctionType(TypeAttr(f.attributes["function_type"]).value)
+        return [str(t) for t in ft.inputs]
+
+    whole, ptr_t = "memref<16xf32, 2 : i32>", "memref<1xf32, 2 : i32>"
+    check(
+        inputs(d) == [whole, whole, ptr_t, "i32"]
+        and inputs(s) == [whole, whole, ptr_t, "i32"],
+        "helper types: a parameter read as the whole buffer takes its type, "
+        "one read through a part stays a pointer",
+    )
+    check(
+        [str(t.type) for t in d.regions[0].blocks[0].arguments]
+        == [whole, whole, ptr_t, "i32"]
+        and len(S._ops_named(d, "memref.reinterpret_cast")) == 1,
+        "helper types: the body reads the parameter itself",
+    )
+    herd = herd_of(m)
+    calls = S._ops_named(herd, "func.call")
+    check(
+        all(
+            [v.owner.name for v in c.operands][:2] == ["memref.alloc"] * 2
+            for c in calls
+        )
+        and len(S._ops_named(herd, "memref.reinterpret_cast")) == 1,
+        "helper types: each call passes the buffers, the casts left go",
+    )
+    attrs = (
+        [str(a) for a in ArrayAttr(d.attributes["arg_attrs"])]
+        if ("arg_attrs" in d.attributes)
+        else []
+    )
+    check(
+        "air.noalias_args" in d.attributes and attrs == ["{llvm.noalias}"] * 3 + ["{}"],
+        f"helper types: distinct buffers at every call: noalias ({attrs})",
+    )
+    check(
+        "air.noalias_args" not in s.attributes
+        and "llvm.noalias" not in str(s.attributes),
+        "helper types: one buffer passed twice: no noalias",
+    )
+    for f in (d, s):
+        check(
+            "internal" in str(f.attributes["llvm.linkage"])
+            and "llvm.no_inline" in f.attributes
+            and [str(a) for a in ArrayAttr(f.attributes["llvm.passthrough"])]
+            == ['"minsize"', '"optsize"'],
+            "helper types: internal, not inlined, minsize and optsize",
+        )
+    check(verifies(m), "helper types: the module verifies")
+
+    # Buffers a call is given through a herd's arguments are the herd's
+    # operands; two parameters of a function making the call may be one.
+    t16 = "memref<16xf32, 2 : i32>"
+    m = Module.parse(
+        "module {"
+        + helper("d")
+        + helper("s")
+        + helper("w")
+        + f"""
+  func.func private @o(%x: {t16}, %y: {t16}) attributes {{air.core_helper}} {{
+    %n = arith.constant 3 : i32
+    %r = memref.alloc() : {t16}
+"""
+        + ptr("%xa", "%x")
+        + ptr("%ya", "%y")
+        + ptr("%ra", "%r")
+        + call.format("w", "%xa", "%ya", "%ra")
+        + f"""    return
+  }}
+  func.func @f() {{
+    %c1 = arith.constant 1 : index
+    %p = memref.alloc() : {t16}
+    %q = memref.alloc() : {t16}
+    air.herd tile (%tx, %ty) in (%sx=%c1, %sy=%c1) args(%hp=%p, %hq=%q, %hs=%p) : {t16}, {t16}, {t16} {{
+      %n = arith.constant 3 : i32
+      %r = memref.alloc() : {t16}
+"""
+        + ptr("%pa", "%hp")
+        + ptr("%qa", "%hq")
+        + ptr("%sa", "%hs")
+        + ptr("%ra", "%r")
+        + call.format("d", "%pa", "%qa", "%ra")
+        + call.format("s", "%pa", "%sa", "%ra")
+        + """    }
+    return
+  }
+}
+"""
+    )
+    S._type_helper_args(m)
+    funcs = {
+        StringAttr(f.attributes["sym_name"]).value: f
+        for f in S._ops_named(m.operation, "func.func")
+    }
+    check(
+        "air.noalias_args" in funcs["d"].attributes
+        and "air.noalias_args" not in funcs["s"].attributes,
+        "helper types: a herd's arguments are its operands: distinct ones "
+        "noalias, one buffer given twice not",
+    )
+    check(
+        "air.noalias_args" not in funcs["w"].attributes
+        and "llvm.noalias" not in str(funcs["w"].attributes),
+        "helper types: two parameters of the calling function: no noalias",
+    )
+
+
 def main():
     with Context() as ctx, Location.unknown():
         ctx.allow_unregistered_dialects = True
@@ -707,6 +1415,13 @@ def main():
         bd_wraps()
         rounding()
         helper_args()
+        channel_indices()
+        copy_forwarding()
+        nested_copies()
+        bf16_minmax()
+        index_loops()
+        herd_operands()
+        helper_types()
     herd_depth()
     tool_args()
     elf_parameters()

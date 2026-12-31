@@ -58,6 +58,10 @@ SPARSE_PATHS = (
     "programming_examples/layer_norm",
     "programming_examples/matrix_vector_multiplication",
     "programming_examples/attention_decode",
+    # The bfp16 GEMMs `llms/shared`'s prefill builders import, and the run-time
+    # shape GEMM `llms/shared/fused_prefill/rt_gemm.py` compiles.
+    "programming_examples/matrix_multiplication/bfp16_runtime_shape",
+    "programming_examples/matrix_multiplication/bfp16_generated_asm",
 )
 
 

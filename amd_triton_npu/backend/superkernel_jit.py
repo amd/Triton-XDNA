@@ -13,11 +13,13 @@ on its first launch and runs it.
 """
 
 import hashlib
+import re
 import os
 import subprocess
 import tempfile
 
 from .superkernel import (
+    _SEG_ID,
     _TILE,
     Superkernel,
     _Segment,
@@ -25,6 +27,7 @@ from .superkernel import (
     _Channel,
     _Local,
     _Scalar,
+    _SegId,
     _Table,
     _TileId,
     _Wave,
@@ -50,6 +53,8 @@ def _generic(ttir):
 
 # air.bfp16's mark (language/air/bfp16.py), on an argument or an L1 buffer
 BFP16_MARK = "npu.bfp16"
+# the object file of a function a kernel calls with air.call (language/air/extern.py)
+EXTERN_LINK = "air.extern_link"
 
 
 def _attr(op, name, default=None):
@@ -65,6 +70,13 @@ def _attr(op, name, default=None):
     return v
 
 
+def _shape_attr(decl):
+    """An alloc's shape (`air.alloc_shape`, tl.extra.air.alloc), or None if
+    flat."""
+    v = _attr(decl, "air.alloc_shape")
+    return tuple(int(x) for x in v.split(",")) if v else None
+
+
 def _callee(op):
     from air.ir import FlatSymbolRefAttr
 
@@ -72,8 +84,13 @@ def _callee(op):
 
 
 def _kernel_name(symbol):
-    """The Python name of the jit function a TTIR function was made from."""
-    return symbol.rsplit(".", 1)[-1].split("__")[0]
+    """The Python name of the jit function a TTIR function was made from
+    (its qualified name, then its specialization after "__", which may hold
+    dots: a float constexpr's)."""
+    # the specialization starts at the first "__" after a name's character
+    # and before anything but a dot ("__main__." is a module's name)
+    m = re.search(r"(?<=[A-Za-z0-9])__(?=[^.]|$)", symbol)
+    return (symbol[: m.start()] if m else symbol).rsplit(".", 1)[-1]
 
 
 class _PerWave:
@@ -253,11 +270,29 @@ def _channels_as_args(f):
     return names
 
 
+def _scope_symbol(local):
+    """The symbol marking where local buffer `local` (air.local.<n>) is
+    allocated in a loop."""
+    return "air.scope." + local.replace(".", "_")
+
+
+def _in_loop(op):
+    """Whether TTIR op `op` is inside a loop of its function."""
+    p = op.operation.parent
+    while p is not None and p.name not in ("tt.func", "func.func"):
+        if p.name in ("scf.for", "scf.while"):
+            return True
+        p = p.parent
+    return False
+
+
 def _locals_as_args(f, funcs):
     """Replace kernel function `f`'s own L1 buffers by pointer arguments
     appended to it. Returns each buffer's (symbol, elements, element type,
-    bfp16 layout or None), in the order of the new arguments."""
-    from air.ir import Location
+    bfp16 layout or None), in the order of the new arguments. A buffer
+    allocated in a loop leaves a call of air.scope.<n> where it was."""
+    from air.ir import FlatSymbolRefAttr, InsertionPoint, IntegerType, Location
+    from air.ir import Operation
 
     block = f.regions[0].blocks[0]
     calls = [
@@ -266,17 +301,35 @@ def _locals_as_args(f, funcs):
         if o.operation.name == "tt.call" and _callee(o).startswith("air.local.")
     ]
     out, types = [], []
+    seen = {}
     for o in calls:
         decl = funcs[_callee(o)]
+        # (a helper inlined twice allocates twice: a buffer each, as each of
+        # its bodies would)
+        k = seen[_callee(o)] = seen.get(_callee(o), -1) + 1
+        sym = _callee(o) if k == 0 else f"{_callee(o)}_{k}"
         t = o.results[0].type
         a = block.add_argument(t, Location.unknown())
         o.results[0].replace_all_uses_with(a)
+        if _in_loop(o):
+            # Allocated in a loop: its allocation stays where it is, as
+            # mlir-air's air.api writes it (a buffer per trip, which AIR's
+            # L1 ping-pong doubles): a call of air.scope.<n> marks the place
+            # (a stub _leaf_module defines; superkernel._allocate_locals).
+            with InsertionPoint(o):
+                Operation.create(
+                    "tt.call",
+                    results=[IntegerType.get_signless(32)],
+                    operands=[],
+                    attributes={"callee": FlatSymbolRefAttr.get(_scope_symbol(sym))},
+                )
         out.append(
             (
-                _callee(o),
+                sym,
                 _attr(decl, "air.alloc_elements"),
                 str(t).split("<")[1].rstrip(">"),
                 _attr(o, BFP16_MARK) if BFP16_MARK in o.attributes else None,
+                _shape_attr(decl),
             )
         )
         o.operation.erase()
@@ -358,6 +411,50 @@ def _transfers_as_scalars(f, funcs, name):
     return out
 
 
+def _inline_helpers(module, funcs, symbol):
+    """Inline into kernel `symbol` the functions it calls that Triton inlines
+    anyway (air.inline: not noinline), recursively, so that the channel
+    transfers, herd ids and buffers of the core in them are the kernel's when
+    they become its arguments (_channels_as_args, _locals_as_args, ...)."""
+    from air.ir import InsertionPoint
+
+    def calls(f):
+        return [
+            o
+            for o in _walk(f)
+            if o.operation.name == "tt.call"
+            and _callee(o) in funcs
+            and "air.inline" in funcs[_callee(o)].attributes
+            and len(funcs[_callee(o)].regions[0].blocks)
+        ]
+
+    kernel = funcs[symbol]
+    for _ in range(64):  # (nested helpers: a few rounds)
+        todo = calls(kernel)
+        if not todo:
+            return
+        for call in todo:
+            callee = funcs[_callee(call)]
+            with InsertionPoint(callee):
+                copy = callee.operation.clone()
+            blocks = copy.regions[0].blocks
+            if len(blocks) != 1:
+                copy.erase()
+                raise ValueError(f"{_callee(call)}: a helper of more than one block")
+            body = blocks[0]
+            for a, v in zip(body.arguments, call.operands):
+                a.replace_all_uses_with(v)
+            ops = list(body.operations)
+            ret = ops[-1]
+            for o in ops[:-1]:
+                o.operation.move_before(call.operation)
+            for r, v in zip(call.results, ret.operands):
+                r.replace_all_uses_with(v)
+            call.operation.erase()
+            copy.erase()
+    raise ValueError(f"{symbol}: helpers nested too deep to inline")
+
+
 def _leaf_module(module, symbol, name):
     """The TTIR of the kernel `symbol` of `module` as a module of its own: a
     public function `name` with the functions it calls inlined (but the
@@ -372,6 +469,7 @@ def _leaf_module(module, symbol, name):
     from .compiler import NPUBackend
 
     funcs = {_attr(f, "sym_name"): f for f in module.body.operations}
+    _inline_helpers(module, funcs, symbol)
     order, todo = [], [symbol]
     while todo:
         s = todo.pop()
@@ -388,6 +486,8 @@ def _leaf_module(module, symbol, name):
                 "core's index in its herd is air.herd_id"
             )
     for s in order[1:]:
+        if "air.inline" in funcs[s].attributes:
+            continue  # (inlined into the kernel: its code is the kernel's)
         for o in _walk(funcs[s]):
             if o.operation.name == "tt.call" and _callee(o).startswith(
                 ("air.channel.", "air.herd_id.", "air.transfer.")
@@ -431,9 +531,10 @@ def _leaf_module(module, symbol, name):
     chans = _channels_as_args(funcs[symbol])
     first = len(block.arguments)
     own = _locals_as_args(funcs[symbol], funcs)
+    _check_extern_buffers(funcs[symbol], funcs, name)
     # after the core's own buffers become arguments: a transfer may be of one
     transfers = _transfers_as_scalars(funcs[symbol], funcs, name)
-    for k, (_, _, _, mark) in enumerate(own):
+    for k, (_, _, _, mark, _) in enumerate(own):
         if mark is not None:
             marks[first + k] = mark
     texts = []
@@ -455,6 +556,31 @@ def _leaf_module(module, symbol, name):
             texts.append(
                 f'tt.func public @"{s}"({params}) -> i32 attributes '
                 "{noinline = true} {\n  " + "\n  ".join(body) + "\n}"
+            )
+            continue
+        if EXTERN_LINK in funcs[s].attributes and not len(funcs[s].regions[0].blocks):
+            # A function of an object file (tl.extra.air.call): a body of its
+            # own for triton-shared, which needs one, public so that it keeps
+            # the call's arguments; superkernel._lower_externs makes it a
+            # declaration again. Its air.extern_* attributes go with it.
+            ft = FunctionType(TypeAttr(funcs[s].attributes["function_type"]).value)
+            params = ", ".join(f"%a{i}: {t}" for i, t in enumerate(ft.inputs))
+            attrs = funcs[s].attributes
+            keep = ", ".join(
+                f"{k} = {attrs[k]}"
+                for k in [getattr(a, "name", a) for a in attrs]
+                if k.startswith("air.extern")
+            )
+            # its ints folded into its result, as a transfer's: used, so no
+            # pass replaces the values a call passes them
+            ints = [i for i, t in enumerate(ft.inputs) if str(t) == "i32"]
+            body = ["%r0 = arith.constant 0 : i32"]
+            for j, i in enumerate(ints):
+                body.append(f"%r{j + 1} = arith.xori %r{j}, %a{i} : i32")
+            body.append(f"tt.return %r{len(ints)} : i32")
+            texts.append(
+                f'tt.func public @"{s}"({params}) -> i32 attributes '
+                f"{{noinline = true, {keep}}} {{\n  " + "\n  ".join(body) + "\n}"
             )
             continue
         t = funcs[s].operation.get_asm(print_generic_op_form=True)
@@ -482,6 +608,15 @@ def _leaf_module(module, symbol, name):
                 r"<\{(arg_attrs = \[[^\]]*\], )?", f"<{{arg_attrs = [{attrs}], ", t, 1
             )
         texts.append(t)
+    # the places of the buffers allocated in loops (_locals_as_args)
+    for sym, _, _, _, _ in own:
+        if re.search(
+            rf'@"?{re.escape(_scope_symbol(sym))}"?(?![\w.])', "\n".join(texts)
+        ):
+            texts.append(
+                f'tt.func public @"{_scope_symbol(sym)}"() -> i32 attributes '
+                "{noinline = true} {\n  %r0 = arith.constant 0 : i32\n  tt.return %r0 : i32\n}"
+            )
     text = "module {\n" + "\n".join(texts) + "\n}\n"
     ctx = ir.context()
     ir.load_dialects(ctx)
@@ -493,8 +628,28 @@ def _leaf_module(module, symbol, name):
         os.unlink(f.name)
     mod.context = ctx  # make_ttir's pass manager needs it, as in Triton's compile
     NPUBackend.make_ttir(mod, {}, None)
-    own = [_Local(n, t, sym) for sym, n, t, _ in own]
+    own = [_Local(n, t, sym, shape) for sym, n, t, _, shape in own]
     return str(mod), axes, chans, own, transfers
+
+
+def _check_extern_buffers(kernel, funcs, name):
+    """An air.call passes an extern each buffer whole: a buffer argument is the
+    core's L1 buffer itself (by now an argument of the kernel), not a pointer into
+    it (an offset goes to the function as an int)."""
+    from air.ir import Block
+
+    for o in _walk(kernel):
+        if o.operation.name != "tt.call":
+            continue
+        callee = _callee(o)
+        if callee not in funcs or EXTERN_LINK not in funcs[callee].attributes:
+            continue
+        for v in o.operands:
+            if "!tt.ptr" in str(v.type) and not isinstance(v.owner, Block):
+                raise ValueError(
+                    f"{name}: air.call {callee.removeprefix('air.extern.')} is passed a pointer into a buffer; an "
+                    "extern takes a core's L1 buffer whole (pass an offset as an int argument)"
+                )
 
 
 def _walk(op):
@@ -554,8 +709,11 @@ def read(ttir, air_project_path, fp_fusion=False):
             if decl is not None and (
                 _attr(decl, "air.alloc_elements")
                 or _attr(decl, "air.channel_size")
-                or _callee(o) == "air.backend"
+                or _callee(o) in ("air.backend", "air.segment")
             ):
+                continue
+            if n == "tt.call" and _callee(o).startswith("air.segment_id."):
+                env[o.results[0]] = _SEG_ID[int(_callee(o).rsplit(".", 1)[1])]
                 continue
             if n.startswith("arith."):
                 try:
@@ -585,6 +743,11 @@ def read(ttir, air_project_path, fp_fusion=False):
                 )
                 if k.startswith(prefix)
             }
+        if "air.segment" in funcs:
+            sk.seg_size = tuple(
+                int(x)
+                for x in _attr(funcs["air.segment"], "air.segment_size").split(",")
+            )
         for i, a in enumerate(body.arguments):
             if kinds[i] == "buffer":
                 elt = str(a.type).split("<")[1].rstrip(">")
@@ -617,7 +780,15 @@ def read(ttir, air_project_path, fp_fusion=False):
                     elt = str(o.results[0].type).split("<")[1].rstrip(">")
                     space = _attr(decl, "air.memory_space")
                     col = _attr(decl, "air.memtile_col")
-                    env[o.results[0]] = sk.onchip(_callee(o), n, elt, space, col)
+                    env[o.results[0]] = sk.onchip(
+                        _callee(o),
+                        n,
+                        elt,
+                        space,
+                        col,
+                        _shape_attr(decl),
+                        bool(_attr(decl, "air.per_core")),
+                    )
         if loop is None:
             lbody = body
         else:
@@ -643,10 +814,16 @@ def read(ttir, air_project_path, fp_fusion=False):
                     elt,
                     _attr(decl, "air.memory_space"),
                     _attr(decl, "air.memtile_col"),
+                    _shape_attr(decl),
+                    bool(_attr(decl, "air.per_core")),
                 )
                 continue
+            if n == "tt.call" and _callee(o).startswith("air.segment_id."):
+                env[o.results[0]] = _SEG_ID[int(_callee(o).rsplit(".", 1)[1])]
+                continue
             if n == "tt.call" and (
-                _callee(o).startswith("air.channel.") or _callee(o) == "air.backend"
+                _callee(o).startswith("air.channel.")
+                or _callee(o) in ("air.backend", "air.segment")
             ):
                 continue  # where a channel is declared, or the options given
             if n.startswith("arith."):
@@ -698,9 +875,25 @@ def read(ttir, air_project_path, fp_fusion=False):
         leaves, exported = {}, {}
         for kind, item in order:
             if kind == "segment":
-                for where in ("launch", "segment"):
-                    sg = _SegmentWriter(env, funcs, chans, exported, where).write(item)
-                    if not sg.empty:
+                # Runs of the code's top-level ops on one side (L2 code, the
+                # host's transfers), in program order: module_text places a
+                # run of host transfers by where it is (before the segment's
+                # first L2 code, among it, or after its last herd).
+                probe = _SegmentWriter(env, funcs, chans, exported)
+                sides = [probe.side(o) for o in item]
+                runs, cur = [], None
+                for o, sd in zip(item, sides):
+                    if sd is None:
+                        continue
+                    if cur is None or cur[0] != sd:
+                        cur = (sd, [])
+                        runs.append(cur)
+                    cur[1].append(o)
+                for where, run in runs:
+                    sg = _SegmentWriter(env, funcs, chans, exported, where).write(
+                        item, keep={id(o) for o in run}
+                    )
+                    if not sg.empty or where == "launch":
                         sk.segment(sg)
                 continue
             (call, f), p, at = parts[item], settings[item], corners[item]
@@ -732,7 +925,17 @@ def read(ttir, air_project_path, fp_fusion=False):
                         v = v.lowered()
                     if not isinstance(
                         v,
-                        (Tensor, _Channel, _Local, _Scalar, _TileId, _Wave, int, float),
+                        (
+                            Tensor,
+                            _Channel,
+                            _Local,
+                            _Scalar,
+                            _SegId,
+                            _TileId,
+                            _Wave,
+                            int,
+                            float,
+                        ),
                     ):
                         raise ValueError(f"{p['name']}: {kname} takes {v!r}")
                     vals.append(v)
@@ -748,6 +951,20 @@ def read(ttir, air_project_path, fp_fusion=False):
                     rounding_mode=p["rounding_mode"],
                 )
         return sk, kinds
+
+
+# integer ops segment code computes indices with as air.api does (affine.apply)
+_AFFINE = ("arith.addi", "arith.subi", "arith.muli", "arith.divsi", "arith.remsi")
+
+
+def _int_constant(op):
+    """The int value of arith.constant `op`, or None."""
+    from air.ir import IntegerAttr
+
+    try:
+        return IntegerAttr(op.attributes["value"]).value
+    except (ValueError, TypeError):
+        return None
 
 
 _PREDICATES = ["eq", "ne", "slt", "sle", "sgt", "sge", "ult", "ule", "ugt", "uge"]
@@ -787,6 +1004,9 @@ class _SegmentWriter:
         self.names, self.types = {}, {}
         self.args, self.binds, self.lines = [], [], []
         self.exports = []  # (name, local name, type)
+        self.keep = None
+        self.idx = {}  # TTIR value -> its index-typed name (index)
+        self.ivx = {}  # a loop's i32 induction variable -> the loop's index
         self.writes = []  # the tensors its gets fill
         self.n = 0
 
@@ -816,12 +1036,12 @@ class _SegmentWriter:
             if isinstance(bind, _PerWave):
                 bind = bind.lowered()
             if isinstance(bind, Tensor) and bind.onchip:
-                typ = f"memref<{bind.n}x{bind.dtype}, {bind.space} : i32>"
+                typ = f"memref<{bind.dims}x{bind.dtype}, {bind.space} : i32>"
                 self.types[name] = typ
             elif isinstance(bind, Tensor) and self.where == "launch":
                 typ = f"memref<*x{bind.dtype}>"
                 self.types[name] = typ
-            elif isinstance(bind, (bool, int, _Wave, _Scalar)):
+            elif isinstance(bind, (bool, int, _Wave, _Scalar, _SegId)):
                 typ = str(v.type)
             else:
                 raise ValueError(f"segment code uses {bind!r}, from outside it")
@@ -843,15 +1063,94 @@ class _SegmentWriter:
         return False
 
     def index(self, v):
-        """An index-typed name for TTIR int value `v`."""
-        a = self.ref(v)
-        if str(v.type) == "index":
-            return a
-        r = self.fresh()
-        self.lines.append(f"{r} = arith.index_cast {a} : {v.type} to index")
+        """An index-typed name for TTIR int value `v`, as mlir-air's air.api
+        computes one: a loop's own index, a constant, and sums, differences,
+        products by a constant and floor divisions or remainders by a positive
+        constant as affine.apply of the operands' index values (the sizes and
+        offsets a design computes are not negative). Anything else is cast."""
+        from air.ir import OpResult
+
+        if v in self.idx:
+            return self.idx[v]
+        r = None
+        if v in self.ivx:
+            r = self.ivx[v]
+        elif isinstance(self.env.get(v), int) and not isinstance(self.env.get(v), bool):
+            r = self.fresh()
+            self.lines.append(f"{r} = arith.constant {self.env[v]} : index")
+        elif isinstance(v, OpResult) and v.owner.name == "arith.constant":
+            c = _int_constant(v.owner)
+            if c is not None:
+                r = self.fresh()
+                self.lines.append(f"{r} = arith.constant {c} : index")
+        elif isinstance(v, OpResult) and v.owner.name in _CASTS:
+            r = self.index(v.owner.operands[0])
+        elif isinstance(v, OpResult) and v.owner.name in _AFFINE:
+            r = self._affine(v.owner)
+        if r is None:
+            a = self.ref(v)
+            if str(v.type) == "index":
+                r = a
+            else:
+                r = self.fresh()
+                self.lines.append(f"{r} = arith.index_cast {a} : {v.type} to index")
+        self.idx[v] = r
         return r
 
-    def write(self, ops):
+    def _const_of(self, v):
+        """TTIR int value `v` as a Python int, if it is a constant."""
+        from air.ir import OpResult
+
+        b = self.env.get(v)
+        if isinstance(b, int) and not isinstance(b, bool):
+            return b
+        if isinstance(v, OpResult) and v.owner.name == "arith.constant":
+            return _int_constant(v.owner)
+        if isinstance(v, OpResult) and v.owner.name in _CASTS:
+            return self._const_of(v.owner.operands[0])
+        return None
+
+    def _affine(self, op):
+        """Index arithmetic op `op` (of _AFFINE) as an affine.apply, or None
+        if it is not affine (a product of two run-time values, a division by
+        a run-time or non-positive value)."""
+        n = op.name
+        a, b = op.operands
+        ca, cb = self._const_of(a), self._const_of(b)
+        if n == "arith.muli" and ca is None and cb is None:
+            return None
+        if n in ("arith.divsi", "arith.remsi") and (cb is None or cb <= 0):
+            return None
+        syms, names = [], []
+
+        def term(v, c):
+            if c is not None:
+                return str(c)
+            names.append(self.index(v))
+            syms.append(f"s{len(syms)}")
+            return syms[-1]
+
+        x, y = term(a, ca), term(b, cb)
+        expr = {
+            "arith.addi": f"{x} + {y}",
+            "arith.subi": f"{x} - {y}",
+            "arith.muli": f"{x} * {y}",
+            "arith.divsi": f"{x} floordiv {y}",
+            "arith.remsi": f"{x} mod {y}",
+        }[n]
+        if not names:
+            return None
+        r = self.fresh()
+        self.lines.append(
+            f"{r} = affine.apply affine_map<()[{', '.join(syms)}] -> ({expr})>()"
+            f"[{', '.join(names)}]"
+        )
+        return r
+
+    def write(self, ops, keep=None):
+        """The segment code of top-level ops `ops` on this side; with `keep`
+        (ids of ops), only those (and the ones of neither side)."""
+        self.keep = keep
         self.block(ops, top=True)
         rets = [loc for _, loc, _ in self.exports]
         types = [t for _, _, t in self.exports]
@@ -898,6 +1197,13 @@ class _SegmentWriter:
             n = o.operation.name
             if top and self.side(o) not in (None, self.where):
                 continue
+            if (
+                top
+                and self.keep is not None
+                and self.side(o) is not None
+                and id(o) not in self.keep
+            ):
+                continue
             if n in ("scf.yield", "tt.return"):
                 if n == "scf.yield" and len(o.operands):
                     raise ValueError("segment code: loops and branches yield nothing")
@@ -907,7 +1213,8 @@ class _SegmentWriter:
                 elt = str(o.results[0].type).split("<")[1].rstrip(">")
                 space = _attr(decl, "air.memory_space")
                 n_ = _attr(decl, "air.alloc_elements")
-                typ = f"memref<{n_}x{elt}, {space} : i32>"
+                dims = "x".join(map(str, _shape_attr(decl) or (n_,)))
+                typ = f"memref<{dims}x{elt}, {space} : i32>"
                 r = self.fresh()
                 col = _attr(decl, "air.memtile_col")
                 at = "" if col is None else f" {{air.memtile_col = {col} : i32}}"
@@ -933,17 +1240,23 @@ class _SegmentWriter:
                     f"{iv} = arith.index_cast {ivx} : index to {body.arguments[0].type}"
                 )
                 self.names[body.arguments[0]] = iv
+                self.ivx[body.arguments[0]] = ivx
+                saved = dict(self.idx)  # (index values made inside stay there)
                 self.block(list(body.operations))
+                self.idx = saved
                 self.lines.append("}")
             elif n == "scf.if":
                 if len(o.results):
                     raise ValueError("segment code: a branch yields no values")
                 c = self.ref(o.operands[0])
                 self.lines.append(f"scf.if {c} {{")
+                saved = dict(self.idx)
                 self.block(list(o.regions[0].blocks[0].operations))
+                self.idx = dict(saved)
                 if len(o.regions[1].blocks):
                     self.lines.append("} else {")
                     self.block(list(o.regions[1].blocks[0].operations))
+                    self.idx = saved
                 self.lines.append("}")
             elif n == "arith.constant":
                 r = self.fresh()
@@ -1005,7 +1318,8 @@ class _SegmentWriter:
                 f"channel {ch}: a transfer of a buffer the segment has not"
             )
         for v in idx:
-            if not self.constant(v):
+            # (a segment instance's index is a constant of each instance)
+            if not self.constant(v) and not isinstance(self.env.get(v), _SegId):
                 raise ValueError(
                     f"channel {ch}: the segment's transfers take constant indices, "
                     "the routes of the memtiles being fixed (unroll the loop with "
