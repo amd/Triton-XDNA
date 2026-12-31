@@ -267,18 +267,6 @@ def rms_core(pos, PW: tl.constexpr):
 
 
 @triton.jit
-def layers(PW: tl.constexpr, k):
-    """The layer loop's trip count of a core that shares L1 buffers with the
-    router (whose loop's count is known only at run time): PW, but for
-    PW = 1 PW at run time (k >= 0). A constant loop of one trip is folded
-    away, and the shared buffers' locks with it, which hangs the cores."""
-    if PW == 1:
-        return tl.where(k >= 0, 1, 0)
-    else:
-        return PW
-
-
-@triton.jit
 def glu_core(scores, turn_go, pos, PW: tl.constexpr):
     """The shared expert's GLU, to the assemble memtile; each turn's 4
     experts' GLU, to the assemble memtile (the array's down x); then their
@@ -295,7 +283,7 @@ def glu_core(scores, turn_go, pos, PW: tl.constexpr):
     sc = air.alloc([16], tl.float32, memory_space=air.L1)
     one = ones((pos >= 0).to(tl.int32), 32)
     r = tl.arange(0, 32)
-    for _lyr in range(layers(PW, pos)):
+    for _lyr in range(PW):
         for j in range(RG_SGU_):
             air.ChannelGet("OutY", u, indices=[0, GLU_], sizes=[ROUND_])
             glu_shared_round(hsl, u, j)
@@ -344,7 +332,7 @@ def logits_core(sel, wave, PW: tl.constexpr):
     loc = air.alloc([32], tl.float32, memory_space=air.L1)
     ts = air.alloc([32], tl.float32, memory_space=air.L1)
     r = tl.arange(0, 16)
-    for lyr in range(layers(PW, wave)):
+    for lyr in range(PW):
         air.ChannelGet("ToAB", x, sizes=[D_])
         air.ChannelGet("ToAB", bias, sizes=[BLOCK_ // 2])
         for c in range((N_LG_ - 128) // 16):
