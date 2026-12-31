@@ -366,8 +366,9 @@ EXAMPLES = [
             "calling mlir-air's generated microkernels (air.extern) -- with "
             "the host steps on triton-cpu; the decode on the iGPU, from the "
             "KV cache the prefill writes in pages the host and the iGPU "
-            "share. Run through the shared Q4NX harness and gated on a "
-            "PyTorch reference's greedy continuation."
+            "share. The prefill can run on the iGPU instead (bf16 GEMMs on "
+            "the Q4_K weights, flash attention). Run through the shared Q4NX "
+            "harness and gated on a PyTorch reference's greedy continuation."
         ),
     },
     {

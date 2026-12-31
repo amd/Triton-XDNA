@@ -20,6 +20,8 @@ EXPECT_FIRST = 13796  # " Paris"
 BOS = None
 #: The PyTorch reference's 10-token greedy continuation (`muse_superkernel/reference.py`).
 EXPECT_IDS = [13796, 26, 589, 7963, 323, 11698, 373, 13796, 26, 589]
+#: The same after the iGPU prefill and with the iGPU decode (`--prefill-engine igpu --decode gpu`).
+EXPECT_IDS_IGPU = EXPECT_IDS
 
 MODEL_DEFAULT = os.environ.get(
     "Q4NX_MODEL_SOURCE", "FastFlowLM/Muse-Glimmer-1.5-30B-NPU2"

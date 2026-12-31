@@ -619,6 +619,29 @@ def _codec_m(G, dev):
     got = G.gemv_q4nx(gu, down, glu_in=True, act="silu")
     ok &= check(f"silu -> down K={inter} fused", got, ref, tol=1e-4)
 
+    # The GEMM (a prefill's rows) against the bf16 product on the blocks'
+    # values. Past 1024 rows the programs go a group of row blocks at a time
+    # (1100: a part group; 2100: three); 19968 takes the long-K tiles.
+    for K, N in ((6656, 256), (4096, 128), (19968, 128)):
+        b = _random_q4k_blocks(gen, N, K)
+        wf = _q4k_values(b, N, K).T.to(torch.bfloat16).float().to(dev)
+        w = G.q4k_to_codec_m(b, N, K).to(dev)
+        for M in (1, 37, 267, 1100, 2100):
+            x = torch.randn(M, K, device=dev)
+            ref = x.to(torch.bfloat16).float() @ wf
+            ok &= check(f"gemm K={K} N={N} M={M}", G.gemm_w4a8(x, w), ref, 1e-4)
+    inter = 256
+    b = _random_q4k_blocks(gen, 2 * inter, 6656)
+    w = G.q4k_to_codec_m(b, 2 * inter, 6656).to(dev)
+    # 1100 takes a 128 + 32 tail block; 1024 and 2100 (three row groups) the
+    # long-prompt GLU tile
+    for M in (37, 1024, 1100, 2100):
+        x = torch.randn(M, 6656, device=dev)
+        gu = G.gemm_w4a8(x, w)
+        want = torch.nn.functional.silu(gu[:, :inter]) * gu[:, inter:]
+        got = G.gemm_w4a8_glu_q8(x, w, act="silu")
+        ok &= check(f"silu glu inter={inter} M={M}", got, want, 1e-2)
+
     x, r = torch.randn(1, 6656, device=dev), torch.randn(1, 6656, device=dev)
     w1, w2 = torch.rand(6656, device=dev), torch.rand(6656, device=dev)
     y, nxt = G.rmsnorm_residual(x, w1, 1e-8, r, next_norm=w2, next_eps=1e-5)
@@ -754,6 +777,17 @@ def _dense_attn_prefill(G, dev):
             want = G.attn_prefill(q, k, v, nq, nkv, dh)
             got = G.attn_prefill_fa(q.half(), k.half(), v.half(), nq, dh, n_kv=nkv)
             ok &= check(f"{name} N={N}", got, want, 1e-2)
+    # Muse Glimmer's heads (32 q, 2 kv, width 128) over several query blocks,
+    # causal and with a window shorter than the prompt.
+    for N, win in ((600, None), (600, 160)):
+        q = torch.randn(N, 32 * 128, generator=g).to(dev)
+        k = torch.randn(N, 2 * 128, generator=g).to(dev)
+        v = torch.randn(N, 2 * 128, generator=g).to(dev)
+        want = G.attn_prefill(q, k, v, 32, 2, 128, window=win)
+        got = G.attn_prefill_fa(
+            q.half(), k.half(), v.half(), 32, 128, window=win, n_kv=2
+        )
+        ok &= check(f"muse-glimmer N={N} window={win}", got, want, 1e-2)
     return ok
 
 

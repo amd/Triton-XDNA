@@ -807,7 +807,7 @@ def gemm_w4a8(x, w):
     GEMM on the dequantized weights. `x` may also be an already quantized
     `(xq, dx, xs)`, which is what `gemm_w4a8_glu_q8` returns.
     """
-    if w.codec == "r":
+    if w.codec in ("r", "m"):
         return _gemm_q4r(x, w)
     xq, dx, xs = x if isinstance(x, tuple) else quant_q8(x)
     if xq.shape[1] != w.K:
@@ -840,9 +840,9 @@ def gemm_w4a8_glu_q8(x, w, act="gelu_tanh"):
     `Q4NXWeight` `[2 * inter, K]`, as `(xq, dx, xs)` ready for the down GEMM.
     The f32 gate|up is never written to memory. `act` is a key of `_ACT`.
 
-    For Codec R the result is `act(gate) * up` itself, bf16 `[M,
+    For Codec R (and M) the result is `act(gate) * up` itself, bf16 `[M,
     inter]`: its GEMM takes bf16, so there is no q8 input to produce."""
-    if w.codec == "r":
+    if w.codec in ("r", "m"):
         return _gemm_q4r(x, w, glu=True, act=act)
     xq, dx, xs = quant_q8(x)
     if xq.shape[1] != w.K:
@@ -972,8 +972,9 @@ def _gemv_q4r(x, w, glu_in, act):
 
 
 @triton.jit
-def _q4r_tile(W, n, k0, NBJ, BK: tl.constexpr):
-    """Rows `n` x columns `[k0, k0 + BK)` of a Codec R weight, as bf16.
+def _q4r_tile(W, n, k0, NBJ, BK: tl.constexpr, CODEC_M: tl.constexpr = False):
+    """Rows `n` x columns `[k0, k0 + BK)` of a Codec R (or, with `CODEC_M`,
+    Codec M) weight, as bf16.
 
     Each byte is loaded twice, once per column it holds, and shifted by the
     column's parity: joining the low and high nibbles instead moves codes
@@ -981,6 +982,15 @@ def _q4r_tile(W, n, k0, NBJ, BK: tl.constexpr):
     """
     kk = (k0 % 256) + tl.arange(0, BK)[None, :]
     rr = (n % 32)[:, None]
+    if CODEC_M:
+        base = W + ((n // 32)[:, None] * NBJ + k0 // 256).to(tl.int64) * 4736
+        b = tl.load(base + 640 + rr * 128 + kk // 2)
+        q = ((b >> ((kk % 2) * 4)) & 0xF).to(tl.float32)
+        dp = base.to(tl.pointer_type(tl.bfloat16)) + rr
+        g = rr * 8 + kk // 32
+        s = tl.load(dp).to(tl.float32) * tl.load(base + 128 + g).to(tl.float32)
+        m = tl.load(dp + 32).to(tl.float32) * tl.load(base + 384 + g).to(tl.float32)
+        return (q * s + m).to(tl.bfloat16)
     base = W + ((n // 32)[:, None] * NBJ + k0 // 256).to(tl.int64) * 5120
     b = tl.load(base + 1024 + rr * 128 + kk // 2)
     q = ((b >> ((kk % 2) * 4)) & 0xF).to(tl.float32)
@@ -1005,6 +1015,8 @@ def _gemm_q4r_kernel(
     BK: tl.constexpr,
     GLU: tl.constexpr,
     BT: tl.constexpr = 0,
+    CODEC_M: tl.constexpr = False,
+    GM: tl.constexpr = 8,
 ):
     """bf16 `X [M, K] @ W^T` with each weight tile decoded to bf16 once per
     `BM + BT` rows and multiplied by bf16 `tl.dot`, f32 accumulation.
@@ -1017,8 +1029,16 @@ def _gemm_q4r_kernel(
     Under `GLU` the weight is a stacked gate|up `[2 * N, K]`: a program takes
     the same `BN` columns of both halves and writes `act(gate) * up`, bf16.
     """
-    pid_m = tl.program_id(0)
-    pid_n = tl.program_id(1)
+    # Programs take GM row blocks of a column tile before the next column
+    # tile: a long prompt's rows go through the cache a chunk at a time, not
+    # all of them past every column tile.
+    pid = tl.program_id(0)
+    n_m = tl.cdiv(M, BM + BT)
+    group = GM * (N // BN)
+    first = pid // group * GM
+    rows = tl.minimum(n_m - first, GM)
+    pid_m = first + pid % group % rows
+    pid_n = pid % group // rows
     m0 = pid_m * (BM + BT)
     offs_m = m0 + tl.arange(0, BM)
     mask_m = offs_m < M
@@ -1038,10 +1058,10 @@ def _gemm_q4r_kernel(
         x = tl.load(
             X + offs_m[:, None] * K + k0 + xk[None, :], mask=mask_m[:, None], other=0.0
         )
-        w = tl.trans(_q4r_tile(W, n, k0, NBJ, BK))
+        w = tl.trans(_q4r_tile(W, n, k0, NBJ, BK, CODEC_M))
         acc = tl.dot(x, w, acc)
         if GLU:
-            up = tl.trans(_q4r_tile(W, N + n, k0, NBJ, BK))
+            up = tl.trans(_q4r_tile(W, N + n, k0, NBJ, BK, CODEC_M))
             acc_u = tl.dot(x, up, acc_u)
         if BT:
             xt = tl.load(
@@ -1071,7 +1091,7 @@ def _gemm_q4r_kernel(
         )
 
 
-def _gemm_q4r_tiles(M, N, glu):
+def _gemm_q4r_tiles(M, N, K, glu):
     """`(BM, BT, BN, BK, num_warps)` for `_gemm_q4r_kernel`."""
     # A tail block where it means decoding each weight tile fewer times: on
     # gfx1152 a prefill's GEMMs at M = 267 took 385 ms as 3 x 128 rows and
@@ -1093,6 +1113,12 @@ def _gemm_q4r_tiles(M, N, glu):
     if fits:
         BM, BT = min(fits, key=lambda b: triton.cdiv(M, sum(b)) * sum(b))
         return BM, BT, 64 if N % 64 == 0 and not glu else 32, 32, 4
+    # Swept on gfx1151 at M = 1024 and 2048 (Muse Glimmer's shapes): the GLU
+    # as 256 x 32, and a long K with a K step of 64 and 8 warps.
+    if M >= 1024 and glu:
+        return 256, 0, 32, 64, 8
+    if M >= 1024 and K >= 16384 and N % 128 == 0:
+        return 128, 0, 128, 64, 8
     # Swept on gfx1152 at M = 276. A wide BM decodes each weight tile for more
     # rows; the GLU's two accumulators want twice the warps.
     BM = min(128, max(16, _pow2(M)))
@@ -1108,13 +1134,14 @@ def _gemm_q4r(x, w, glu=False, act="gelu_tanh", tiles=None):
         raise ValueError(f"activation is {tuple(x.shape)}, weight K is {w.K}")
     M = x.shape[0]
     N = w.N // 2 if glu else w.N
-    BM, BT, BN, BK, warps = tiles or _gemm_q4r_tiles(M, N, glu)
+    BM, BT, BN, BK, warps = tiles or _gemm_q4r_tiles(M, N, w.K, glu)
     out = torch.empty(
         (M, N), dtype=torch.bfloat16 if glu else torch.float32, device=x.device
     )
-    _gemm_q4r_kernel[(triton.cdiv(M, BM + BT), N // BN)](
+    _gemm_q4r_kernel[(triton.cdiv(M, BM + BT) * (N // BN),)](
         x, w.data, out, M, N, w.K // Q4NX_COLS, *_ACT[act],
-        BM=BM, BN=BN, BK=BK, GLU=glu, BT=BT, num_warps=warps, num_stages=1,
+        BM=BM, BN=BN, BK=BK, GLU=glu, BT=BT, CODEC_M=w.codec == "m",
+        GM=max(1, 1024 // (BM + BT)), num_warps=warps, num_stages=1,
     )  # fmt: skip
     return out
 
@@ -2361,9 +2388,9 @@ def _attn_prefill_fa_kernel(
     )
 
 
-#: (query rows, head-dim slice) per program, by head width, with 32-key
-#: blocks and 4 warps. Tuned on gfx1103.
-_FA_TILE = {64: (128, 64), 256: (32, 64), 512: (32, 32)}
+#: (query rows, head-dim slice, warps) per program, by head width, with
+#: 32-key blocks. Tuned on gfx1103; head width 128 on gfx1151.
+_FA_TILE = {64: (128, 64, 4), 128: (128, 128, 8), 256: (32, 64, 4), 512: (32, 32, 4)}
 
 
 def attn_prefill_fa(
@@ -2389,7 +2416,7 @@ def attn_prefill_fa(
     scale = dh**-0.5 if scale is None else scale
     q, k, v = (x.to(torch.float16).contiguous() for x in (q, k, v))
     out = torch.empty((N, n_q * dh), dtype=out_dtype, device=q.device)
-    BM, DC = _FA_TILE.get(dh, (32, 32))
+    BM, DC, warps = _FA_TILE.get(dh, (32, 32, 4))
     _attn_prefill_fa_kernel[(triton.cdiv(N, BM), n_q)](
         q,
         k,
@@ -2406,7 +2433,7 @@ def attn_prefill_fa(
         DC=DC,
         CAUSAL=causal,
         HAS_WINDOW=window is not None,
-        num_warps=4,
+        num_warps=warps,
         num_stages=1,
     )
     return out

@@ -777,6 +777,8 @@ MUSE_GLIMMER15_30B = ModelSpec(
     tokenizer_fallback="FastFlowLM/Muse-Glimmer-1.5-30B-NPU2",
     driver_api="superkernel",
     superkernel_decoder="muse_superkernel.decoder:SuperkernelDecoder",
+    # --prefill-engine igpu --decode gpu: muse_prefill.MuseIgpuPrefill
+    supports_igpu=True,
 )
 
 SPECS = {

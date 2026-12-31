@@ -39,14 +39,23 @@ make run        # one prompt, N_TOKENS of output (prefill on the NPU, decode on 
 make prefill    # the prefill alone, gated on the first token
 make bench      # prefill timing at 1024, 2048 and 4096 tokens
 make test       # host steps (no NPU) and the decode's cache and attention (iGPU) vs PyTorch; no weights
+make run ENGINE=igpu DECODE=gpu   # the prefill on the iGPU as well
+make bench-igpu # the iGPU prefill's timing at 1024, 2048 and 4096 tokens
 ```
+
+The iGPU prefill (`muse_superkernel/igpu_prefill.py`, the harness's `--prefill-engine igpu`) runs the prompt
+through the decode's Codec M weights: `gpu_kernels`' bf16 GEMM decoding each Q4_K tile as it goes, its flash
+attention, and the decode's head-norm / RoPE / cache-append launch over all the prompt's rows. It writes the same
+cache the decode reads.
 
 How it is checked (`scripts/run_llm_gates.py`, nightly):
 
 - `make run`'s 10-token greedy continuation of the canonical prompt against the PyTorch reference's
   (`config.EXPECT_IDS`; `reference.py` is the model in float32 on the dequantized weights).
 - A 300-token prompt's prefill against the reference: the last position's logits, their cosine and the next
-  token (`python -m muse_superkernel.prefill check --prompt-len 300`).
+  token (`python -m muse_superkernel.prefill check --prompt-len 300`), and the same for the iGPU prefill
+  (`muse_superkernel.igpu_prefill`).
+- `make run ENGINE=igpu DECODE=gpu`'s continuation against `config.EXPECT_IDS_IGPU`.
 - `make test`'s host steps and decode pieces against PyTorch.
 - The devices follow mlir-air's designs at the commit `utils/mlir-air-hash.txt` pins; building both and comparing
   the device configuration, runtime sequence and core disassembly is how a change to either is checked against
