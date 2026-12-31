@@ -2767,10 +2767,26 @@ def _may_alias(a, b, noalias_args):
     return not noalias_args
 
 
+def _is_token_op(op):
+    """Whether op takes from or gives back to a counting token: the call
+    standing for it in a kernel (`air.token_op.*`) or the AIR op."""
+    from air.ir import FlatSymbolRefAttr
+
+    if op.name in ("air.token.acquire", "air.token.release"):
+        return True
+    return op.name == "func.call" and FlatSymbolRefAttr(
+        op.attributes["callee"]
+    ).value.startswith("air.token_op.")
+
+
 def _touches(op, buf, noalias_args):
     """How op (a top-level op of a block) uses buffer `buf`: None, "read",
     "write" (an elementwise loop's), or "other" (any other op whose operands,
-    or whose nested ops' operands, may alias it)."""
+    or whose nested ops' operands, may alias it). A take from or give back
+    to a counting token is "other" for every buffer: no access moves across
+    it."""
+    if any(_is_token_op(o) for o in [op] + list(_walk_ops(op))):
+        return "other"
     info = _ew_loop(op)
     if info is not None:
         if any(_may_alias(b, buf, noalias_args) for _, b in info["writes"]):
