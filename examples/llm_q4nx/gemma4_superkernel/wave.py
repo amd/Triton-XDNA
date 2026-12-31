@@ -201,8 +201,10 @@ def rms_core(shr, arm, EPS: tl.constexpr):
         air.ChannelGet("outY", o, indices=[0, 1], sizes=[D_])
         rms_norm(t, o, w2 + D_, sq, D_, EPS)
         residual(x, h, t, D_)
-        # to plegate, in one copy loop of the shape it reads it in
+        # to plegate, handed over with shr's (empty, full) counting tokens
+        air.TokenAcquire("shr_empty")
         copy_n(shr, x, D_)
+        air.TokenRelease("shr_full")
     # an LM wave: the final norm (the hi half of w), x for its rounds, and the
     # rounds' logits on to the host, D at a time (KB rounds) as air-FLM. The
     # host's gets are not in branches (their waits would be lost), so a
@@ -412,11 +414,12 @@ def pleproj_core(shp, arm):
         rms_norm(proj, proj, nw, sq, 256, 1e-6)
         add_bf(proj, emb, 256)
         scale_bf(proj, 0.7071067811865476, 256)
-        # one copy loop of the same shape as the reader's: AIR locks the shared
-        # buffer around each access
+        # to plegate, handed over with shp's (empty, full) counting tokens
         copy_n(pk, proj, 256)
         copy_n(pk + 256, pf, D_ + 32)
+        air.TokenAcquire("shp_empty")
         copy_n(shp, pk, PK_)
+        air.TokenRelease("shp_full")
 
 
 @triton.jit
@@ -437,7 +440,9 @@ def plegate_core(shr, shp, arm):
     sq = air.alloc([64], tl.float32, memory_space=air.L1)
     dec = (arm != 0).to(tl.int32)
     for _ in range(dec):
+        air.TokenAcquire("shr_full")
         copy_n(P, shr, D_)
+        air.TokenRelease("shr_empty")
         for i in range(4):
             zero32(acca)
             zero32(accb)
@@ -452,7 +457,9 @@ def plegate_core(shr, shp, arm):
                 mvm_half(accb, wg1, P + j * 256 + 128)
             flush32(gate + i * 32, acca)
             flush32(gate + (i + 4) * 32, accb)
+        air.TokenAcquire("shp_full")
         copy_n(P + D_, shp, PK_)
+        air.TokenRelease("shp_empty")
         gelu_inplace(gate, 256)
         mul_bf(P + D_, gate, 256)
         for i in range(D_ // 64):
@@ -639,6 +646,12 @@ def wave(
     air.Channel("layerOut")
     shr = air.alloc([D_], tl.bfloat16, memory_space=air.L1)
     shp = air.alloc([PK_], tl.bfloat16, memory_space=air.L1)
+    # rms writes shr and pleproj shp, plegate reads both: each handed over
+    # with an (empty, full) pair of counting tokens
+    air.CountingToken("shr_empty", shr, init=1)
+    air.CountingToken("shr_full", shr)
+    air.CountingToken("shp_empty", shp, init=1)
+    air.CountingToken("shp_full", shp)
     # host
     # NDEC decoder layers, then LM-head waves (arm 0) of a vocab chunk each
     for wave in range(NW):

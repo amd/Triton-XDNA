@@ -25,7 +25,10 @@ turn on the same cores.
 Herds exchange data through L2 buffers from `alloc` (a buffer read in a wave
 must be written by some herd in that wave, which the cores wait for) and
 through channels (`Channel`, `ChannelPut`, `ChannelGet`, as AIR's). DDR
-buffers, the pointer arguments, are updated in place.
+buffers, the pointer arguments, are updated in place. Neighbouring herds
+may also share an L1 buffer from `alloc`; its kernels hand it over with
+counting tokens (`CountingToken`, `TokenAcquire`, `TokenRelease`, AIR's
+`air.token`).
 
 A herd's `size` is its core count, an int or (columns, rows). A kernel that
 reads `herd_id` runs one program a core, `herd_id(0)` and `herd_id(1)` the
@@ -58,11 +61,14 @@ __all__ = [
     "Channel",
     "ChannelGet",
     "ChannelPut",
+    "CountingToken",
     "L1",
     "L2",
     "alloc",
     "herd",
     "table",
+    "TokenAcquire",
+    "TokenRelease",
 ]
 
 #: AIR's memory spaces
@@ -813,3 +819,85 @@ def ChannelGet(
     dtype = core._unwrap_if_constexpr(dtype)
     addr = _fifo(chan_name, n[0], dtype, indices, _semantic, _generator)
     return core.load(addr, volatile=True, _semantic=_semantic)
+
+
+# each module's tokens' initial counts, by name (see CountingToken)
+_TOKEN_INITS = {}
+
+
+@core.builtin
+def CountingToken(sym_name, buf, init=0, _semantic=None, _generator=None):
+    """Declare the counting token `sym_name` on `buf`, an L1 buffer of the
+    superkernel's from `alloc`, as AIR's `air.token.alloc`: a count, `init`
+    at the start, that kernels take from (`TokenAcquire`, which waits while
+    the count is short) and give back to (`TokenRelease`). Two herds that
+    share the buffer hand it over with a pair: the writer takes "empty"
+    (init 1) and gives "full" (init 0) around its write, the reader takes
+    "full" and gives "empty" around its read. Declared in the superkernel,
+    once, after its buffer's alloc; its kernels use it by name."""
+    name = core._unwrap_if_constexpr(sym_name)
+    init = core._unwrap_if_constexpr(init)
+    if _in_herd():
+        raise ValueError(f"token {name}: declared in the superkernel, not a kernel")
+    if not isinstance(init, int) or init < 0:
+        raise ValueError(f"token {name}: its initial count is an int >= 0, not {init}")
+    if buf.handle.id() not in _onchip(_generator):
+        raise ValueError(f"token {name}: on a buffer from alloc")
+    b = _semantic.builder
+    module = _generator.module
+    symbol = f"air.token.{name}"
+    # Triton traces a loop's body twice, so a token declared in the loop over
+    # the waves comes here twice; a second declaration of a name in the
+    # superkernel is caught when the backend reads it (superkernel_jit.read).
+    if not module.has_function(symbol):
+        decl = ir.builder(_generator.context).get_or_insert_function(
+            module, symbol, b.get_function_ty([buf.type.to_ir(b)], []), "private", None
+        )
+        module.push_back(decl)
+        decl.set_attr("air.token_init", b.get_int32_attr(init))
+    elif _TOKEN_INITS.get((id(module), name)) != init:
+        raise ValueError(f"token {name} is declared with two initial counts")
+    _TOKEN_INITS[(id(module), name)] = init
+    # The call binds the token to the buffer, and keeps the declaration.
+    b.call(module.get_function(symbol), [buf.handle])
+
+
+def _token_op(kind, sym_name, amount, _semantic, _generator):
+    """A kernel's take from or give back to the token `sym_name`, recorded
+    as a call of a function declared for it, whose attributes hold the
+    token, the kind and the amount."""
+    name = core._unwrap_if_constexpr(sym_name)
+    amount = core._unwrap_if_constexpr(amount)
+    if not _in_herd():
+        raise ValueError(f"{kind} {name}: only in a herd's kernel")
+    if not isinstance(amount, int) or amount < 1:
+        raise ValueError(f"{kind} {name}: an amount of 1 or more, not {amount}")
+    module = _generator.module
+    if not module.has_function(f"air.token.{name}"):
+        raise ValueError(f"token {name} is not declared")
+    b = _semantic.builder
+    symbol = _fresh_symbol(module, "air.token_op.")
+    decl = ir.builder(_generator.context).get_or_insert_function(
+        module, symbol, b.get_function_ty([], []), "private", None
+    )
+    module.push_back(decl)
+    decl.set_attr("air.token_name", b.get_string_attr(name))
+    decl.set_attr("air.token_acquire", b.get_bool_attr(kind == "TokenAcquire"))
+    decl.set_attr("air.token_amount", b.get_int32_attr(amount))
+    b.call(module.get_function(symbol), [])
+
+
+@core.builtin
+def TokenAcquire(sym_name, amount=1, _semantic=None, _generator=None):
+    """Take `amount` from the counting token `sym_name`, as AIR's
+    `air.token.acquire`: waits while its count is below `amount`. In a
+    kernel; the accesses to the token's buffer that it guards follow it."""
+    _token_op("TokenAcquire", sym_name, amount, _semantic, _generator)
+
+
+@core.builtin
+def TokenRelease(sym_name, amount=1, _semantic=None, _generator=None):
+    """Give `amount` back to the counting token `sym_name`, as AIR's
+    `air.token.release`. In a kernel, after the accesses to the token's
+    buffer that it publishes."""
+    _token_op("TokenRelease", sym_name, amount, _semantic, _generator)

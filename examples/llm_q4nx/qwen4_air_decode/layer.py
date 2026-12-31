@@ -235,12 +235,13 @@ def ab_core(ab_sh, k1, NL: tl.constexpr, NG: tl.constexpr, MOE: tl.constexpr):
                 air.ChannelGet("ABW", blk, sizes=[8192])
                 gdn.ab_mvm(blk, x, ab, rb, cb)
         gdn.ab_act(ab, adt, tab, t, sl, of, ones(0 - k1, 32), sc)
-        # one access of the shared buffer a GDN layer (under an if, not a
-        # 0/1 loop: the locks then go around the access, once a GDN layer,
-        # as the conv core's)
+        # one access of the shared buffer a GDN layer, handed over to the
+        # conv core with its (empty, full) counting tokens
         r64 = tl.arange(0, 64)
         if lyr < NG:
+            air.TokenAcquire("ab_empty")
             tl.store(ab_sh + r64, tl.load(ab + r64))
+            air.TokenRelease("ab_full")
         if MOE:
             air.ChannelGet("ToAB", x, sizes=[D_])
 
@@ -271,7 +272,9 @@ def conv_core(ab_sh, k1, NL: tl.constexpr):
                 for _ in range(tl.where(rd < 8, 1, 0)):
                     gdn.l2norm(cv, sq, c, tl.where(rd < 4, 1, 0))
         r64 = tl.arange(0, 64)
+        air.TokenAcquire("ab_full")
         tl.store(ab + r64, tl.load(ab_sh + r64))
+        air.TokenRelease("ab_empty")
         for hh in range(NV_):
             gdn.pack(cv, ab, kvq, hh)
             air.ChannelPut("KVQ", kvq, indices=[0], sizes=[3 * SLOT_])
@@ -305,14 +308,25 @@ def step_first(relay_in, k1, NL: tl.constexpr):
             gdn.gdn_step(si, so, kvq, o + hh * 32, sk0, sk1, oa, 0, mone)
             air.ChannelPut("SOut", so, indices=[0], sizes=[HD_ * 32])
         _copy(og2, o, n)
+        air.TokenAcquire("relay0_full")
         _copy(og2 + n, relay_in, (R_ - 1) * n)
+        air.TokenRelease("relay0_empty")
         air.ChannelPut("OG", og2, sizes=[R_ * n])
 
 
 @triton.jit
-def step_mid(relay_in, relay_out, k1, RI: tl.constexpr, NL: tl.constexpr):
+def step_mid(
+    relay_in,
+    relay_out,
+    k1,
+    RI: tl.constexpr,
+    NL: tl.constexpr,
+    IN: tl.constexpr,
+    OUT: tl.constexpr,
+):
     """Recurrence core RI (1, 2): its heads, then its outputs and the ones
-    relayed from above on to the core below."""
+    relayed from above on to the core below. IN and OUT name the relays'
+    counting tokens (IN + "_full", ...)."""
     kvq = air.alloc([3 * SLOT_], tl.bfloat16, memory_space=air.L1)
     si = air.alloc([HD_ * 32], tl.float32, memory_space=air.L1)
     so = air.alloc([HD_ * 32], tl.float32, memory_space=air.L1)
@@ -330,8 +344,12 @@ def step_mid(relay_in, relay_out, k1, RI: tl.constexpr, NL: tl.constexpr):
             gdn.gdn_step(si, so, kvq, o + hh * 32, sk0, sk1, oa, RI, mone)
             air.ChannelPut("SOut", so, indices=[RI], sizes=[HD_ * 32])
         _copy(og2, o, n)
+        air.TokenAcquire(IN + "_full")
         _copy(og2 + n, relay_in, (R_ - RI - 1) * n)
+        air.TokenRelease(IN + "_empty")
+        air.TokenAcquire(OUT + "_empty")
         _copy(relay_out, og2, (R_ - RI) * n)
+        air.TokenRelease(OUT + "_full")
 
 
 @triton.jit
@@ -351,7 +369,9 @@ def step_last(relay_out, k1, NL: tl.constexpr):
             air.ChannelGet("SIn", si, indices=[R_ - 1], sizes=[HD_ * 32])
             gdn.gdn_step(si, so, kvq, o + hh * 32, sk0, sk1, oa, R_ - 1, mone)
             air.ChannelPut("SOut", so, indices=[R_ - 1], sizes=[HD_ * 32])
+        air.TokenAcquire("relay2_empty")
         _copy(relay_out, o, NV_ * 32)
+        air.TokenRelease("relay2_full")
 
 
 @triton.jit
@@ -448,19 +468,21 @@ def router_core(
         air.ChannelGet("OutY", u, indices=[0, ROUTER], sizes=[512])
         moe.router_logits_round(u, lg)
         moe.router_topk(lg, idx, sc, ebase + E_ * j, ex, t, keys, k1.to(tl.float32))
+        air.TokenAcquire("scores_empty")
         tl.store(scores + r, tl.load(sc + r))
+        air.TokenRelease("scores_full")
         # each turn's transfers their own ops (one put op started again in a
         # run-time loop gets its next address before its previous start has
         # gone: both turns would fetch turn 1's experts); turn 1's once the
         # GLU core has turn 0's gate/up, one read of turn_go a layer
         for tn in tl.static_range(TURNS_):
-            # turn 1 waits on turn_go: its experts' rows read it (the scores
-            # there are positive, so this adds 0), or the read, unused, is
-            # dropped before AIR gives it its locks, and turn 1's transfers
-            # race turn 0's
+            # turn 1 waits on turn_go, taking its "full" token; its experts'
+            # rows read it (the scores there are positive, so this adds 0)
             after = 0
             if tn > 0:
+                air.TokenAcquire("turn_go_full")
                 after = tl.where(tl.load(turn_go).to(tl.int32, bitcast=True) < 0, 1, 0)
+                air.TokenRelease("turn_go_empty")
             for i in tl.static_range(4):
                 e = tl.load(idx + 4 * tn + i) + after
                 for hh in tl.static_range(2):
@@ -498,7 +520,9 @@ def glu_core(scores, turn_go, k1, NL: tl.constexpr):
         air.ChannelGet("ToGlu", gsc, sizes=[16])
         moe.shared_gate_apply(gsc, hs, sg, I_, one)
         air.ChannelPut("ToAsm", hs, sizes=[I_])
+        air.TokenAcquire("scores_full")
         tl.store(sc + tl.arange(0, 16), tl.load(scores + tl.arange(0, 16)))
+        air.TokenRelease("scores_empty")
         for t in tl.static_range(TURNS_):
             for s_ in range(RG_GU_ // 2):
                 # every round lands in u: the up slice set aside first
@@ -509,7 +533,9 @@ def glu_core(scores, turn_go, k1, NL: tl.constexpr):
                 moe.glu_expert_round_sc(hx, g, u, s_, sc, t, one)
             air.ChannelPut("ToAsm", hx, sizes=[NCOL_ * I_])
             if t + 1 < TURNS_:
+                air.TokenAcquire("turn_go_empty")
                 tl.store(turn_go + tl.arange(0, 16), tl.load(sc + tl.arange(0, 16)))
+                air.TokenRelease("turn_go_full")
 
 
 @triton.jit
@@ -685,7 +711,9 @@ def issuer(CMD, OB, seen, lbase):
                                 sizes=[1, 16],
                                 strides=[16, 1],
                             )
+                            air.TokenAcquire("seen_full")
                             tl.store(cmd + r, tl.load(seen + r))
+                            air.TokenRelease("seen_empty")
     air.ChannelPut(
         "OBIn", OB, offsets=[tl.load(zero), 0], sizes=[1, DQ_], strides=[DQ_, 1]
     )
@@ -707,6 +735,8 @@ def receiver(seen, lbase):
                     for _c in range(PM_):
                         if tl.load(cmd) < lbase + 1:
                             air.ChannelGet("Poll", cmd, sizes=[16])
+                            air.TokenAcquire("seen_empty")
                             tl.store(seen + r, tl.load(cmd + r))
+                            air.TokenRelease("seen_full")
     air.ChannelGet("OBIn", o, sizes=[DQ_])
     air.ChannelPut("OG", o, sizes=[DQ_])

@@ -438,10 +438,14 @@ def router_core(WE, WD, ST, scores, turn_go, wave, PW: tl.constexpr):
                      + tl.load(rnd + b * 32 + 16 + r).to(tl.float32))  # fmt: skip
         M.router_top8(lg, key, zs, idx, sc, ts, tl.where(wave >= 0, 7, 0),
                       (wave * PW + lyr) * NE_)  # fmt: skip
+        air.TokenAcquire("scores_empty")
         tl.store(scores + r, tl.load(sc + r))
+        air.TokenRelease("scores_full")
         for t in tl.static_range(2):
             if t == 1:
+                air.TokenAcquire("turn_go_full")
                 tl.store(go + r, tl.load(turn_go + r))
+                air.TokenRelease("turn_go_empty")
             for i in tl.static_range(4):
                 e = tl.load(idx + 4 * t + i)
                 for hh in tl.static_range(2):
@@ -471,7 +475,9 @@ def glu_core(scores, turn_go, pos, PW: tl.constexpr):
         air.ChannelGet("ToGlu", gsc, sizes=[16])
         M.glu_shared(hs, g, u, gsc, ts, tl.where(pos >= 0, 7, 0))
         air.ChannelPut("ToAsm", hs, offsets=[0], sizes=[XW_])
+        air.TokenAcquire("scores_full")
         tl.store(sc + tl.arange(0, 16), tl.load(scores + tl.arange(0, 16)))
+        air.TokenRelease("scores_empty")
         for t in tl.static_range(2):
             for s_ in range(RG_GU_ // 2):
                 air.ChannelGet("OutY", u, indices=[0, GLU_], sizes=[512])
@@ -481,7 +487,9 @@ def glu_core(scores, turn_go, pos, PW: tl.constexpr):
                 M.glu_expert_round(hh, g, u, s_, sc, t)
             air.ChannelPut("ToAsm", hh, offsets=[0], sizes=[XW_])
             if t == 0:
+                air.TokenAcquire("turn_go_empty")
                 tl.store(turn_go + tl.arange(0, 16), tl.load(sc + tl.arange(0, 16)))
+                air.TokenRelease("turn_go_full")
 
 
 @triton.jit(do_not_specialize=["pos"])
@@ -661,6 +669,13 @@ def decode(WE, WD, X, HCR, C, ST, RW, KV, PLR, pos, NW: tl.constexpr, CFG: tl.co
             air.herd(T.kv_core, (pos, 1, NA_, NB_), 1, SM, name="kv1", at=(3, 5))
         scores = air.alloc([16], tl.float32, memory_space=air.L1)
         turn_go = air.alloc([16], tl.float32, memory_space=air.L1)
+        # the router writes scores and the GLU core reads them, the GLU core
+        # writes turn_go and the router reads it: each handed over with an
+        # (empty, full) pair of counting tokens
+        air.CountingToken("scores_empty", scores, init=1)
+        air.CountingToken("scores_full", scores)
+        air.CountingToken("turn_go_empty", turn_go, init=1)
+        air.CountingToken("turn_go_full", turn_go)
         air.herd(router_core, (WE, WD, ST, scores, turn_go, wave, PW_), 1, S,
                  name="router", at=(5, 4))  # fmt: skip
         air.herd(glu_core, (scores, turn_go, pos, PW_), 1, S, name="glu", at=(5, 5))

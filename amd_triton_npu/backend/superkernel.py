@@ -227,6 +227,9 @@ class Superkernel:
         self.tensors, self.calls = [], []
         self.scalars = []  # the func's int arguments after its buffers
         self.channels = []
+        # the counting tokens, by name: (the L1 tensor, the initial count),
+        # and the kernels' ops on them, by symbol (superkernel_jit._token_ops)
+        self.tokens, self.token_ops = {}, {}
         self.items = []  # ("call", _Call) and ("segment", _Segment), in order
         self.backend = None  # air.backend's options, if given
         self.seg_size = None  # air.segment's iteration space, if given
@@ -259,6 +262,13 @@ class Superkernel:
         )
         self.channels.append(c)
         return c
+
+    def token(self, name, tensor, init):
+        """A counting token `name` on the on-chip L1 tensor `tensor`, with
+        initial count `init`."""
+        if name in self.tokens:
+            raise ValueError(f"token {name} is declared twice")
+        self.tokens[name] = (tensor, init)
 
     def ddr(self, name, n, dtype):
         """A new buffer argument of the func, in DDR."""
@@ -295,13 +305,15 @@ class Superkernel:
         cores,
         transfers=None,
         rounding_mode=None,
+        token_ops=None,
     ):
         """Add a call to the wave: the kernel `name` with TTIR `ttir` (one
         public function), on `args` (per argument of that function: a Tensor,
         _Wave, _Scalar or number), on the herd `herd` with corner `at`, compiled
         with the transform script at path `schedule` into `cores` (columns,
         rows) cores; its bf16 results rounded by `rounding_mode` (an arith
-        rounding mode name), if given."""
+        rounding mode name), if given. `token_ops`: the kernel's ops on
+        counting tokens, by symbol."""
         externs = _extern_decls(ttir)
         ttshared = _ttir_to_ttsharedir(ttir)
         if self.fp_fusion:
@@ -321,7 +333,8 @@ class Superkernel:
         ttshared = _mark_helpers(ttshared, skip=set(externs))
         ttshared = _forward_copies(ttshared, own_args)
         ttshared = _neighbour_buffers_in_l1(ttshared, own_args)
-        ttshared = _mark_transfers(ttshared, transfers or {})
+        ttshared = _mark_transfers(ttshared, {**(transfers or {}), **(token_ops or {})})
+        self.token_ops.update(token_ops or {})
         with config_context(transform_tiling_script=schedule):
             m = _ttshared_to_air(ttshared, 1, 1, 1)
         _lower_externs(m, externs)
@@ -330,6 +343,7 @@ class Superkernel:
         _type_helper_args(m)
         _core_vector_code(m)
         _lower_transfers(m, transfers or {}, own_args)
+        _bare_token_calls(m, token_ops or {})
         if rounding_mode is not None:
             _round_bf16_results(m, rounding_mode)
         _write_through_buffers(m)
@@ -540,6 +554,7 @@ class Superkernel:
             with InsertionPoint(end):
                 for v in made.values():
                     memref.DeallocOp(v)
+            _lower_tokens(top, seg, self.tokens, self.token_ops, value)
             spmd = {c.herd: c.cores for c in self.calls if c.spmd}
             _bind_tile_ids(seg, tiles, spmd)
             _lower_channels(top, seg, [(c, value[id(c)]) for c in self.channels])
@@ -1567,6 +1582,103 @@ def _lower_transfers(m, transfers, args=()):
             o.operation.name == "func.func"
             and o.attributes["sym_name"].value in transfers
         ):
+            o.operation.erase()
+
+
+def _bare_token_calls(m, ops):
+    """The calls standing for a kernel's ops on counting tokens (`ops`, by
+    callee) without the grid's ints triton-shared appends to them, which
+    would otherwise keep those alive as the herd's operands."""
+    from air.dialects import func
+    from air.ir import FlatSymbolRefAttr, InsertionPoint, Location, Operation
+
+    if not ops:
+        return
+    with m.context, Location.unknown():
+        for h in _ops_named(_entry(m), "air.herd"):
+            for o in _ops_named(h, "func.call"):
+                callee = FlatSymbolRefAttr(o.attributes["callee"]).value
+                if callee not in ops or not len(o.operands):
+                    continue
+                with InsertionPoint(o):
+                    Operation.create(
+                        "func.call",
+                        operands=[],
+                        attributes={"callee": FlatSymbolRefAttr.get(callee)},
+                    )
+                o.erase()
+            _drop_unused_operands(h)
+        # each function a declaration again, taking nothing
+        for f in list(m.body.operations):
+            if (
+                f.operation.name != "func.func"
+                or f.attributes["sym_name"].value not in ops
+            ):
+                continue
+            with InsertionPoint(f):
+                d = func.FuncOp(
+                    f.attributes["sym_name"].value, ([], []), visibility="private"
+                )
+            if "link_with" in f.attributes:
+                d.attributes["link_with"] = f.attributes["link_with"]
+            f.erase()
+
+
+def _lower_tokens(top, seg, tokens, ops, value):
+    """The counting tokens (`tokens`, by name: the L1 tensor and the initial
+    count) as `air.token.alloc`s on their buffers in segment `seg`, and the
+    calls standing for the kernels' ops on them (`ops`, by callee, from
+    `superkernel_jit._token_ops`) as `air.token.acquire` / `release` in their
+    herds, on the herd's operand for the token."""
+    from air.dialects.air import TokenAcquireOp, TokenAllocOp, TokenReleaseOp
+    from air.ir import FlatSymbolRefAttr, InsertionPoint, StringAttr, Type
+
+    if not tokens:
+        return
+    tok_ty = Type.parse("!air.token")
+    made = {}
+    for name, (t, init) in tokens.items():
+        buf = value[id(t)]
+        with InsertionPoint(buf.owner):
+            op = TokenAllocOp(tok_ty, buf, init=init or None)
+        # after the buffer's allocation
+        op.operation.move_after(buf.owner)
+        made[name] = op.result
+
+    def calls(h):
+        return [
+            o
+            for o in _ops_named(h, "func.call")
+            if FlatSymbolRefAttr(o.attributes["callee"]).value in ops
+        ]
+
+    for h in _ops_named(seg, "air.herd"):
+        if not calls(h):
+            continue
+        names = sorted(
+            {
+                ops[FlatSymbolRefAttr(o.attributes["callee"]).value]["token"]
+                for o in calls(h)
+            }
+        )
+        h, args = _with_operands(h, range(len(h.operands)), [made[n] for n in names])
+        arg = dict(zip(names, args))
+        for o in calls(h):
+            t = ops[FlatSymbolRefAttr(o.attributes["callee"]).value]
+            op = TokenAcquireOp if t["acquire"] else TokenReleaseOp
+            with InsertionPoint(o):
+                op(
+                    None,
+                    [],
+                    arg[t["token"]],
+                    amount=None if t["amount"] == 1 else t["amount"],
+                )
+            o.erase()
+        link = h.attributes["link_with"] if "link_with" in h.attributes else None
+        if link is not None and StringAttr(link).value == TRANSFER_LINK:
+            del h.attributes["link_with"]
+    for o in list(top.body.operations):
+        if o.operation.name == "func.func" and o.attributes["sym_name"].value in ops:
             o.operation.erase()
 
 
