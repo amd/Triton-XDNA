@@ -73,8 +73,8 @@ def gemm_shapes():
 
 
 def x_shapes():
-    """part -> (k, n) of the experts' GEMMs."""
-    return {GU: S.SHAPES["gu"], DN: S.SHAPES["down"]}
+    """part -> (k, n) of the experts' GEMMs: up | gate, then down."""
+    return {GU: (S.D_MODEL, 2 * S.I), DN: (S.I, S.D_MODEL)}
 
 
 def x_name(k, npd, nb):
@@ -347,9 +347,8 @@ class HyPrefill(FP.Prefill):
         """Per part: the xgemm ops' A and C buffers, a block (one chunk of an
         expert's rows) each, and the experts' packets: every layer's, or one
         layer's buffer the stream refills."""
-        e = self.cfg.experts
         # blocks a prompt can take: a chunk per slot, and the rows
-        cap = self.max_len * S.ROW_SLOTS // M + e.experts
+        cap = self.max_len * S.ROW_SLOTS // M + S.SLOTS
         self.parts = {}
         self.expert_rows = expert_rows()
         for part, (k, n) in x_shapes().items():
@@ -362,7 +361,7 @@ class HyPrefill(FP.Prefill):
             sync_to(a)
             c = self.dev.bo(cap * M * npd * 2, 2)
             held = 1 if self.stream else len(self.layers)
-            wb = self.dev.bo(held * e.experts * kw["ES"], 1)
+            wb = self.dev.bo(held * S.SLOTS * kw["ES"], 1)
             self.parts[part] = dict(
                 k=k, npd=npd, ks=k // TK, ks_pad=kw["KS"], R=kw["R"], es=kw["ES"], a=a, am=am,
                 abytes=am[0].nbytes, c=c, cm=view(c, bfloat16, (cap, M, npd)),
@@ -394,7 +393,7 @@ class HyPrefill(FP.Prefill):
     def _wsub(self, g, j):
         slot = 0 if self.stream else j
         if slot not in g["wsub"]:
-            lb = self.cfg.experts.experts * g["es"]
+            lb = S.SLOTS * g["es"]
             g["wsub"][slot] = sub_bo(g["w"], slot * lb) if slot else g["w"]
         return g["wsub"][slot]
 
