@@ -267,18 +267,6 @@ def rms_core(pos, PW: tl.constexpr):
 
 
 @triton.jit
-def layers(PW: tl.constexpr, k):
-    """The layer loop's trip count of a core that shares L1 buffers with the
-    router (whose loop's count is known only at run time): PW, but for
-    PW = 1 PW at run time (k >= 0). A constant loop of one trip is folded
-    away, and the shared buffers' locks with it, which hangs the cores."""
-    if PW == 1:
-        return tl.where(k >= 0, 1, 0)
-    else:
-        return PW
-
-
-@triton.jit
 def glu_core(scores, turn_go, pos, PW: tl.constexpr):
     """The shared expert's GLU, to the assemble memtile; each turn's 4
     experts' GLU, to the assemble memtile (the array's down x); then their
@@ -295,14 +283,16 @@ def glu_core(scores, turn_go, pos, PW: tl.constexpr):
     sc = air.alloc([16], tl.float32, memory_space=air.L1)
     one = ones((pos >= 0).to(tl.int32), 32)
     r = tl.arange(0, 32)
-    for _lyr in range(layers(PW, pos)):
+    for _lyr in range(PW):
         for j in range(RG_SGU_):
             air.ChannelGet("OutY", u, indices=[0, GLU_], sizes=[ROUND_])
             glu_shared_round(hsl, u, j)
         air.ChannelPut("ToAsm", hsl, offsets=[0], sizes=[I_])
         for c in range(D_ // 32):
             tl.store(acc + c * 32 + r, tl.zeros([32], tl.float32))
+        air.TokenAcquire("scores_full")
         tl.store(sc + tl.arange(0, 16), tl.load(scores + tl.arange(0, 16)))
+        air.TokenRelease("scores_empty")
         for t in tl.static_range(2):
             for s_ in range(SLICES_):
                 # every round lands in u: the up slice set aside first
@@ -313,7 +303,9 @@ def glu_core(scores, turn_go, pos, PW: tl.constexpr):
                 glu_expert_round(hh, g, u, s_)
             air.ChannelPut("ToAsm", hh, offsets=[0], sizes=[4 * I_])
             if t == 0:
+                air.TokenAcquire("turn_go_empty")
                 tl.store(turn_go + tl.arange(0, 16), tl.load(sc + tl.arange(0, 16)))
+                air.TokenRelease("turn_go_full")
             for rg in range(RG_DN_):
                 air.ChannelGet("OutY", u, indices=[0, GLU_], sizes=[ROUND_])
                 moe_acc_round(acc, u, sc, t, rg, one)
@@ -340,7 +332,7 @@ def logits_core(sel, wave, PW: tl.constexpr):
     loc = air.alloc([32], tl.float32, memory_space=air.L1)
     ts = air.alloc([32], tl.float32, memory_space=air.L1)
     r = tl.arange(0, 16)
-    for lyr in range(layers(PW, wave)):
+    for lyr in range(PW):
         air.ChannelGet("ToAB", x, sizes=[D_])
         air.ChannelGet("ToAB", bias, sizes=[BLOCK_ // 2])
         for c in range((N_LG_ - 128) // 16):
@@ -357,12 +349,14 @@ def logits_core(sel, wave, PW: tl.constexpr):
         router_keys(lg, ts, tl.where(wave >= 0, 7, 0))
         # the layer's experts in WE
         router_topk(lg, idx, sc, (wave * PW + lyr) * E)
-        # sel in one transfer: AIR holds a shared buffer's lock only around
-        # its access when each core makes one access to it a layer
+        # sel in one transfer, handed over to the router core with its
+        # (empty, full) counting tokens
         tl.store(loc + r, tl.load(idx + r).to(tl.float32, bitcast=True))
         tl.store(loc + 16 + r, tl.load(sc + r))
         r32 = tl.arange(0, 32)
+        air.TokenAcquire("sel_empty")
         tl.store(sel + r32, tl.load(loc + r32))
+        air.TokenRelease("sel_full")
 
 
 @triton.jit
@@ -398,16 +392,22 @@ def router_core(WE, WD, sel, scores, turn_go, wave, PW: tl.constexpr):
                 )
         # each shared buffer in one transfer a layer (see logits_core)
         r32 = tl.arange(0, 32)
+        air.TokenAcquire("sel_full")
         tl.store(loc + r32, tl.load(sel + r32))
+        air.TokenRelease("sel_empty")
         tl.store(idx + r, tl.load(loc + r).to(tl.int32, bitcast=True))
+        air.TokenAcquire("scores_empty")
         tl.store(scores + r, tl.load(loc + 16 + r))
+        air.TokenRelease("scores_full")
         # each turn's transfers their own (none started again before the
         # next layer); turn 1's once the GLU core has turn 0's gate/up, as
         # mlir-air's router: one read of turn_go a layer, at the layer
         # loop's level, as the GLU core's one write
         for t in tl.static_range(2):
             if t == 1:
+                air.TokenAcquire("turn_go_full")
                 tl.store(go + r, tl.load(turn_go + r))
+                air.TokenRelease("turn_go_empty")
             for i in tl.static_range(4):
                 e = tl.load(idx + 4 * t + i)
                 for hh in tl.static_range(2):
@@ -770,6 +770,14 @@ def decode(
         sel = air.alloc([32], tl.float32, memory_space=air.L1)
         scores = air.alloc([16], tl.float32, memory_space=air.L1)
         turn_go = air.alloc([16], tl.float32, memory_space=air.L1)
+        # each handed over with an (empty, full) pair of counting tokens:
+        # the writer takes empty and gives full, the reader the reverse
+        air.CountingToken("sel_empty", sel, init=1)
+        air.CountingToken("sel_full", sel)
+        air.CountingToken("scores_empty", scores, init=1)
+        air.CountingToken("scores_full", scores)
+        air.CountingToken("turn_go_empty", turn_go, init=1)
+        air.CountingToken("turn_go_full", turn_go)
         air.herd(logits_core, (sel, wave, PW), 1, S, name="logits", at=(5, 3))
         air.herd(
             router_core,

@@ -133,6 +133,11 @@ def decode_sk(
         gather(NRD_)
         air.herd(L.hc_core, (k1, PW_, 1, PLE), 1, S, name="hc", at=(2, 2))
         ab_sh = air.alloc([2 * NV_], tl.float32, memory_space=air.L1)
+        # each L1 buffer two cores share is handed over with an (empty,
+        # full) pair of counting tokens: the writer takes empty and gives
+        # full, the reader the reverse
+        air.CountingToken("ab_empty", ab_sh, init=1)
+        air.CountingToken("ab_full", ab_sh)
         air.herd(
             L.ab_core,
             (ab_sh, k1, PW_, NG_, 1),
@@ -164,6 +169,10 @@ def decode_sk(
         air.herd(L.idx_core, (), 1, S, name="idx", at=(2, 5))
         scores = air.alloc([16], tl.float32, memory_space=air.L1)
         turn_go = air.alloc([16], tl.float32, memory_space=air.L1)
+        air.CountingToken("scores_empty", scores, init=1)
+        air.CountingToken("scores_full", scores)
+        air.CountingToken("turn_go_empty", turn_go, init=1)
+        air.CountingToken("turn_go_full", turn_go)
         # router.cc sets no rounding mode: its core rounds as reset, down
         air.herd(L.router_core, (WD, WE, scores, turn_go, eb, lb, k1, PW_, NG_), 1, S, name="router", at=(5, 4),
                  rounding_mode="downward")  # fmt: skip
@@ -179,6 +188,13 @@ def decode_sk(
         relay0 = air.alloc([3 * NV_ * 32], tl.bfloat16, memory_space=air.L1)
         relay1 = air.alloc([2 * NV_ * 32], tl.bfloat16, memory_space=air.L1)
         relay2 = air.alloc([NV_ * 32], tl.bfloat16, memory_space=air.L1)
+        # relay i: step core i + 1 writes it, step core i reads it
+        air.CountingToken("relay0_empty", relay0, init=1)
+        air.CountingToken("relay0_full", relay0)
+        air.CountingToken("relay1_empty", relay1, init=1)
+        air.CountingToken("relay1_full", relay1)
+        air.CountingToken("relay2_empty", relay2, init=1)
+        air.CountingToken("relay2_full", relay2)
         air.herd(
             L.step_first,
             (relay0, k1, NG_),
@@ -190,7 +206,7 @@ def decode_sk(
         )
         air.herd(
             L.step_mid,
-            (relay1, relay0, k1, 1, NG_),
+            (relay1, relay0, k1, 1, NG_, "relay1", "relay0"),
             1,
             S,
             name="step1",
@@ -199,7 +215,7 @@ def decode_sk(
         )
         air.herd(
             L.step_mid,
-            (relay2, relay1, k1, 2, NG_),
+            (relay2, relay1, k1, 2, NG_, "relay2", "relay1"),
             1,
             S,
             name="step2",
@@ -216,6 +232,9 @@ def decode_sk(
             rounding_mode="downward",
         )
         seen = air.alloc([16], tl.int32, memory_space=air.L1)
+        # the receiver writes seen, the issuer reads it
+        air.CountingToken("seen_empty", seen, init=1)
+        air.CountingToken("seen_full", seen)
         air.herd(L.issuer, (CMD, OB, seen, lb), 1, S, name="issuer", at=(3, 2))
         air.herd(L.receiver, (seen, lb), 1, S, name="receiver", at=(3, 3))
         # the host side: the conv caches out, the streams in and the layers'

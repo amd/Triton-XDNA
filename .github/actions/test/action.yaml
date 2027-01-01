@@ -331,6 +331,9 @@ runs:
           python3 scripts/test_boundary.py
           python3 scripts/test_matmul_schedule.py
           python3 scripts/test_elementwise_schedule.py
+          # The decodes of a matmul's operands (tl.dot_scaled) rewritten for
+          # the cores' vectors. No NPU.
+          python3 scripts/test_decoded_operands.py
           # The device properties reported in a GPU's terms (tutorial 02 sizes
           # its grid from them). No NPU.
           python3 scripts/test_device_properties.py

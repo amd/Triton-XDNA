@@ -259,6 +259,29 @@ def store_offsets(src, grid):
     return sorted(offsets)
 
 
+def check_whole(r, src, grid, what):
+    """`r`, normalize_boundary's result for a kernel whose tiles along M and N
+    are all whole: the kernel launched over the grid of tile coordinates
+    (`_delinearized`), its programs storing their tiles at the same offsets,
+    and nothing padded."""
+    if r is None:
+        check(False, f"{what}: launched over the tile coordinates")
+        return
+    out, new_grid, actual, tile, k_tail = r
+    check(
+        (actual, tile, k_tail) == (None, None, None),
+        f"{what}: nothing padded: {(actual, tile, k_tail)}",
+    )
+    check(
+        new_grid[0] * new_grid[1] == grid[0] and new_grid[1] > 1,
+        f"{what}: the grid of tile coordinates: {new_grid}",
+    )
+    check(
+        store_offsets(out, new_grid) == store_offsets(src, grid),
+        f"{what}: the same store offsets",
+    )
+
+
 def views(text):
     return [
         l
@@ -275,8 +298,8 @@ def main():
         return 77
 
     print("a multiple of the block:")
-    r, _, _ = run(512, 512, 512)
-    check(r is None, "left as it is")
+    r, src, grid = run(512, 512, 512)
+    check_whole(r, src, grid, "not padded")
 
     print("300 x 200 (K = 128):")
     r, src, grid = run(300, 200, 128)
@@ -405,8 +428,8 @@ def main():
         "%cst_0 = arith.constant 1.000000e+00 : f16",
     )
     check(ones != TUT03, "the variant differs")
-    r, _, _ = run(256, 256, 100, ones)
-    check(r is None, "not normalized")
+    r, src, grid = run(256, 256, 100, ones)
+    check_whole(r, src, grid, "not padded")
 
     print("an i8 matmul with a K tail pads with an integer zero:")
     i8 = (
@@ -424,9 +447,9 @@ def main():
         "the tail tiles padded with an i8 zero",
     )
 
-    print("A K loop of one, partial step (K = 40 < 64) is left as it is:")
-    r, _, _ = run(256, 256, 40)
-    check(r is None, "not normalized")
+    print("A K loop of one, partial step (K = 40 < 64) is not padded:")
+    r, src, grid = run(256, 256, 40)
+    check_whole(r, src, grid, "not padded")
 
     print("loads that miss stored elements are left as they are:")
     # A's rows wrap at M - 1 while the store writes M rows: the last row of
@@ -456,8 +479,11 @@ def main():
     check(plus_d.count("%with_d") == 2, "the variant differs")
     for shape in ((256, 256, 100), (300, 200, 128)):
         try:
-            r, _, _ = run(*shape, plus_d)
-            check(r is None, f"{shape}: not normalized")
+            r, src, grid = run(*shape, plus_d)
+            if shape[0] % BLOCK or shape[1] % BLOCK:
+                check(r is None, f"{shape}: not normalized")
+            else:
+                check_whole(r, src, grid, f"{shape}: not padded")
         except Exception as e:
             check(False, f"{shape}: raised {type(e).__name__}: {e}")
 

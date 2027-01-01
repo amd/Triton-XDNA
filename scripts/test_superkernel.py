@@ -25,7 +25,8 @@ on the NPU and compares with numpy:
              sends it three times to a third core
   feed       the host puts DDR blocks into a channel a core gets, and gets
              the core's results back into DDR
-  neighbours two neighbouring cores share an L1 buffer of the segment
+  neighbours two neighbouring cores share an L1 buffer of the segment,
+             handed over with a pair of counting tokens
   reversed   two cores put into each other's FIFO (index 1 - herd_id)
   wave_alloc an L2 buffer allocated in the wave loop, written by one herd
              and read by another
@@ -719,18 +720,40 @@ def late_offset(
 
 
 @triton.jit
+def wr_l1(X, Sh, D: tl.constexpr):
+    # the neighbour's L1 buffer, once it has read the last value
+    air.TokenAcquire("sh_empty")
+    tl.store(Sh + tl.arange(0, D), tl.load(X + tl.arange(0, D)) * 2)
+    air.TokenRelease("sh_full")
+
+
+@triton.jit
+def rd_l1(Sh, Y, D: tl.constexpr):
+    air.TokenAcquire("sh_full")
+    v = tl.load(Sh + tl.arange(0, D))
+    air.TokenRelease("sh_empty")
+    tl.store(Y + tl.arange(0, D), v + 1)
+
+
+@triton.jit
 def neighbours(
     X, Y, NW: tl.constexpr, D: tl.constexpr, T: tl.constexpr, S: tl.constexpr
 ):
+    # One L1 buffer two neighbouring herds share, handed over with a pair of
+    # counting tokens: wr takes "empty" and gives "full", rd the reverse.
     sh = air.alloc([D], tl.bfloat16, memory_space=air.L1)
+    air.CountingToken("sh_empty", sh, init=1)
+    air.CountingToken("sh_full", sh)
     for wave in range(NW):
-        air.herd(wr, (X, sh, D), 1, S, name="wr", at=(2, 2))
-        air.herd(rd, (sh, Y, D), 1, S, name="rd", at=(3, 2))
+        air.herd(wr_l1, (X, sh, D), 1, S, name="wr", at=(2, 2))
+        air.herd(rd_l1, (sh, Y, D), 1, S, name="rd", at=(3, 2))
 
 
 @triton.jit
 def snd(Sh, D: tl.constexpr):
+    air.TokenAcquire("sh_full")
     air.ChannelPut("out", Sh, offsets=[0], sizes=[D])
+    air.TokenRelease("sh_empty")
 
 
 @triton.jit
@@ -741,8 +764,10 @@ def send_shared(
     # copies the buffer, read in place, into one of its own and sends that.
     air.Channel("out")
     sh = air.alloc([D], tl.bfloat16, memory_space=air.L1)
+    air.CountingToken("sh_empty", sh, init=1)
+    air.CountingToken("sh_full", sh)
     for wave in range(NW):
-        air.herd(wr, (X, sh, D), 1, S, name="wr", at=(2, 2))
+        air.herd(wr_l1, (X, sh, D), 1, S, name="wr", at=(2, 2))
         air.herd(snd, (sh, D), 1, S, name="snd", at=(3, 2))
         air.ChannelGet("out", Y, offsets=[0], sizes=[D])
 
@@ -1485,7 +1510,12 @@ EXPLICIT = {
         XD,
         XD,
         lambda x: bf(bf(2 * x) + 1),
-        ["memref<1024xbf16, 2 : i32>, memref<*xbf16>"],
+        [
+            "memref<1024xbf16, 2 : i32>, memref<*xbf16>",
+            "air.token.alloc %alloc init(1) : memref<1024xbf16, 2 : i32>",
+            "air.token.acquire",
+            "air.token.release",
+        ],
     ),
     # A herd reads its neighbour's buffer in place, through a view of it: the
     # copy into its own buffer is the core's, no DMA of one core touching
@@ -1495,7 +1525,10 @@ EXPLICIT = {
         XD,
         XD,
         lambda x: bf(2 * x),
-        ["memref<1024xbf16, strided<[1]>, 2 : i32> to memref<1024xbf16, 2 : i32>"],
+        [
+            "memref<1024xbf16, strided<[1]>, 2 : i32> to memref<1024xbf16, 2 : i32>",
+            "air.token.acquire",
+        ],
     ),
     "wave_alloc": (
         wave_alloc,
