@@ -368,9 +368,13 @@ def generate_matmul_transform(
         transform.annotate %k_loops "kernel_k_loop" : !transform.any_op
 """
         acc_pack = "%acc_pack"
-        hoist_allocs = """
-        %func_hoist = transform.structured.match ops{["func.func"]} in %arg1 : (!transform.any_op) -> !transform.any_op
-        transform.air.hoist_static_alloc %func_hoist : (!transform.any_op) -> ()
+        # Only the L2 staging: a core's L1 tiles stay in its herd. With a
+        # K tail the L1 tiles are hoisted too, to be shared with the tail's
+        # herd; the driver then gives each core its slice of them.
+        hoist_space = "" if k_tail else " <{memory_space = 1 : i32}>"
+        hoist_allocs = f"""
+        %func_hoist = transform.structured.match ops{{["func.func"]}} in %arg1 : (!transform.any_op) -> !transform.any_op
+        transform.air.hoist_static_alloc %func_hoist{hoist_space} : (!transform.any_op) -> ()
 """
 
     # In a kernel K loop each step is one L2 tile: its copies need no tiling
