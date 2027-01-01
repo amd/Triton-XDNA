@@ -188,7 +188,7 @@ module attributes {transform.with_named_sequence} {
         %func_op_updated_1 = transform.air.eliminate_cascade_memcpy %func_op_updated : (!transform.any_op) -> !transform.any_op
 
         %func_hoist = transform.structured.match ops{["func.func"]} in %arg1 : (!transform.any_op) -> !transform.any_op
-        transform.air.hoist_static_alloc %func_hoist : (!transform.any_op) -> ()
+        transform.air.hoist_static_alloc %func_hoist <{memory_space = 1 : i32}> : (!transform.any_op) -> ()
 
     //==========================================================================
     // PHASE 9: TILE FOR VECTORIZATION

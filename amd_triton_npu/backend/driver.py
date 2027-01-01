@@ -7693,10 +7693,158 @@ module attributes {{transform.with_named_sequence}} {{
                 # (loops one after another reading the same tiles: one
                 # channel each, across the loops)
                 air_module.operation.attributes[_SEQUENTIAL_LOOPS] = UnitAttr.get()
+        if (
+            matmul_info
+            and matmul_info.get("k_tail")
+            and not npu_config.transform_tiling_script
+        ):
+            _l1_tiles_per_core(air_module)
         with open(dst_path, "w") as f:
             f.write(str(air_module))
         _dump_ir_if_needed([dst_path])
         return air_module
+
+
+def _l1_tiles_per_core(module):
+    """Give each core its own slice of the L1 buffers allocated outside the
+    herds that every core of a herd uses whole: a K loop's herd and its
+    tail's share their A and B tiles (so that their transfers share a
+    channel), and the schedule allocates them once, ahead of both. An L1
+    buffer outside a herd is one buffer, not one for each core, so each such
+    buffer gets the herds' sizes as two leading dimensions and each herd body
+    uses the slice of its tile. Buffers a core reads or writes at offsets
+    from its tile (the accumulator) are left as they are."""
+    from air.dialects import memref
+
+    def const(v):
+        o = _owner(v)
+        if o is None or o.name != "arith.constant":
+            return None
+        return IntegerAttr(o.attributes["value"]).value
+
+    def in_herd(op):
+        p = op.parent
+        while p is not None and p.name != "builtin.module":
+            if p.name == "air.herd":
+                return True
+            p = p.parent
+        return False
+
+    def tile_dependent(herd):
+        """The values of `herd`'s body computed from its tile ids."""
+        body = herd.regions[0].blocks[0]
+        dep = {body.arguments[0], body.arguments[1]}
+        for op in _walk(herd):
+            if op == herd:
+                continue
+            if any(x in dep for x in op.operands):
+                dep.update(op.results)
+                for region in op.regions:
+                    for block in region.blocks:
+                        dep.update(block.arguments)
+        return dep
+
+    def indices(use):
+        """The operands that say where `use` accesses its buffer, or None
+        for an op not known to access it in place."""
+        o = use.owner.operation
+        if o.name == "memref.copy" or o.name.startswith("linalg."):
+            return []
+        if o.name == "air.dma_memcpy_nd":
+            seg = [int(x) for x in o.attributes["operandSegmentSizes"]]
+            start = list(itertools.accumulate([0] + seg))
+            side = 1 if use.operand_number == start[1] else 5
+            return list(o.operands)[start[side + 1] : start[side + 4]]
+        if o.name in (
+            "vector.transfer_read",
+            "vector.transfer_write",
+            "vector.load",
+            "vector.store",
+            "memref.load",
+            "memref.store",
+        ):
+            return [x for x in o.operands if isinstance(x.type, IndexType)]
+        return None
+
+    allocs = [
+        o
+        for o in _walk(module.operation)
+        if o.name == "memref.alloc"
+        and MemRefType(o.results[0].type).memory_space is not None
+        and IntegerAttr(MemRefType(o.results[0].type).memory_space).value == 2
+        and not in_herd(o)
+    ]
+    dep = {}
+    for a in allocs:
+        buf = a.results[0]
+        uses = []  # (herd, its block argument for the buffer)
+        for u in buf.uses:
+            o = u.owner.operation
+            if o.name == "memref.dealloc":
+                continue
+            if o.name != "air.herd":
+                uses = None
+                break
+            body = o.regions[0].blocks[0]
+            first = len(o.operands) - (len(body.arguments) - 4)
+            if u.operand_number < first:
+                uses = None
+                break
+            uses.append((o, body.arguments[4 + u.operand_number - first]))
+        if not uses:
+            continue
+        sizes = {
+            (
+                const(h.operands[-len(h.regions[0].blocks[0].arguments) + 2]),
+                const(h.operands[-len(h.regions[0].blocks[0].arguments) + 3]),
+            )
+            for h, _ in uses
+        }
+        if len(sizes) != 1:
+            continue
+        ((sx, sy),) = sizes
+        if sx is None or sy is None or sx * sy == 1:
+            continue
+        whole = True
+        for h, arg in uses:
+            if h not in dep:
+                dep[h] = tile_dependent(h)
+            for u in arg.uses:
+                at = indices(u)
+                if at is None or any(x in dep[h] for x in at):
+                    whole = False
+        if not whole:
+            continue
+        with Location.unknown(module.context):
+            t = MemRefType(buf.type)
+            shape = [sx, sy] + list(t.shape)
+            strides = [1] * len(shape)
+            for d in range(len(shape) - 2, -1, -1):
+                strides[d] = strides[d + 1] * shape[d + 1]
+            full = MemRefType.get(shape, t.element_type, memory_space=t.memory_space)
+            dyn = ShapedType.get_dynamic_stride_or_offset()
+            part = MemRefType.get(
+                list(t.shape),
+                t.element_type,
+                layout=StridedLayoutAttr.get(dyn, strides[2:]),
+                memory_space=t.memory_space,
+            )
+            buf.set_type(full)
+            for h, arg in uses:
+                body = h.regions[0].blocks[0]
+                arg.set_type(full)
+                with InsertionPoint.at_block_begin(body):
+                    mine = memref.subview(
+                        arg,
+                        [body.arguments[0], body.arguments[1]] + [0] * len(t.shape),
+                        [1, 1] + list(t.shape),
+                        [1] * len(shape),
+                        result_type=part,
+                    )
+                for u in list(arg.uses):
+                    o = u.owner.operation
+                    if o != _owner(mine):
+                        o.operands[u.operand_number] = mine
 
 
 def _share_refilled_tiles(module):
