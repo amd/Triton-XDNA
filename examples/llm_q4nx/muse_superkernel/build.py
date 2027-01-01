@@ -117,13 +117,18 @@ def complete(build_dir):
 
 
 def fused_prefill(cache_root=None):
-    """Build (or reuse) every device, cached under a digest of what they are made of: this package's sources
-    (the superkernels, their schedules, the host steps), mlir-air's generators, and the compiler stack.
-    Returns ``build_dir`` and ``cached``."""
+    """Build (or reuse) every device, cached under a digest of what they are made of: the sources the builds
+    read (this module, the superkernels and their schedules, the model's shapes), mlir-air's generators, and the
+    compiler stack. Returns ``build_dir`` and ``cached``."""
     import triton_fused_build as TB
 
     here = Path(__file__).parent
-    sources = sorted(p for p in here.iterdir() if p.suffix in (".py", ".mlir"))
+    sources = sorted(
+        p
+        for p in here.iterdir()
+        if p.suffix == ".mlir"
+        or p.name in ("build.py", "attention.py", "gemm.py", "model.py")
+    )
     params = ["muse-glimmer15-30b", TA.MAX_LEN]
     name = f"muse-glimmer15-30b_{TB.fingerprint(params, sources, [TG.GENERATORS])}"
     return TB.cached_build(name, build, complete, cache_root)

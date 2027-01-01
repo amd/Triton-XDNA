@@ -24,9 +24,13 @@ length, in particular, recompiles the kernel as the context grows.
 
 from __future__ import annotations
 
+import functools
+
 import torch
 import triton
 import triton.language as tl
+
+import gluon_kernels
 
 #: The GeGLU constants, spelled as `kernels._geglu_kernel` spells them: `C2` is
 #: *twice* sqrt(2/pi) because `tanh(z) = 2*sigmoid(2z) - 1` turns
@@ -226,18 +230,18 @@ Q4K_CHUNK_BYTES = 4608
 #: keeps each program's reads contiguous: a flat row-major matrix had a
 #: program reading 32 rows K/2 bytes apart and ran 25% slower.
 Q4NX_R = "r"
-#: Codec M: llama.cpp-style Q4_K values (FastFlowLM's Q4_K blocks, 4736 bytes
-#: for 32 rows by 256 columns) in Codec R's row layout:
+#: Codec M: llama.cpp's Q4_K (the blocks a GGUF holds, 144 bytes a row's 256
+#: columns) in Codec R's row layout, 4608 bytes for 32 rows by 256 columns:
 #:
-#:     [0, 64)       d, bf16 [32 rows]        a row's scale of scales
-#:     [64, 128)     dmin, bf16 [32 rows]     a row's scale of mins
-#:     [128, 384)    sc, uint8 [32 rows][8 groups]
-#:     [384, 640)    m, uint8 [32 rows][8 groups]
-#:     [640, 4736)   nibbles as Codec R's
+#:     [0, 64)       d, f16 [32 rows]         a row's scale of scales
+#:     [64, 128)     dmin, f16 [32 rows]      a row's scale of mins
+#:     [128, 512)    [32 rows][12 bytes]      the 8 groups' 6-bit scales and
+#:                                            mins, as llama.cpp packs them
+#:     [512, 4608)   nibbles as Codec R's
 #:
-#: weight = d * sc * q + dmin * m, the products exact in float32 (a bf16 times
-#: a byte). 4.625 bits a weight; `q4k_to_codec_m` converts the blocks.
-Q4KM_CHUNK_BYTES = 4736
+#: weight = d * sc * q - dmin * m: the same values and bytes as the GGUF's,
+#: 4.5 bits a weight. `q4k_to_codec_m` converts the blocks.
+Q4KM_CHUNK_BYTES = 4608
 #: Where the endpoint bytes' log2 scales start: scales from 2^-16, ratios 2^-8.
 _Q4K_S_OFF = 16.0
 _Q4K_R_OFF = 8.0
@@ -391,28 +395,63 @@ class Q4NXWeight:
 
 
 def q4k_to_codec_m(blocks, N, K):
-    """FastFlowLM Q4_K blocks (uint8 `[N / 32, K / 256, 4736]`, a torch tensor:
-    per (group, row) scale and min bytes, group-major; the nibbles by column,
-    a byte holding rows 2k (low) and 2k + 1 (high); per row bf16 d and dmin)
-    as a Codec M `Q4NXWeight`: the same values, laid out by row."""
+    """llama.cpp Q4_K blocks of 32 rows (uint8 `[N / 32, K / 256, 4608]`, a
+    torch tensor: the 32 rows' 144-byte blocks one after the other -- f16 d
+    and dmin, 12 scale bytes, 128 bytes of nibbles holding columns l and
+    l + 32 of each 64) as a Codec M `Q4NXWeight`: the same values, the
+    nibbles by column pair."""
     nb = blocks.shape[0] * blocks.shape[1]
-    c = blocks.reshape(nb, Q4KM_CHUNK_BYTES)
-    out = torch.empty_like(c)
-    n = 16384  # chunks at a time: the nibbles widen to a byte each on the way
+    b = blocks.reshape(nb, 32, 144)
+    out = torch.empty((nb, Q4KM_CHUNK_BYTES), dtype=torch.uint8, device=b.device)
+    out[:, :64] = b[..., 0:2].reshape(nb, 64)
+    out[:, 64:128] = b[..., 2:4].reshape(nb, 64)
+    out[:, 128:512] = b[..., 4:16].reshape(nb, 384)
+    n = 8192  # chunks at a time: the nibbles widen to a byte each on the way
     for i in range(0, nb, n):
-        b = c[i : i + n]
-        k = b.shape[0]
-        out[i : i + n, :128] = b[:, 4608:4736]
-        out[i : i + n, 128:384] = (
-            b[:, :256].view(k, 8, 32).transpose(1, 2).reshape(k, 256)
-        )
-        out[i : i + n, 384:640] = (
-            b[:, 256:512].view(k, 8, 32).transpose(1, 2).reshape(k, 256)
-        )
-        q = b[:, 512:4608].view(k, 256, 16)  # [col][byte]: rows 2k, 2k + 1
-        q = torch.stack([q & 0xF, q >> 4], -1).view(k, 256, 32).transpose(1, 2)
-        out[i : i + n, 640:] = (q[..., 0::2] | (q[..., 1::2] << 4)).reshape(k, 4096)
+        qs = b[i : i + n, :, 16:].reshape(-1, 32, 4, 32)
+        q = torch.stack([qs & 0xF, qs >> 4], 3).reshape(-1, 32, 256)  # by column
+        out[i : i + n, 512:] = (q[..., 0::2] | (q[..., 1::2] << 4)).reshape(-1, 4096)
     return Q4NXWeight(out.reshape(-1), N, K, "m")
+
+
+@triton.jit
+def _q4k_scale_min(S, g):
+    """A Q4_K row's 6-bit scale and min of group(s) `g` from its 12 scale
+    bytes at `S` (llama.cpp's get_scale_min_k4), int32."""
+    lo = g < 4
+    qa = tl.load(S + g).to(tl.int32)
+    qb = tl.load(S + g + 4).to(tl.int32)
+    qc = tl.load(S + tl.where(lo, g, g - 4)).to(tl.int32)
+    sc = tl.where(lo, qa & 63, (qb & 15) | ((qc >> 6) << 4))
+    mn = tl.where(lo, qb & 63, (qb >> 4) | ((qa >> 6) << 4))
+    return sc, mn
+
+
+@triton.jit
+def _codec_m_scales(base, rr, g, WORDS: tl.constexpr = False):
+    """Codec M chunk `base`'s rows `rr` x groups `g`: (d * sc, -dmin * m), f32.
+
+    With `WORDS` a row's 12 scale bytes are read as three 32-bit words, a
+    load each for every row, and the groups' bytes shifted out of them (as
+    llama.cpp's mul_mat_vec_q4_k reads them): in the 4-row GEMV a load per
+    group's byte, gathered 12 bytes apart across the rows, was the slower;
+    in the one-row GEMV the words were."""
+    dp = base.to(tl.pointer_type(tl.float16))
+    if WORDS:
+        wp = (base + 128 + rr * 12).to(tl.pointer_type(tl.int32))
+        w0, w1, w2 = tl.load(wp), tl.load(wp + 1), tl.load(wp + 2)
+        lo = g < 4
+        sh = 8 * (g % 4)
+        qa = (tl.where(lo, w0, w1) >> sh) & 0xFF  # byte g
+        qb = (tl.where(lo, w1, w2) >> sh) & 0xFF  # byte g + 4
+        qc = (w0 >> sh) & 0xFF  # byte g - 4, for g >= 4
+        sc = tl.where(lo, qa & 63, (qb & 15) | ((qc >> 6) << 4))
+        mn = tl.where(lo, qb & 63, (qb >> 4) | ((qa >> 6) << 4))
+    else:
+        sc, mn = _q4k_scale_min(base + 128 + rr * 12, g)
+    s = tl.load(dp + rr).to(tl.float32) * sc.to(tl.float32)
+    m = -tl.load(dp + 32 + rr).to(tl.float32) * mn.to(tl.float32)
+    return s, m
 
 
 @triton.jit
@@ -883,7 +922,8 @@ def gemm_w4a8_glu_q8(x, w, act="gelu_tanh"):
 @triton.jit
 def _gemv_q4r_kernel(X, W, C, NBJ, J, SPLIT: tl.constexpr, CODEC_M: tl.constexpr):
     """One 32-row block of `[1, K] @ Codec R [N, K]^T` over `J` of its chunks
-    (with `CODEC_M`, Codec M's: the same nibbles, the scales as d * sc).
+    (with `CODEC_M`, Codec M's: the same nibbles, the scales from d and the
+    6-bit codes).
 
     The low and high nibbles are a row's even and odd columns, so the
     activation is loaded as its even and odd halves rather than the codes
@@ -903,15 +943,10 @@ def _gemv_q4r_kernel(X, W, C, NBJ, J, SPLIT: tl.constexpr, CODEC_M: tl.constexpr
         xe = tl.load(X + kk).to(tl.bfloat16).to(tl.float32)
         xo = tl.load(X + kk + 1).to(tl.bfloat16).to(tl.float32)
         if CODEC_M:
-            base = W + (blk * NBJ + j).to(tl.int64) * 4736
-            b = tl.load(base + 640 + r * 128 + grp * 16 + i)  # [32, 8, 16]
-            dp = base.to(tl.pointer_type(tl.bfloat16))
-            rr = tl.arange(0, 32)[:, None]
-            s = tl.load(dp + rr).to(tl.float32) * tl.load(base + 128 + so).to(
-                tl.float32
-            )
-            m = tl.load(dp + 32 + rr).to(tl.float32) * tl.load(base + 384 + so).to(
-                tl.float32
+            base = W + (blk * NBJ + j).to(tl.int64) * 4608
+            b = tl.load(base + 512 + r * 128 + grp * 16 + i)  # [32, 8, 16]
+            s, m = _codec_m_scales(
+                base, tl.arange(0, 32)[:, None], tl.arange(0, 8)[None, :]
             )
         else:
             base = W + (blk * NBJ + j).to(tl.int64) * 5120
@@ -926,6 +961,19 @@ def _gemv_q4r_kernel(X, W, C, NBJ, J, SPLIT: tl.constexpr, CODEC_M: tl.constexpr
         tl.store(C + rows, tl.sum(acc, 1))
     else:
         tl.atomic_add(C + rows, tl.sum(acc, 1), sem="relaxed")
+
+
+@functools.lru_cache(maxsize=None)
+def _gemv_q4r_warps(device):
+    """Warps a Codec R / M GEMV program takes. Two on gfx1152 (Radeon 860M):
+    more programs resident per CU, so more reads in flight, where four left
+    the wide GEMVs well short of the DRAM's rate and one did no better. Four
+    on gfx1151 (Radeon 8060S), whose larger CU count is kept busy either way
+    and reads a little faster with them. Timed in HIP graphs or back to back:
+    launched from Python one at a time, the small GEMVs time the launch, not
+    the GPU."""
+    arch = getattr(torch.cuda.get_device_properties(device), "gcnArchName", "")
+    return 4 if arch.startswith("gfx1151") else 2
 
 
 def _gemv_q4r(x, w, glu_in, act):
@@ -954,10 +1002,6 @@ def _gemv_q4r(x, w, glu_in, act):
     out = (torch.zeros if split > 1 else torch.empty)(
         w.N, dtype=torch.float32, device=x.device
     )
-    # Two warps a program: more programs resident per CU, so more reads in
-    # flight. Over a token's 42 distinct layers, gate|up 69 -> 99 GB/s and the
-    # head 75 -> 102 against four; one warp was no better. Timed in HIP graphs:
-    # launched from Python, the small GEMVs time the launch, not the GPU.
     _gemv_q4r_kernel[(nblk, split)](
         x,
         w.data,
@@ -966,9 +1010,121 @@ def _gemv_q4r(x, w, glu_in, act):
         nbj // split,
         SPLIT=split,
         CODEC_M=w.codec == "m",
-        num_warps=2,
+        num_warps=_gemv_q4r_warps(x.device),
     )
     return out.reshape(1, w.N)
+
+
+@triton.jit
+def _gemv_rows_q4r_kernel(
+    X, W, C, M, N, NBJ, J, MP: tl.constexpr, SPLIT: tl.constexpr, CODEC_M: tl.constexpr
+):
+    """One 32-row block of `[M, K] @ Codec R / M [N, K]^T` for a few rows M (at
+    most MP), over `J` chunks: the one-row GEMV's chunk -- codes, scales and
+    mins -- loaded once and taken by every row, the rows' activations
+    broadcast against it as `[MP, 32, 8, 16]` products."""
+    blk = tl.program_id(0)
+    j0 = tl.program_id(1) * J
+    K = NBJ * 256
+    r = tl.arange(0, 32)[None, :, None, None]
+    grp = tl.arange(0, 8)[None, None, :, None]
+    i = tl.arange(0, 16)[None, None, None, :]
+    m = tl.arange(0, MP)[:, None, None, None]
+    mm = m < M
+    rr = tl.arange(0, 32)[None, :, None]
+    so = rr * 8 + tl.arange(0, 8)[None, None, :]  # [1, row, grp]
+    acc = tl.zeros((MP, 32, 8), tl.float32)
+    for j in range(j0, j0 + J):
+        kk = j * 256 + grp * 32 + 2 * i  # [1, 1, 8, 16]
+        xe = tl.load(X + m * K + kk, mask=mm, other=0.0)
+        xo = tl.load(X + m * K + kk + 1, mask=mm, other=0.0)
+        xe = xe.to(tl.bfloat16).to(tl.float32)
+        xo = xo.to(tl.bfloat16).to(tl.float32)
+        if CODEC_M:
+            base = W + (blk * NBJ + j).to(tl.int64) * 4608
+            b = tl.load(base + 512 + r * 128 + grp * 16 + i)  # [1, 32, 8, 16]
+            s, mn = _codec_m_scales(base, rr, tl.arange(0, 8)[None, None, :], True)
+        else:
+            base = W + (blk * NBJ + j).to(tl.int64) * 5120
+            b = tl.load(base + 1024 + r * 128 + grp * 16 + i)
+            sp = base.to(tl.pointer_type(tl.bfloat16))
+            s = tl.load(sp + so).to(tl.float32)
+            mn = tl.load(sp + 256 + so).to(tl.float32)
+        dot = tl.sum(xe * (b & 0xF).to(tl.float32) + xo * (b >> 4).to(tl.float32), 3)
+        acc += s * dot + mn * tl.sum(xe + xo, 3)  # [MP, 32, 8]
+    m2 = tl.arange(0, MP)[:, None]
+    out = C + m2 * N + blk * 32 + tl.arange(0, 32)[None, :]
+    if SPLIT == 1:
+        tl.store(out, tl.sum(acc, 2), mask=m2 < M)
+    else:
+        tl.atomic_add(out, tl.sum(acc, 2), mask=m2 < M, sem="relaxed")
+
+
+#: rows a multi-row GEMV launch takes; more spill the accumulator
+GEMV_ROWS = 4
+
+
+def gemv_rows_max(device):
+    """Rows past which a caller should take a GEMM over `gemv_rows_q4nx`: the
+    matrix-core GEMV's launch where it runs, else two of GEMV_ROWS."""
+    if gluon_kernels.available(device):
+        return gluon_kernels.ROWS_MAX
+    return 2 * GEMV_ROWS
+
+
+def gemv_rows_q4nx(x, w, glu_in=False, act="gelu_tanh"):
+    """x: [M, K] -> [M, N] (f32) against a Codec R or M `Q4NXWeight`, for the
+    few rows of a speculative decode's verification: up to GEMV_ROWS rows
+    share one read of the weights, as the one-row GEMV reads them; more take
+    a launch per GEMV_ROWS. `glu_in` and `act` as `gemv_q4nx` takes them.
+
+    Past GEMV_ROWS rows, a Codec M weight on an RDNA3 device goes to the
+    matrix-core GEMV (`gluon_kernels.gemv_rows_wmma`), up to its ROWS_MAX a
+    launch."""
+    x = x.reshape(x.shape[0], -1).float()
+    M = x.shape[0]
+    if M > GEMV_ROWS and w.codec == "m" and gluon_kernels.available(x.device):
+        step = gluon_kernels.ROWS_MAX
+        outs = [
+            gluon_kernels.gemv_rows_wmma(x[m0 : m0 + step], w, glu_in, _ACT[act])
+            for m0 in range(0, M, step)
+        ]
+        return outs[0] if len(outs) == 1 else torch.cat(outs)
+    if glu_in:
+        gate, up = x.view(M, 2, -1).unbind(1)
+        f = {
+            "silu": torch.nn.functional.silu,
+            "gelu_tanh": lambda g: torch.nn.functional.gelu(g, approximate="tanh"),
+        }[act]
+        x = f(gate) * up
+    x = x.contiguous()
+    if w.codec not in ("r", "m") or x.shape[1] != w.K:
+        raise ValueError(f"{tuple(x.shape)} against a {w.codec} weight of K {w.K}")
+    nblk, nbj = w.N // Q4NX_ROWS, w.K // Q4NX_COLS
+    split = 1
+    if nbj >= 24:
+        split = max(
+            (d for d in range(1, nbj + 1) if nbj % d == 0 and d * nblk <= 1024),
+            default=1,
+        )
+    out = (torch.zeros if split > 1 else torch.empty)(
+        (M, w.N), dtype=torch.float32, device=x.device
+    )
+    for m0 in range(0, M, GEMV_ROWS):
+        _gemv_rows_q4r_kernel[(nblk, split)](
+            x[m0:],
+            w.data,
+            out[m0:],
+            min(GEMV_ROWS, M - m0),
+            w.N,
+            nbj,
+            nbj // split,
+            MP=GEMV_ROWS,
+            SPLIT=split,
+            CODEC_M=w.codec == "m",
+            num_warps=4,
+        )
+    return out
 
 
 @triton.jit
@@ -983,13 +1139,10 @@ def _q4r_tile(W, n, k0, NBJ, BK: tl.constexpr, CODEC_M: tl.constexpr = False):
     kk = (k0 % 256) + tl.arange(0, BK)[None, :]
     rr = (n % 32)[:, None]
     if CODEC_M:
-        base = W + ((n // 32)[:, None] * NBJ + k0 // 256).to(tl.int64) * 4736
-        b = tl.load(base + 640 + rr * 128 + kk // 2)
+        base = W + ((n // 32)[:, None] * NBJ + k0 // 256).to(tl.int64) * 4608
+        b = tl.load(base + 512 + rr * 128 + kk // 2)
         q = ((b >> ((kk % 2) * 4)) & 0xF).to(tl.float32)
-        dp = base.to(tl.pointer_type(tl.bfloat16)) + rr
-        g = rr * 8 + kk // 32
-        s = tl.load(dp).to(tl.float32) * tl.load(base + 128 + g).to(tl.float32)
-        m = tl.load(dp + 32).to(tl.float32) * tl.load(base + 384 + g).to(tl.float32)
+        s, m = _codec_m_scales(base, rr, kk // 32)
         return (q * s + m).to(tl.bfloat16)
     base = W + ((n // 32)[:, None] * NBJ + k0 // 256).to(tl.int64) * 5120
     b = tl.load(base + 1024 + rr * 128 + kk // 2)
@@ -1152,14 +1305,20 @@ def dequant_q4nx(w):
     nbi, nbj = N // Q4NX_ROWS, K // Q4NX_COLS
     if w.codec == "m":
         c = w.data.view(nbi, nbj, Q4KM_CHUNK_BYTES)
-        dd = (
-            c[..., :128].contiguous().view(torch.bfloat16).float().view(nbi, nbj, 2, 32)
-        )
-        sm = c[..., 128:640].float().view(nbi, nbj, 2, 32, 8) * dd[..., None]
-        sm = sm.repeat_interleave(32, 4)  # [.., row, col]
-        nib = c[..., 640:].reshape(nbi, nbj, 32, 128)
+        dd = c[..., :128].contiguous().view(torch.float16).float()
+        dd = dd.view(nbi, nbj, 2, 32, 1)  # d, dmin [.., row, 1]
+        q12 = c[..., 128:512].reshape(nbi, nbj, 32, 12).int()
+        g = torch.arange(8, device=c.device)
+        lo = g < 4
+        qa, qb = q12[..., g], q12[..., g + 4]
+        qc = q12[..., torch.where(lo, g, g - 4)]
+        sc = torch.where(lo, qa & 63, (qb & 15) | ((qc >> 6) << 4)).float()
+        mn = torch.where(lo, qb & 63, (qb >> 4) | ((qa >> 6) << 4)).float()
+        s = (dd[:, :, 0] * sc).repeat_interleave(32, 3)  # [.., row, col]
+        m = (dd[:, :, 1] * mn).repeat_interleave(32, 3)
+        nib = c[..., 512:].reshape(nbi, nbj, 32, 128)
         q = torch.stack([nib & 0xF, nib >> 4], -1).view(nbi, nbj, 32, 256).float()
-        wt = q * sm[:, :, 0] + sm[:, :, 1]
+        wt = q * s - m
         return wt.permute(0, 2, 1, 3).reshape(N, K).T
     if w.codec == "r":
         c = w.data.view(nbi, nbj, Q4NX_CHUNK_BYTES)
@@ -1796,7 +1955,16 @@ def attn_decode(
     )
     if nsp > 1:
         _attn_decode_reduce_kernel[(n_heads,)](
-            part, ml, out, nsp, DH=dh, BSP=_pow2(nsp)
+            part,
+            ml,
+            out,
+            out,
+            0,
+            nsp,
+            NQ=n_heads,
+            DH=dh,
+            BSP=_pow2(nsp),
+            HAS_GATE=False,
         )
     return out.reshape(1, n_heads * dh)
 
@@ -2296,13 +2464,14 @@ def _fa_qk_slice(q_row, K, j, mask_t, mask_j, c0, dc, KS: tl.constexpr, s):
 
 
 # `N` is the prompt length: it must not specialize.
-@triton.jit(do_not_specialize=["N"])
+@triton.jit(do_not_specialize=["N", "q0"])
 def _attn_prefill_fa_kernel(
     Q,
     K,
     V,
     OUT,
     N,
+    q0,
     scale,
     window,
     NQ: tl.constexpr,
@@ -2342,15 +2511,17 @@ def _attn_prefill_fa_kernel(
     kvh = h // (NQ // NKV)
     K += kvh * DH
     V += kvh * DH
-    t = pid_m * BM + tl.arange(0, BM)
-    mask_t = t < N
+    # query rows r are positions q0 + r: the last of the N keys'
+    r = pid_m * BM + tl.arange(0, BM)
+    mask_t = r < N - q0
+    t = q0 + r
     d = tl.arange(0, DH)
     dc = tl.arange(0, DC)
-    q_row = Q + t[:, None] * (NQ * DH) + h * DH
+    q_row = Q + r[:, None] * (NQ * DH) + h * DH
     m_i = tl.full((BM,), float("-inf"), tl.float32)
     l_i = tl.zeros((BM,), tl.float32)
     acc = tl.zeros((BM, DH), tl.float32)
-    t0 = pid_m * BM
+    t0 = q0 + pid_m * BM
     hi = N
     if CAUSAL:
         hi = tl.minimum(N, t0 + BM)  # no key past the block's last row
@@ -2382,7 +2553,7 @@ def _attn_prefill_fa_kernel(
         acc = acc * alpha[:, None] + tl.dot(p.to(tl.float16), v)
         m_i = m_new
     tl.store(
-        OUT + t[:, None] * (NQ * DH) + h * DH + d[None, :],
+        OUT + r[:, None] * (NQ * DH) + h * DH + d[None, :],
         acc / l_i[:, None],
         mask=mask_t[:, None],
     )
@@ -2405,24 +2576,29 @@ def attn_prefill_fa(
     causal=True,
     out_dtype=torch.float32,
 ):
-    """q: [N, n_q*dh], k/v: [N, n_kv*dh] -> [N, n_q*dh].
+    """q: [T, n_q*dh], k/v: [N, n_kv*dh] -> [T, n_q*dh], T <= N.
 
+    The queries are the last T of the N positions: T < N continues a prompt
+    whose first N - T rows' keys and values are already in k and v (a cache).
     Causal, windowed where `window` is given, unless `causal=False`. Inputs
     should be fp16; others are converted here at the cost of extra launches.
     """
-    N = q.shape[0]
+    T, N = q.shape[0], k.shape[0]
     if n_q % n_kv or k.shape[-1] != n_kv * dh:
         raise ValueError(f"k is {tuple(k.shape)} for {n_kv} heads of {dh}")
+    if T > N or v.shape[0] != N:
+        raise ValueError(f"{T} queries over {N} keys and {v.shape[0]} values")
     scale = dh**-0.5 if scale is None else scale
     q, k, v = (x.to(torch.float16).contiguous() for x in (q, k, v))
-    out = torch.empty((N, n_q * dh), dtype=out_dtype, device=q.device)
+    out = torch.empty((T, n_q * dh), dtype=out_dtype, device=q.device)
     BM, DC, warps = _FA_TILE.get(dh, (32, 32, 4))
-    _attn_prefill_fa_kernel[(triton.cdiv(N, BM), n_q)](
+    _attn_prefill_fa_kernel[(triton.cdiv(T, BM), n_q)](
         q,
         k,
         v,
         out,
         N,
+        N - T,
         float(scale),
         window if window is not None else 0,
         NQ=n_q,
@@ -2722,15 +2898,19 @@ def qkv_post_gqa(
     return (q, kd, vd) if dense_kv else q
 
 
-@triton.jit(do_not_specialize=["lo", "S", "chunk"])
+@triton.jit(do_not_specialize=["lo", "S", "T", "win", "chunk"])
 def _attn_decode_gqa_kernel(
     Q,
     KR,
     VR,
     OUT,
     ML,
+    GATE,
+    gate_stride,
     lo,
     S,
+    T,
+    win,
     chunk,
     scale,
     NQ: tl.constexpr,
@@ -2742,16 +2922,21 @@ def _attn_decode_gqa_kernel(
     REGION_W: tl.constexpr,
     BS: tl.constexpr,
     DIRECT: tl.constexpr,
+    HAS_GATE: tl.constexpr,
 ):
-    """One token's attention for one KV head over one chunk of the context.
+    """The attention of `T` consecutive tokens (the last T of the S rows) for
+    one KV head over one chunk of the context.
 
-    llama.cpp's `flash_attn.comp` at N = 1: the KV head's `G = NQ / NKV`
-    query heads are the rows of one tile, padded to `GP` >= 16 for the
-    matrix cores, so K and V are read once per KV head rather than once per
-    query head. The context is split across programs (`split_k`), each
-    writing its unnormalized partial and `(max, sum)`; `_attn_decode_reduce_kernel`
-    combines them. `DIRECT` is the one-split case, which normalizes and
-    stores the output itself.
+    llama.cpp's `flash_attn.comp` at small N: the KV head's `G = NQ / NKV`
+    query heads of every token are the rows of one tile, padded to `GP` >= 16
+    for the matrix cores, so K and V are read once per KV head rather than
+    once per query head and token. Token t sees rows `[lo, S - T + t]`, and
+    with a window `win` > 0 only the last `win` of those. The context is split
+    across programs (`split_k`), each writing its unnormalized partial and
+    `(max, sum)`; `_attn_decode_reduce_kernel` combines them. `DIRECT` is the
+    one-split case, which normalizes and stores the output itself. With
+    `HAS_GATE` the output is multiplied by sigmoid of `GATE` (token t's row
+    `gate_stride` apart), where it is stored.
 
     K and V are read where `dense_kv_layout` keeps them: `KR`/`VR` are the
     layer's K and V regions, KV head `j` at group `j // HPG`, lane
@@ -2762,11 +2947,13 @@ def _attn_decode_gqa_kernel(
     G: tl.constexpr = NQ // NKV
     r = tl.arange(0, GP)
     d = tl.arange(0, DH)
-    mask_r = r < G
-    q = tl.load(
-        Q + (j * G + r[:, None]) * DH + d[None, :], mask=mask_r[:, None], other=0.0
-    )
+    t = r // G
+    mask_r = t < T
+    h = t * NQ + j * G + r % G  # the row of [T, NQ] heads
+    q = tl.load(Q + h[:, None] * DH + d[None, :], mask=mask_r[:, None], other=0.0)
     q = (q.to(tl.float32) * scale).to(tl.float16)
+    last = S - T + t  # each token's own row, the last it sees
+    first = tl.maximum(lo, tl.where(win > 0, last + 1 - win, lo))
     lane = (j // HPG) * REGION_STRIDE_K + (j % HPG) * DH
     KR += lane
     VR += lane
@@ -2781,19 +2968,27 @@ def _attn_decode_gqa_kernel(
         off = rows.to(tl.int64)[:, None] * REGION_W + d[None, :]
         k = tl.load(KR + off, mask=mask_s[:, None], other=0.0).to(tl.float16)
         s = tl.dot(q, tl.trans(k))
-        s = tl.where(mask_s[None, :], s, float("-inf"))
+        seen = (
+            mask_s[None, :]
+            & (rows[None, :] <= last[:, None])
+            & (rows[None, :] >= first[:, None])
+        )
+        s = tl.where(seen, s, float("-inf"))
         m_new = tl.maximum(m_i, tl.max(s, axis=1))
-        alpha = tl.exp(m_i - m_new)
-        p = tl.exp(s - m_new[:, None])
+        # a row that has seen no key yet keeps max -inf: exponentiate against 0
+        m_safe = tl.where(m_new == float("-inf"), 0.0, m_new)
+        alpha = tl.exp(m_i - m_safe)
+        p = tl.exp(s - m_safe[:, None])
         l_i = l_i * alpha + tl.sum(p, axis=1)
         v = tl.load(VR + off, mask=mask_s[:, None], other=0.0).to(tl.float16)
         acc = acc * alpha[:, None] + tl.dot(p.to(tl.float16), v)
         m_i = m_new
-    h = j * G + r
     if DIRECT:
-        tl.store(
-            OUT + h[:, None] * DH + d[None, :], acc / l_i[:, None], mask=mask_r[:, None]
-        )
+        o = acc / l_i[:, None]
+        if HAS_GATE:
+            g = GATE + t[:, None] * gate_stride + (h % NQ)[:, None] * DH + d[None, :]
+            o = o * tl.sigmoid(tl.load(g, mask=mask_r[:, None], other=0.0))
+        tl.store(OUT + h[:, None] * DH + d[None, :], o, mask=mask_r[:, None])
     else:
         nsp = tl.num_programs(1)
         tl.store(
@@ -2804,20 +2999,35 @@ def _attn_decode_gqa_kernel(
 
 
 @triton.jit
-def _attn_decode_reduce_kernel(P, ML, OUT, NSP, DH: tl.constexpr, BSP: tl.constexpr):
-    """Combine one query head's `NSP` split partials (`flash_attn_split_k_reduce`)."""
+def _attn_decode_reduce_kernel(
+    P,
+    ML,
+    OUT,
+    GATE,
+    gate_stride,
+    NSP,
+    NQ: tl.constexpr,
+    DH: tl.constexpr,
+    BSP: tl.constexpr,
+    HAS_GATE: tl.constexpr,
+):
+    """Combine one query head's `NSP` split partials (`flash_attn_split_k_reduce`),
+    through the output gate with `HAS_GATE`."""
     h = tl.program_id(0)
     s = tl.arange(0, BSP)
     ms = s < NSP
     m = tl.load(ML + (h * NSP + s) * 2, mask=ms, other=float("-inf"))
     l = tl.load(ML + (h * NSP + s) * 2 + 1, mask=ms, other=0.0)
     mx = tl.max(m, axis=0)
-    w = tl.where(ms, tl.exp(m - mx), 0.0)
+    w = tl.where(ms & (m > float("-inf")), tl.exp(m - mx), 0.0)
     d = tl.arange(0, DH)
     p = tl.load(
         P + (h * NSP + s[:, None]) * DH + d[None, :], mask=ms[:, None], other=0.0
     )
     o = tl.sum(p * w[:, None], axis=0) / tl.sum(l * w, axis=0)
+    if HAS_GATE:
+        g = GATE + (h // NQ) * gate_stride + (h % NQ) * DH + d
+        o = o * tl.sigmoid(tl.load(g))
     tl.store(OUT + h * DH + d, o)
 
 
@@ -2826,55 +3036,86 @@ def _attn_decode_reduce_kernel(P, ML, OUT, NSP, DH: tl.constexpr, BSP: tl.conste
 DECODE_ATTN_CHUNK = 256
 
 
-def attn_decode_gqa(q, layer_slab, geom, n_q, n_kv, dh, S, scale=None, lo=0):
-    """q: [1, n_q * dh] against cache rows `[lo, S)` of one layer -> [1, n_q * dh].
+def attn_decode_gqa(
+    q, layer_slab, geom, n_q, n_kv, dh, S, scale=None, lo=0, window=None, gate=None
+):
+    """q: [T, n_q * dh], the last T of the S positions, against the cache rows
+    up to each one's own -> [T, n_q * dh]: one token of a decode, or the few a
+    speculative decode verifies.
 
     `layer_slab` is that layer's row of the `dense_kv_layout` slab, read in
-    place. `lo` is a sliding window's first row. f32 out.
+    place. Every token sees rows from `lo`; with a sliding `window`, only the
+    last `window` up to its own. `gate` ([T, n_q * dh], rows may be strided),
+    where the model gates the attention's output: the result is multiplied by
+    its sigmoid. f32 out.
     """
     scale = dh**-0.5 if scale is None else scale
     if n_q % n_kv or geom.kv_width != n_kv * dh:
         raise ValueError("the slab's geometry is not this model's")
+    T = q.numel() // (n_q * dh)
     q = q.reshape(-1).contiguous()
+    if window:
+        lo = max(lo, S - T + 1 - window)
     span = S - lo
     nsp = max(1, triton.cdiv(span, DECODE_ATTN_CHUNK))
     chunk = triton.cdiv(span, nsp)
     G = n_q // n_kv
-    out = torch.empty(n_q * dh, dtype=torch.float32, device=q.device)
+    out = torch.empty(T * n_q * dh, dtype=torch.float32, device=q.device)
     direct = nsp == 1
     part = (
         out
         if direct
-        else torch.empty(n_q * nsp * dh, dtype=torch.float32, device=q.device)
+        else torch.empty(T * n_q * nsp * dh, dtype=torch.float32, device=q.device)
     )
     ml = (
         out
         if direct
-        else torch.empty(n_q * nsp * 2, dtype=torch.float32, device=q.device)
+        else torch.empty(T * n_q * nsp * 2, dtype=torch.float32, device=q.device)
     )
     kr = layer_slab[geom.region_offset(0, 0) :]
     vr = layer_slab[geom.region_offset(1, 0) :]
+    has_gate = gate is not None
+    if has_gate and gate.stride(-1) != 1:
+        raise ValueError("the gate's rows must be contiguous")
+    g = gate if has_gate else q
+    g_stride = gate.stride(0) if has_gate and gate.dim() == 2 else 0
     _attn_decode_gqa_kernel[(n_kv, nsp)](
         q,
         kr,
         vr,
         part,
         ml,
+        g,
+        g_stride,
         lo,
         S,
+        T,
+        window or 0,
         chunk,
         float(scale),
         NQ=n_q,
         NKV=n_kv,
         DH=dh,
-        GP=max(16, _pow2(G)),
+        GP=max(16, _pow2(T * G)),
         HPG=geom.region_w // dh,
         REGION_STRIDE_K=geom.region_stride,
         REGION_W=geom.region_w,
         BS=32,
         DIRECT=direct,
+        HAS_GATE=has_gate,
         num_warps=4,
     )
     if not direct:
-        _attn_decode_reduce_kernel[(n_q,)](part, ml, out, nsp, DH=dh, BSP=_pow2(nsp))
-    return out.reshape(1, n_q * dh)
+        _attn_decode_reduce_kernel[(T * n_q,)](
+            part,
+            ml,
+            out,
+            g,
+            g_stride,
+            nsp,
+            NQ=n_q,
+            DH=dh,
+            BSP=_pow2(nsp),
+            HAS_GATE=has_gate,
+        )
+    return out.reshape(T, n_q * dh)

@@ -9,6 +9,7 @@
 #   make bench           Prefill timing at 1024, 2048 and 4096 tokens
 #   make bench-igpu      The same for the iGPU prefill
 #   make test            The host steps and the decode's pieces against PyTorch
+#   make serve           An OpenAI-compatible endpoint (http://127.0.0.1:8000/v1) for OpenCode
 #
 #   make run ENGINE=igpu DECODE=gpu   the prefill on the iGPU as well
 #
@@ -28,7 +29,7 @@ AIR_SRC    :=
 
 include $(dir $(lastword $(MAKEFILE_LIST)))../llm_q4nx/q4nx.mk
 
-.PHONY: bench bench-igpu test
+.PHONY: bench bench-igpu test serve
 
 bench: preflight
 	@cd $(shared) && $(PYTHON) -m muse_superkernel.prefill bench --lengths 1024,2048,4096
@@ -37,4 +38,8 @@ bench-igpu: preflight
 	@cd $(shared) && $(PYTHON) -m muse_superkernel.igpu_prefill bench --lengths 1024,2048,4096
 
 test:
-	@cd $(shared) && $(PYTHON) test_muse_superkernel_host.py && $(PYTHON) test_muse_superkernel_decode.py
+	@cd $(shared) && $(PYTHON) test_muse_superkernel_host.py && $(PYTHON) test_muse_superkernel_decode.py \
+	  && $(PYTHON) test_muse_chat.py
+
+serve: preflight
+	@$(PYTHON) serve.py

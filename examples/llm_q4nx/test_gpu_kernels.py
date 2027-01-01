@@ -502,6 +502,24 @@ def _gemm_w4a8(G, dev):
     return ok
 
 
+def _gemv_rows(G, w, wf, K, N):
+    """`gemv_rows_q4nx` against the product on the weight's values `wf` [K, n]
+    (the first n of its N rows): fewer rows than a launch takes, as many, and
+    more (two launches); on an RDNA3 device a Codec M weight's rows past
+    GEMV_ROWS take the matrix-core GEMV, up to its ROWS_MAX a launch and more
+    in two."""
+    import gluon_kernels
+
+    ok = True
+    top = gluon_kernels.ROWS_MAX
+    for M in (1, 3, G.GEMV_ROWS, G.GEMV_ROWS + 3, top, top + 5):
+        x = torch.randn(M, K, device=wf.device)
+        ref = (x.to(torch.bfloat16).double() @ wf.double()).float()
+        got = G.gemv_rows_q4nx(x, w)[:, : wf.shape[1]]
+        ok &= check(f"gemv rows K={K} N={N} M={M}", got, ref, tol=1e-4)
+    return ok
+
+
 def _codec_r(G, dev):
     """Codec R: the same values as the Codec B it came from, and its GEMV and
     GEMM against torch on those values.
@@ -534,6 +552,8 @@ def _codec_r(G, dev):
         x = torch.randn(1, K, device=dev)
         ref = x.to(torch.bfloat16).float() @ G.dequant_q4nx(head_r).to(dev)
         ok &= check(f"gemv K={K} N={N}", G.gemv_q4nx(x, w)[:, :n], ref, tol=1e-4)
+        if N < 262144:  # the head's rows are the decode's, one at a time
+            ok &= _gemv_rows(G, w, G.dequant_q4nx(head_r).to(dev), K, N)
     for inter in (6144, 12288):
         gu = torch.randn(1, 2 * inter, device=dev)
         down = _random_q4nx(G, D, inter, "cpu").to_codec_r().to(dev)
@@ -568,29 +588,37 @@ def _codec_r(G, dev):
 
 
 def _random_q4k_blocks(gen, N, K):
-    """FastFlowLM Q4_K blocks `[N / 32, K / 256, 4736]` of random codes, with
-    d and dmin of either sign and magnitudes a model has."""
+    """llama.cpp Q4_K blocks of 32 rows `[N / 32, K / 256, 4608]` of random
+    codes, with f16 d and dmin of either sign and magnitudes a model has."""
     nbi, nbj = N // 32, K // 256
-    b = torch.randint(0, 256, (nbi, nbj, 4736), dtype=torch.uint8, generator=gen)
-    dm = (torch.randn(nbi, nbj, 64, generator=gen) * 1e-3).to(torch.bfloat16)
-    b[..., 4608:] = dm.view(torch.uint8).view(nbi, nbj, 128)
-    return b
+    b = torch.randint(0, 256, (nbi, nbj, 32, 144), dtype=torch.uint8, generator=gen)
+    dm = (torch.randn(nbi, nbj, 32, 2, generator=gen) * 1e-3).to(torch.float16)
+    b[..., :4] = dm.view(torch.uint8).view(nbi, nbj, 32, 4)
+    return b.reshape(nbi, nbj, 4608)
 
 
 def _q4k_values(b, N, K):
     """The weights `[N, K]` Q4_K blocks hold, from the block layout itself in
-    float64: d * sc * q + dmin * m."""
+    float64: d * sc * q - dmin * m, the 6-bit codes as llama.cpp's
+    get_scale_min_k4 unpacks them."""
     nbi, nbj = N // 32, K // 256
-    b = b.view(nbi, nbj, 4736)
-    sc = b[..., :256].double().view(nbi, nbj, 8, 32)  # [grp][row]
-    mn = b[..., 256:512].double().view(nbi, nbj, 8, 32)
-    q = b[..., 512:4608].view(nbi, nbj, 256, 16)  # [col][byte]: rows 2k, 2k + 1
-    q = torch.stack([q & 0xF, q >> 4], -1).view(nbi, nbj, 256, 32).double()
-    dd = b[..., 4608:].contiguous().view(torch.bfloat16).double().view(nbi, nbj, 2, 32)
-    s = (dd[:, :, 0, None, :] * sc).repeat_interleave(32, 2)  # [i, j, col, row]
-    m = (dd[:, :, 1, None, :] * mn).repeat_interleave(32, 2)
-    w = q * s + m  # [i, j, col, row]
-    return w.permute(0, 3, 1, 2).reshape(N, K)
+    b = b.view(nbi, nbj, 32, 144).permute(0, 2, 1, 3)  # [i, row, j, 144]
+    dd = b[..., :4].contiguous().view(torch.float16).double()  # [.., 2]
+    q = b[..., 4:16].long()
+    sc, mn = [], []
+    for g in range(8):
+        if g < 4:
+            sc.append(q[..., g] & 63)
+            mn.append(q[..., g + 4] & 63)
+        else:
+            sc.append((q[..., g + 4] & 15) | ((q[..., g - 4] >> 6) << 4))
+            mn.append((q[..., g + 4] >> 4) | ((q[..., g] >> 6) << 4))
+    sc, mn = torch.stack(sc, -1).double(), torch.stack(mn, -1).double()
+    qs = b[..., 16:].reshape(nbi, 32, nbj, 4, 32)
+    nib = torch.stack([qs & 15, qs >> 4], 4).reshape(nbi, 32, nbj, 8, 32).double()
+    w = dd[..., 0, None, None] * sc[..., None] * nib
+    w = w - dd[..., 1, None, None] * mn[..., None]
+    return w.reshape(N, K)
 
 
 def _codec_m(G, dev):
@@ -598,19 +626,35 @@ def _codec_m(G, dev):
     define (computed from the block layout, not through `dequant_q4nx`); its
     GEMV and SiLU GLU at Muse Glimmer's widths; and the post-norm with a next
     norm of its own epsilon."""
-    print("\nCodec M  Q4_K blocks by row: q4k_to_codec_m, gemv_q4nx")
+    print("\nCodec M  llama.cpp Q4_K by row: q4k_to_codec_m, gemv_q4nx")
     ok = True
     gen = torch.Generator().manual_seed(7)
+    try:  # the reference itself against llama.cpp's dequantization
+        from gguf import GGMLQuantizationType, quants
+
+        b = _random_q4k_blocks(gen, 64, 512)
+        rows = b.view(2, 2, 32, 144).permute(0, 2, 1, 3).reshape(64, 288).numpy()
+        ref = quants.dequantize(rows, GGMLQuantizationType.Q4_K)
+        ok &= check(
+            "reference vs gguf",
+            _q4k_values(b, 64, 512),
+            torch.from_numpy(ref).double(),
+            tol=1e-6,
+        )
+    except ImportError:
+        print("  reference vs gguf: no gguf package, skipped")
     for K, N in ((6656, 128), (4096, 64), (19968, 64), (256, 32)):
         b = _random_q4k_blocks(gen, N, K)
         want = _q4k_values(b, N, K)
         w = G.q4k_to_codec_m(b, N, K)
-        # (float32 values: d * sc * q and dmin * m are exact, their sum rounds)
+        # (float32 values: d * sc * q and dmin * m are exact, their difference
+        # rounds)
         ok &= check(f"K={K} N={N} values", G.dequant_q4nx(w).T, want, tol=1e-6)
         x = torch.randn(1, K, device=dev)
         ref = x.to(torch.bfloat16).double() @ want.T.to(dev)
         got = G.gemv_q4nx(x, w.to(dev))
         ok &= check(f"gemv K={K} N={N}", got, ref.float(), tol=1e-4)
+        ok &= _gemv_rows(G, w.to(dev), want.T.to(dev), K, N)
     inter, D_ = 19968, 256
     down = G.q4k_to_codec_m(_random_q4k_blocks(gen, D_, inter), D_, inter).to(dev)
     gu = torch.randn(1, 2 * inter, device=dev)
@@ -618,6 +662,12 @@ def _codec_m(G, dev):
     ref = G.gemv_q4nx(act, down)
     got = G.gemv_q4nx(gu, down, glu_in=True, act="silu")
     ok &= check(f"silu -> down K={inter} fused", got, ref, tol=1e-4)
+    for M in (3, 9):  # the rows GEMV's GLU: on the Triton kernel, then the WMMA one
+        gu = torch.randn(M, 2 * inter, device=dev)
+        act = torch.nn.functional.silu(gu[:, :inter]) * gu[:, inter:]
+        ref = G.gemv_rows_q4nx(act, down)
+        got = G.gemv_rows_q4nx(gu, down, glu_in=True, act="silu")
+        ok &= check(f"silu -> down rows M={M} fused", got, ref, tol=1e-4)
 
     # The GEMM (a prefill's rows) against the bf16 product on the blocks'
     # values. Past 1024 rows the programs go a group of row blocks at a time
@@ -761,6 +811,40 @@ def _dense_attn_decode(G, dev):
             want = (p[:, None, :] @ vh)[:, 0].reshape(1, -1)
             got = G.attn_decode_gqa(q.to(dev), slab_d[1], geom, nq, nkv, dh, S, lo=lo)
             ok &= check(f"{name} S={S} lo={lo}", got.cpu(), want, 1e-2)
+        # T tokens at once (a speculative decode's verification), each seeing
+        # the rows up to its own; with a window, its own last `win`.
+        for S, T, win in (
+            (5, 4, None),
+            (300, 3, None),
+            (1500, 4, None),
+            (1500, 4, 700),
+        ):
+            q = torch.randn(T, nq * dh, generator=g)
+            want = []
+            for t in range(T):
+                end = S - T + t + 1
+                lo = max(0, end - win) if win else 0
+                K = gather(slab, 1, K_REGION, geom, end)[lo:].float()
+                V = gather(slab, 1, V_REGION, geom, end)[lo:].float()
+                G_ = nq // nkv
+                kh = K.view(-1, nkv, dh).repeat_interleave(G_, 1).transpose(0, 1)
+                vh = V.view(-1, nkv, dh).repeat_interleave(G_, 1).transpose(0, 1)
+                p = torch.softmax((kh @ q[t].view(nq, dh, 1))[..., 0] * dh**-0.5, -1)
+                want.append((p[:, None, :] @ vh)[:, 0].reshape(-1))
+            want = torch.stack(want)
+            got = G.attn_decode_gqa(
+                q.to(dev), slab_d[1], geom, nq, nkv, dh, S, window=win
+            )
+            ok &= check(f"{name} S={S} T={T} window={win}", got.cpu(), want, 1e-2)
+            # the output gate, taken where the result is stored: a strided
+            # slice of a wider row, as a projection gives it
+            y = torch.randn(T, 3 * nq * dh, device=dev)
+            gate = y[:, nq * dh : 2 * nq * dh]
+            gated = G.attn_decode_gqa(
+                q.to(dev), slab_d[1], geom, nq, nkv, dh, S, window=win, gate=gate
+            )
+            want_g = got * torch.sigmoid(gate)
+            ok &= check(f"{name} S={S} T={T} gated", gated, want_g, 1e-5)
     return ok
 
 
@@ -788,6 +872,14 @@ def _dense_attn_prefill(G, dev):
             q.half(), k.half(), v.half(), 32, 128, window=win, n_kv=2
         )
         ok &= check(f"muse-glimmer N={N} window={win}", got, want, 1e-2)
+        # the last 200 rows as queries over all the keys: a prompt continued
+        # from a cache
+        got = G.attn_prefill_fa(
+            q[-200:].half(), k.half(), v.half(), 32, 128, window=win, n_kv=2
+        )
+        ok &= check(
+            f"muse-glimmer last 200 of {N} window={win}", got, want[-200:], 1e-2
+        )
     return ok
 
 

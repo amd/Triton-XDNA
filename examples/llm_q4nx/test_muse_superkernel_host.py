@@ -218,48 +218,37 @@ def test_glu_pack(t):
 def test_q4k_pack_b():
     g = rng(4)
     nrb, ncb = 8, 6
-    blocks = g.integers(0, 256, (nrb, ncb, W.Q4K_BYTES), dtype=np.uint8)
-    dm = blocks[:, :, 4608:].view(np.uint16)
-    dm[:] = bf16_bits(g.standard_normal(dm.shape).astype(np.float32) * 0.01)
+    blocks = g.integers(0, 256, (nrb, ncb, 32, W.Q4K_ROW), dtype=np.uint8)
+    dd = (g.standard_normal((nrb, ncb, 32, 2)) * 0.01).astype(np.float16)
+    blocks[..., :4] = dd.view(np.uint8)
+    blocks = blocks.reshape(nrb, ncb, W.Q4K_BYTES)
     npc, kp, tn = 224, 1536, PAN
     dst = np.zeros(npc // tn * (kp // 64) * tn * 72, np.uint8)
     H.q4k_pack_b(blocks, 0, kp, 0, npc, tn, dst)
-    # the weights: q * bf16(d * sc) + bf16(dmin * m) per group of 32 columns (the cores' dq4k_bfp16)
-    b = blocks.reshape(nrb, ncb, W.Q4K_BYTES)
-    sc = (
-        b[..., :256]
-        .reshape(nrb, ncb, 8, 32)
-        .transpose(0, 3, 1, 2)
-        .reshape(nrb * 32, ncb * 8)
-        .astype(np.float32)
+    # the weights: q * bf16(d * sc) + bf16(-dmin * m) per group of 32 columns (the cores' dq4k_bfp16), the 6-bit
+    # codes as llama.cpp's get_scale_min_k4 unpacks them
+    b = blocks.reshape(nrb, ncb, 32, W.Q4K_ROW).transpose(
+        0, 2, 1, 3
+    )  # [rb, row, cb, 144]
+    q12 = b[..., 4:16].astype(np.int64)
+    sc = np.stack(
+        [q12[..., j] & 63 for j in range(4)]
+        + [(q12[..., j + 4] & 15) | ((q12[..., j - 4] >> 6) << 4) for j in range(4, 8)],
+        -1,
     )
-    mn = (
-        b[..., 256:512]
-        .reshape(nrb, ncb, 8, 32)
-        .transpose(0, 3, 1, 2)
-        .reshape(nrb * 32, ncb * 8)
-        .astype(np.float32)
+    mn = np.stack(
+        [q12[..., j + 4] & 63 for j in range(4)]
+        + [(q12[..., j + 4] >> 4) | ((q12[..., j] >> 6) << 4) for j in range(4, 8)],
+        -1,
     )
-    qb = b[..., 512:4608].reshape(nrb, ncb, 256, 16)
-    q = (
-        np.stack([qb & 15, qb >> 4], -1)
-        .transpose(0, 3, 4, 1, 2)
-        .reshape(nrb * 32, ncb * 256)
-        .astype(np.float32)
-    )
-
-    def per_row(a):
-        return (
-            bf16_values(a.copy().view(np.uint16))
-            .numpy()
-            .reshape(nrb, ncb, 32)
-            .transpose(0, 2, 1)
-            .reshape(nrb * 32, ncb)
-        )
-
-    d, dmin = per_row(b[..., 4608:4672]), per_row(b[..., 4672:4736])
+    sc = sc.reshape(nrb * 32, ncb * 8).astype(np.float32)
+    mn = mn.reshape(nrb * 32, ncb * 8).astype(np.float32)
+    qs = b[..., 16:].reshape(nrb, 32, ncb, 4, 32)
+    q = np.stack([qs & 15, qs >> 4], 4).reshape(nrb * 32, ncb * 256).astype(np.float32)
+    d = b[..., 0:2].copy().view(np.float16).astype(np.float32).reshape(nrb * 32, ncb)
+    dmin = b[..., 2:4].copy().view(np.float16).astype(np.float32).reshape(nrb * 32, ncb)
     scale = bf16_values(bf16_bits(np.repeat(d, 8, 1) * sc)).numpy()
-    mins = bf16_values(bf16_bits(np.repeat(dmin, 8, 1) * mn)).numpy()
+    mins = bf16_values(bf16_bits(-np.repeat(dmin, 8, 1) * mn)).numpy()
     wv = torch.from_numpy(q * np.repeat(scale, 32, 1) + np.repeat(mins, 32, 1))[
         :npc, :kp
     ]
@@ -271,6 +260,23 @@ def test_q4k_pack_b():
                 dst, (nt * kt + s) * tn * 72, 64, rows=tn
             )
     assert_bfp_close(got, wv, extra=2.0**-8)
+
+
+def test_gguf_blocks_values():
+    """`model.q4k_values` (what the GEMMs' weights are checked against) against llama.cpp's own dequantization,
+    on random blocks laid out as `Weights.blocks` hands them out."""
+    gq = pytest.importorskip("gguf.quants")
+    from gguf import GGMLQuantizationType as QT
+
+    g = rng(9)
+    nrb, ncb = 3, 2
+    rows = g.integers(0, 256, (nrb * 32, ncb, W.Q4K_ROW), dtype=np.uint8)
+    dd = (g.standard_normal((nrb * 32, ncb, 2)) * 0.01).astype(np.float16)
+    rows[..., :4] = dd.view(np.uint8)
+    want = gq.dequantize(rows.reshape(nrb * 32, -1), QT.Q4_K)
+    blocks = rows.reshape(nrb, 32, ncb, W.Q4K_ROW).transpose(0, 2, 1, 3)
+    got = W.q4k_values(np.ascontiguousarray(blocks).reshape(nrb, ncb, W.Q4K_BYTES))
+    np.testing.assert_allclose(got, want, rtol=1e-6, atol=1e-7)
 
 
 @pytest.mark.parametrize("t", [128, 77])

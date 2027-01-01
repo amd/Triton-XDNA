@@ -217,8 +217,9 @@ runs:
         if [ "$SCOPE" = "nightly" ]; then
           hf_examples="gpt2 qwen2_5"
         fi
-        # The LLM sections below import transformers; the Muse tests run on pytest.
-        pip install --no-cache-dir transformers numpy ml_dtypes pytest
+        # The LLM sections below import transformers; the Muse tests run on pytest
+        # and read Meta's GGUF (Q4_K weights, the DFlash drafter) with gguf.
+        pip install --no-cache-dir transformers numpy ml_dtypes pytest gguf
         export DEVICE SCOPE hf_examples
 
         # Each section runs in its own `bash -e`, so one that fails does not

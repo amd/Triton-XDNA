@@ -1,6 +1,6 @@
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # SPDX-License-Identifier: MIT
-"""Muse Glimmer 1.5 30B in PyTorch, float32 on the CPU, from the bundle's dequantized weights: the reference the
+"""Muse Glimmer 1.5 30B in PyTorch, float32 on the CPU, from the model's dequantized weights: the reference the
 NPU prefill is checked against (`prefill.py run`).
 
 `forward(ids)` gives the hidden states after the last layer; `logits(h)` the softcapped logits of a final row.

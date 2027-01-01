@@ -36,6 +36,7 @@ from fp_superkernel.host import (  # noqa: E402
     _vexp,
     launch,
 )
+from gpu_kernels import _q4k_scale_min  # noqa: E402
 
 PAN = 112  # a run-time shape GEMM's C panel width (tn)
 GA = 4608  # one 64 x 64 bfp16 tile, bytes
@@ -614,30 +615,32 @@ def _zero(D, n, BL: tl.constexpr):
 def _q4k_pack_b(
     B, ncb, rb0, cb0, nrb, k0, npc, n0, kt, D, n4, TN: tl.constexpr, NCBR: tl.constexpr
 ):
-    """One Q4_K block (rb, cb): its 32 columns' 256 K dequantized and packed (rt_hostops.c q4k_pack_b), 8
-    columns at a time."""
+    """One block of 32 rows (rb, cb): its rows' 256 K dequantized and packed (rt_hostops.c q4k_pack_b, the
+    cores' dq4k_bfp16: q * bf16(d * sc) + bf16(-dmin * m)), 8 rows at a time. A row's 144 bytes are llama.cpp's
+    Q4_K block: f16 d and dmin, the 12 scale bytes, then the nibbles, columns l and l + 32 of each 64 in a byte.
+    """
     rb = rb0 + tl.program_id(0)
     cb = cb0 + tl.program_id(1) // 8
     g = tl.program_id(1) % 8  # (a program per 32 K: the code of one stays small)
     if rb < nrb:
-        s = B + (rb.to(tl.int64) * ncb + cb) * 4736
+        s = B + (rb.to(tl.int64) * ncb + cb) * 4608
         e8 = tl.arange(0, 8)[:, None]
-        S = (s + 4608).to(tl.pointer_type(tl.uint16))
         gb = TN * 64 * 9 // 8
         for n8 in range(n4):  # (n4 = 4 at run time: loops llc does not unroll whole)
             nn = n8 * 8 + tl.arange(0, 8)[None, :]
-            sf = _bf2f(tl.load(S + nn))
-            mf = _bf2f(tl.load(S + 32 + nn))
+            row = s + nn * 144
+            dp = row.to(tl.pointer_type(tl.float16))
+            sc, mn = _q4k_scale_min(row + 4, g)
             n = rb * 32 + nn - n0
             nlive = (n >= 0) & (n < npc)
             nc = tl.where(nlive, n, 0)
-            ss = _bf2f(_f2bf(tl.load(s + g * 32 + nn).to(tl.float32) * sf))
-            mm = _bf2f(_f2bf(tl.load(s + 256 + g * 32 + nn).to(tl.float32) * mf))
+            ss = _bf2f(_f2bf(sc.to(tl.float32) * tl.load(dp).to(tl.float32)))
+            mm = _bf2f(_f2bf(-mn.to(tl.float32) * tl.load(dp + 1).to(tl.float32)))
             c0 = mm - 128.0 * ss
             for k8 in range(n4):
                 kk = g * 32 + k8 * 8
-                qb = tl.load(s + 512 + (kk + e8) * 16 + nn // 2).to(tl.int32)
-                v = (qb >> (4 * (nn & 1))) & 15
+                qb = tl.load(row + 16 + 32 * (g // 2) + k8 * 8 + e8).to(tl.int32)
+                v = (qb >> (4 * (g % 2))) & 15
                 w = tl.fma(128.0 + v.to(tl.float32), ss, c0)
                 k = cb * 256 + kk - k0
                 off = ((nc // TN).to(tl.int64) * kt + k // 64) * gb + (
@@ -1063,8 +1066,9 @@ def glu_pack(srcs, mp, t, unit, u0, u1, ic, kt, dst):
 
 
 def q4k_pack_b(blocks, k0, kp, n0, npc, tn, dst):
-    """rt_hostops.c q4k_pack_b: Q4_K blocks (uint8 [nrb, ncb, 4736]) rows [n0, n0 + npc), columns [k0, k0 + kp)
-    dequantized (as the cores' dq4k_bfp16) and packed as the GEMM's bfp16 B `dst`."""
+    """rt_hostops.c q4k_pack_b: Q4_K blocks (uint8 [nrb, ncb, 4608], `model.Weights.blocks`) rows [n0, n0 + npc),
+    columns [k0, k0 + kp) dequantized (as the cores' dq4k_bfp16) and packed as the GEMM's bfp16 B `dst`.
+    """
     nrb, ncb = blocks.shape[:2]
     kt = kp // 64
     nbytes = npc // tn * kt * (tn * 64 * 9 // 8)
@@ -1153,6 +1157,29 @@ def qkv_post_fa(
         ROPE=rope,
     )
     go(_v_t_fa, (nr // 8, nkv), Ptr(v_out), Ptr(kvp), R, t, nb, NKV=nkv)
+
+
+@triton.jit
+def _kv_pack_k(KO, KVP, R, t, nb, NKV: tl.constexpr):
+    """K rows (bf16 bits, already normed and roped) into the attention's operand, as _qkv_post_fa packs them."""
+    r = tl.program_id(0)
+    DH: tl.constexpr = 128
+    OP: tl.constexpr = 9216
+    row = R + r
+    for h in range(NKV):
+        P = KVP + (h * nb + row // 64).to(tl.int64) * 2 * OP
+        P += _fa_off(row % 64, 0, 16, False)
+        G = KO + r.to(tl.int64) * NKV * DH + h * DH
+        _head_pack(G, None, G, G, G, 1.0, 1.0, P, False, False, DH, r < t)
+
+
+def kv_pack(k_rows, v_rows, R, t, nb, nkv, kvp):
+    """Rows R + r, r in [0, t), of a cache's K and V (bf16 bits [t, nkv 128]) into kvp [nkv][nb][K | V^T][9216
+    B], as qkv_post_fa writes the rows it computes: the same operand from the same bf16 values. R is a 64-row
+    block's first row; the rest of the last block is zero."""
+    nr = -(-t // 64) * 64
+    go(_kv_pack_k, (nr,), Ptr(k_rows), Ptr(kvp), R, t, nb, NKV=nkv)
+    go(_v_t_fa, (nr // 8, nkv), Ptr(v_rows), Ptr(kvp), R, t, nb, NKV=nkv)
 
 
 def fa_o_pack(pa, nb, nq, qmap, R, t, gate, rd, kp, dsts):
