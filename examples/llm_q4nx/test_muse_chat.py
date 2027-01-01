@@ -202,3 +202,29 @@ def test_sample():
 
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-q"]))
+
+
+def _engine(main, side, npu=True):
+    """An Engine with only its slots (no weights): `main` and `side` the tokens their caches hold."""
+    e = object.__new__(C.Engine)
+    e.npu = object() if npu else None
+    e.slots = [C._Slot(None, 32768, True), C._Slot(None, C.Engine.SIDE_LEN, False)]
+    e.slots[0].cached, e.slots[1].cached = list(main), list(side)
+    return e
+
+
+def test_slot_choice():
+    conv = list(range(6000))
+    e = _engine(conv, [])
+    # a short side request that shares only the first tokens: the side slot, the conversation kept
+    assert e._choose(conv[:40] + [-1] * 600) is e.slots[1]
+    # the conversation continued: the main slot, which holds it
+    assert e._choose(conv + [-2] * 300) is e.slots[0]
+    # a new long prompt: the main slot, whose prefill runs on the NPU
+    assert e._choose([-3] * 5000) is e.slots[0]
+    # the side request again, once the side slot holds it: there again
+    e.slots[1].cached = conv[:40] + [-1] * 600
+    assert e._choose(conv[:40] + [-1] * 620) is e.slots[1]
+    # a prompt longer than the side slot holds: the main one
+    e = _engine(conv, [])
+    assert e._choose([-5] * (C.Engine.SIDE_LEN + 100)) is e.slots[0]

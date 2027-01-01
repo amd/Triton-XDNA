@@ -64,9 +64,8 @@ def gemm_op(M, kind):
 
 
 def attn_call(v):
-    """The constexprs of `attention.flash_attn` for variant v ((seq, window, q0, q1, rows))."""
-    kw = TA.config(v[0], M.NQ, M.NKV, M.DH, *v[1:])
-    return dict(kw, S=TA.SCHEDULE)
+    """The constexprs of variant v's kernel (`attention.call`)."""
+    return dict(TA.call(v)[2], S=TA.SCHEDULE)
 
 
 def build(out_dir):
@@ -105,7 +104,8 @@ def build(out_dir):
         qp = torch.empty(M.NQ * rows // 64 * 2 * TA.BW.value, dtype=i8)
         kvp = torch.empty(M.NKV * rows // 64 * 4 * TA.BW.value, dtype=i8)
         pa = torch.empty(rows * M.NQ * M.DH * 9 // 8, dtype=i8)
-        spec.op(nm, nm, seq, (TA.flash_attn, (qp, kvp, pa), attn_call(v), ("pa",)))
+        kernel, scalars, _ = TA.call(v)
+        spec.op(nm, nm, seq, (kernel, (qp, kvp, pa, *scalars), attn_call(v), ("pa",)))
         print("built", elf, f"{time.time() - t0:.0f} s", flush=True)
     spec.save(out, NAME)
     return out / f"{NAME}.ops.json"

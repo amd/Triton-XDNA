@@ -12,7 +12,9 @@ tl.extra.air.extern; the per-row arithmetic between them (the merge factors) is 
 below are those of flash_attn_bfp16's bodies, in their order.
 
 A kernel is built per variant (seq, window, q0, q1, rows): the keys [0, seq), the queries [q0, q1), a sliding
-window or none, the operands laid out for `rows` rows. A prompt runs in blocks (`blocks`), each in one or two
+window or none, the operands laid out for `rows` rows. A continuation's halves whose keys a memtile holds take a
+run-time build instead (`flash_attn_rt`, ("rt", q passes, window, key cap, rows)): one per number of q passes and
+cap, its first q pass a scalar. A prompt runs in blocks (`blocks`), each in one or two
 halves (`half_rows`), a half taking the causal or windowed kernel of its rows (`runs`); `variants` lists every
 kernel a prompt up to the longest takes.
 """
@@ -407,6 +409,216 @@ def _pair(
     )
 
 
+@triton.constexpr_function
+def _chan(name, sfx):
+    """Channel `name` of a run-time build's instance (sfx "_0" / "_1"), or the one channel of that name."""
+    return f"{name}{sfx}"
+
+
+@triton.jit
+def _qpass(
+    lx,
+    seg_x,
+    tx,
+    ty,
+    qs,
+    kb,
+    vb0,
+    vb1,
+    g_t,
+    gp0,
+    gp1,
+    up,
+    sp,
+    ka,
+    rep,
+    mt,
+    rsb,
+    cst,
+    mga,
+    up_c,
+    sp_c,
+    up_s,
+    rc,
+    rl,
+    st,
+    inv,
+    r,
+    CPS: tl.constexpr,
+    WB: tl.constexpr,
+    FILL: tl.constexpr,
+    STREAM: tl.constexpr,
+    CL: tl.constexpr,
+    CH: tl.constexpr,
+    RT: tl.constexpr,
+    CUP: tl.constexpr,
+    CSP: tl.constexpr,
+    G2L: tl.constexpr,
+):
+    """A core's q pass lx: its chunks, then the cascade's merge (CUP, CSP, G2L: the instance's cascade and output
+    channels)."""
+    air.call(ZERO, gp0)
+    air.call(ZERO, gp1)
+    tl.store(sp + r, tl.full([64], 0.0, tl.bfloat16))
+    tl.store(up + r, tl.full([64], FILL, tl.bfloat16))
+    air.ChannelGet("Q2L1", qs, indices=[seg_x, ty, tx], sizes=[9216])
+    if STREAM:
+        # every pair of [CL, CH); _chunk skips the blocks out of the q block's view
+        for c2 in range(CL // 2, CH // 2):
+            _pair(
+                c2,
+                lx,
+                seg_x,
+                tx,
+                ty,
+                qs,
+                kb,
+                vb0,
+                vb1,
+                g_t,
+                gp0,
+                gp1,
+                up,
+                sp,
+                ka,
+                rep,
+                mt,
+                rsb,
+                cst,
+                WB,
+            )
+    elif RT:
+        # a run-time build's pass: the pairs up to its diagonal; with a window, those the memtile relays
+        for c2 in range(lx // 2 + 1):
+            if WB:
+                if c2 * 2 + 1 + WB // 4 >= lx:
+                    _pair(
+                        c2,
+                        lx,
+                        seg_x,
+                        tx,
+                        ty,
+                        qs,
+                        kb,
+                        vb0,
+                        vb1,
+                        g_t,
+                        gp0,
+                        gp1,
+                        up,
+                        sp,
+                        ka,
+                        rep,
+                        mt,
+                        rsb,
+                        cst,
+                        WB,
+                    )
+            else:
+                _pair(
+                    c2,
+                    lx,
+                    seg_x,
+                    tx,
+                    ty,
+                    qs,
+                    kb,
+                    vb0,
+                    vb1,
+                    g_t,
+                    gp0,
+                    gp1,
+                    up,
+                    sp,
+                    ka,
+                    rep,
+                    mt,
+                    rsb,
+                    cst,
+                    WB,
+                )
+    else:
+        for c2 in range(CPS // 2):
+            # the pairs the memtile relays in this pass (c_lo, nch): nested branches
+            if c2 * 2 <= lx:
+                if WB:
+                    if c2 * 2 + 1 + WB // 4 >= lx:
+                        _pair(
+                            c2,
+                            lx,
+                            seg_x,
+                            tx,
+                            ty,
+                            qs,
+                            kb,
+                            vb0,
+                            vb1,
+                            g_t,
+                            gp0,
+                            gp1,
+                            up,
+                            sp,
+                            ka,
+                            rep,
+                            mt,
+                            rsb,
+                            cst,
+                            WB,
+                        )
+                else:
+                    _pair(
+                        c2,
+                        lx,
+                        seg_x,
+                        tx,
+                        ty,
+                        qs,
+                        kb,
+                        vb0,
+                        vb1,
+                        g_t,
+                        gp0,
+                        gp1,
+                        up,
+                        sp,
+                        ka,
+                        rep,
+                        mt,
+                        rsb,
+                        cst,
+                        WB,
+                    )
+    # the cascade: the north stage sends (max, sum, O halves); the others merge, stage 0 finishing
+    if ty == 3:
+        air.ChannelPut(CUP, up, indices=[tx, ty - 1], sizes=[64])
+        air.ChannelPut(CSP, sp, indices=[tx, ty - 1], sizes=[64])
+        air.call(CPUT, gp0)
+        air.call(CPUT, gp1)
+    else:
+        air.ChannelGet(CUP, up_c, indices=[tx, ty], sizes=[64])
+        air.ChannelGet(CSP, sp_c, indices=[tx, ty], sizes=[64])
+        if ty == 0:
+            merge_factors_final(up_c, sp_c, up, sp, up_s, rc, rl, st, inv)
+        else:
+            _merge_factors(up_c, sp_c, up, sp, up_s, rc, rl, st)
+            air.ChannelPut(CUP, up, indices=[tx, ty - 1], sizes=[64])
+            air.ChannelPut(CSP, sp_c, indices=[tx, ty - 1], sizes=[64])
+        air.call(CGET, g_t)
+        air.call(MERGE, g_t, g_t, rc, mga, gp0, rl)
+        if ty == 0:
+            air.call(PK, g_t, ka)  # the packed O half
+            air.ChannelPut(G2L, ka, indices=[tx, 0], sizes=[4608])
+        else:
+            air.call(CPUT, g_t)
+        air.call(CGET, g_t)
+        air.call(MERGE, g_t, g_t, rc, mga, gp1, rl)
+        if ty == 0:
+            air.call(PK, g_t, ka)
+            air.ChannelPut(G2L, ka, indices=[tx, 0], sizes=[4608])
+        else:
+            air.call(CPUT, g_t)
+
+
 @triton.jit
 def core(
     seg_x,
@@ -423,8 +635,13 @@ def core(
     STREAM: tl.constexpr,
     CL: tl.constexpr,
     CH: tl.constexpr,
+    lx0=0,
+    RT: tl.constexpr = 0,
+    NLX: tl.constexpr = 0,
+    SFX: tl.constexpr = "",
 ):
-    """A core of herd_0 (column tx: a q block, row ty: a cascade stage)."""
+    """A core of the herd (column tx: a q block, row ty: a cascade stage). A run-time build's (RT) passes are NLX
+    from lx0, its cascade and output channels those of its instance (SFX)."""
     tx = air.herd_id(0)
     ty = air.herd_id(1)
     g_t = air.alloc(
@@ -460,117 +677,88 @@ def core(
     air.call(INIT, cst)
     r = tl.arange(0, 64)
     for _g in range(NG):
-        for lx in range(LX0, LX1):
-            air.call(ZERO, gp0)
-            air.call(ZERO, gp1)
-            tl.store(sp + r, tl.full([64], 0.0, tl.bfloat16))
-            tl.store(up + r, tl.full([64], FILL, tl.bfloat16))
-            air.ChannelGet("Q2L1", qs, indices=[seg_x, ty, tx], sizes=[9216])
-            if STREAM:
-                # every pair of [CL, CH); _chunk skips the blocks out of the q block's view
-                for c2 in range(CL // 2, CH // 2):
-                    _pair(
-                        c2,
-                        lx,
-                        seg_x,
-                        tx,
-                        ty,
-                        qs,
-                        kb,
-                        vb0,
-                        vb1,
-                        g_t,
-                        gp0,
-                        gp1,
-                        up,
-                        sp,
-                        ka,
-                        rep,
-                        mt,
-                        rsb,
-                        cst,
-                        WB,
-                    )
-            else:
-                for c2 in range(CPS // 2):
-                    # the pairs the memtile relays in this pass (c_lo, nch): nested branches
-                    if c2 * 2 <= lx:
-                        if WB:
-                            if c2 * 2 + 1 + WB // 4 >= lx:
-                                _pair(
-                                    c2,
-                                    lx,
-                                    seg_x,
-                                    tx,
-                                    ty,
-                                    qs,
-                                    kb,
-                                    vb0,
-                                    vb1,
-                                    g_t,
-                                    gp0,
-                                    gp1,
-                                    up,
-                                    sp,
-                                    ka,
-                                    rep,
-                                    mt,
-                                    rsb,
-                                    cst,
-                                    WB,
-                                )
-                        else:
-                            _pair(
-                                c2,
-                                lx,
-                                seg_x,
-                                tx,
-                                ty,
-                                qs,
-                                kb,
-                                vb0,
-                                vb1,
-                                g_t,
-                                gp0,
-                                gp1,
-                                up,
-                                sp,
-                                ka,
-                                rep,
-                                mt,
-                                rsb,
-                                cst,
-                                WB,
-                            )
-            # the cascade: the north stage sends (max, sum, O halves); the others merge, stage 0 finishing
-            if ty == 3:
-                air.ChannelPut("cascade_up", up, indices=[tx, ty - 1], sizes=[64])
-                air.ChannelPut("cascade_sp", sp, indices=[tx, ty - 1], sizes=[64])
-                air.call(CPUT, gp0)
-                air.call(CPUT, gp1)
-            else:
-                air.ChannelGet("cascade_up", up_c, indices=[tx, ty], sizes=[64])
-                air.ChannelGet("cascade_sp", sp_c, indices=[tx, ty], sizes=[64])
-                if ty == 0:
-                    merge_factors_final(up_c, sp_c, up, sp, up_s, rc, rl, st, inv)
-                else:
-                    _merge_factors(up_c, sp_c, up, sp, up_s, rc, rl, st)
-                    air.ChannelPut("cascade_up", up, indices=[tx, ty - 1], sizes=[64])
-                    air.ChannelPut("cascade_sp", sp_c, indices=[tx, ty - 1], sizes=[64])
-                air.call(CGET, g_t)
-                air.call(MERGE, g_t, g_t, rc, mga, gp0, rl)
-                if ty == 0:
-                    air.call(PK, g_t, ka)  # the packed O half
-                    air.ChannelPut("Gp2L2", ka, indices=[tx, 0], sizes=[4608])
-                else:
-                    air.call(CPUT, g_t)
-                air.call(CGET, g_t)
-                air.call(MERGE, g_t, g_t, rc, mga, gp1, rl)
-                if ty == 0:
-                    air.call(PK, g_t, ka)
-                    air.ChannelPut("Gp2L2", ka, indices=[tx, 0], sizes=[4608])
-                else:
-                    air.call(CPUT, g_t)
+        if RT:
+            for lxi in range(NLX):
+                _qpass(
+                    lx0 + lxi,
+                    seg_x,
+                    tx,
+                    ty,
+                    qs,
+                    kb,
+                    vb0,
+                    vb1,
+                    g_t,
+                    gp0,
+                    gp1,
+                    up,
+                    sp,
+                    ka,
+                    rep,
+                    mt,
+                    rsb,
+                    cst,
+                    mga,
+                    up_c,
+                    sp_c,
+                    up_s,
+                    rc,
+                    rl,
+                    st,
+                    inv,
+                    r,
+                    CPS,
+                    WB,
+                    FILL,
+                    STREAM,
+                    CL,
+                    CH,
+                    RT,
+                    _chan("cascade_up", SFX),
+                    _chan("cascade_sp", SFX),
+                    _chan("Gp2L2", SFX),
+                )
+        else:
+            for lx in range(LX0, LX1):
+                _qpass(
+                    lx,
+                    seg_x,
+                    tx,
+                    ty,
+                    qs,
+                    kb,
+                    vb0,
+                    vb1,
+                    g_t,
+                    gp0,
+                    gp1,
+                    up,
+                    sp,
+                    ka,
+                    rep,
+                    mt,
+                    rsb,
+                    cst,
+                    mga,
+                    up_c,
+                    sp_c,
+                    up_s,
+                    rc,
+                    rl,
+                    st,
+                    inv,
+                    r,
+                    CPS,
+                    WB,
+                    FILL,
+                    STREAM,
+                    CL,
+                    CH,
+                    RT,
+                    _chan("cascade_up", SFX),
+                    _chan("cascade_sp", SFX),
+                    _chan("Gp2L2", SFX),
+                )
 
 
 @triton.constexpr_function
@@ -667,10 +855,276 @@ def _gpout(x):
 
 
 @triton.jit
-def flash_attn(
+def _q_feed(
+    qp,
+    u,
+    x,
+    g,
+    lx0,
+    G: tl.constexpr,
+    GQA: tl.constexpr,
+    NLXA: tl.constexpr,
+    LX0: tl.constexpr,
+    NLX: tl.constexpr,
+    RT: tl.constexpr,
+):
+    """Step g's q blocks of instance u's q head for column x: NLX q passes from LX0 (a run-time build's from
+    lx0)."""
+    QW: tl.constexpr = 9216
+    o: tl.constexpr = v_off(
+        (2, G, GQA, NLXA, 4, QW),
+        (u, g % G, g // G, LX0, x, 0),
+        (1, 1, 1, NLX, 1, QW),
+        (2, 1, 0, 3, 4, 5),
+    )
+    air.ChannelPut(
+        _qin(x),
+        qp,
+        indices=[u],
+        offsets=[o[0], o[1], o[2], lx0 if RT else o[3], o[4], o[5]],
+        sizes=v_size(
+            (2, G, GQA, NLXA, 4, QW),
+            (u, g % G, g // G, LX0, x, 0),
+            (1, 1, 1, NLX, 1, QW),
+            (2, 1, 0, 3, 4, 5),
+        ),
+        strides=v_stride(
+            (2, G, GQA, NLXA, 4, QW),
+            (u, g % G, g // G, LX0, x, 0),
+            (1, 1, 1, NLX, 1, QW),
+            (2, 1, 0, 3, 4, 5),
+        ),
+    )
+
+
+@triton.jit
+def _pa_drain(
+    pa,
+    u,
+    x,
+    lx0,
+    G: tl.constexpr,
+    GQA: tl.constexpr,
+    NLXA: tl.constexpr,
+    LX0: tl.constexpr,
+    NLX: tl.constexpr,
+    RT: tl.constexpr,
+):
+    """Instance u's output blocks of column x into pa: NLX q passes from LX0 (a run-time build's from lx0)."""
+    o: tl.constexpr = v_off(
+        (NLXA, 4, 2, G, GQA, 2 * 4608),
+        (LX0, x, u, 0, 0, 0),
+        (NLX, 1, 1, G, GQA, 2 * 4608),
+        (4, 3, 0, 1, 2, 5),
+    )
+    air.ChannelGet(
+        _gpout(x),
+        pa,
+        indices=[u],
+        offsets=[o[0], o[1], lx0 if RT else o[2], o[3], o[4], o[5]],
+        sizes=v_size(
+            (NLXA, 4, 2, G, GQA, 2 * 4608),
+            (LX0, x, u, 0, 0, 0),
+            (NLX, 1, 1, G, GQA, 2 * 4608),
+            (4, 3, 0, 1, 2, 5),
+        ),
+        strides=v_stride(
+            (NLXA, 4, 2, G, GQA, 2 * 4608),
+            (LX0, x, u, 0, 0, 0),
+            (NLX, 1, 1, G, GQA, 2 * 4608),
+            (4, 3, 0, 1, 2, 5),
+        ),
+    )
+
+
+@triton.jit
+def _instance(
+    seg_x,
+    lx0,
+    kc,
+    cl,
+    nr,
+    NG: tl.constexpr,
+    CPS: tl.constexpr,
+    LX0: tl.constexpr,
+    LX1: tl.constexpr,
+    NBUF: tl.constexpr,
+    WB: tl.constexpr,
+    FILL: tl.constexpr,
+    STREAM: tl.constexpr,
+    CL: tl.constexpr,
+    CH: tl.constexpr,
+    KW: tl.constexpr,
+    NWIN: tl.constexpr,
+    PING: tl.constexpr,
+    S: tl.constexpr,
+    RT: tl.constexpr,
+    NLX: tl.constexpr,
+    SFX: tl.constexpr,
+    HERD: tl.constexpr,
+):
+    """A segment instance's code: its memtile buffers, the K|V loads and relays, the q blocks, its herd and the
+    output blocks. A run-time build's relays take the passes' key blocks from the scalars (their bounds computed
+    here, before the loops), its loads the KC blocks up to the last pass's diagonal."""
+    QW: tl.constexpr = 9216
+    NB: tl.constexpr = 2 * CPS
+    NP: tl.constexpr = NLX if RT else LX1 - LX0
+    # a stage's K|V blocks, or under STREAM a window of them (two buffers when they alternate)
+    NL2: tl.constexpr = (1 + PING) if STREAM else NBUF
+    kv_l2 = ()
+    for s in tl.static_range(4):
+        for b in tl.static_range(NL2):
+            kv_l2 = kv_l2 + (
+                air.alloc(
+                    [2 * KW * QW if STREAM else NB * QW],
+                    tl.int8,
+                    memory_space=air.L2,
+                ),
+            )
+    q_l2 = ()
+    for x in tl.static_range(4):
+        q_l2 = q_l2 + (air.alloc([QW], tl.int8, memory_space=air.L2),)
+    gp_l2 = ()
+    for x in tl.static_range(4):
+        gp_l2 = gp_l2 + (air.alloc([2, 4608], tl.int8, memory_space=air.L2),)
+    qs = air.alloc([QW], tl.int8, memory_space=air.L1, per_core=True)
+    kb = air.alloc([QW], tl.int8, memory_space=air.L1, per_core=True)
+    vb0 = air.alloc([BW], tl.int8, memory_space=air.L1, per_core=True)
+    vb1 = air.alloc([BW], tl.int8, memory_space=air.L1, per_core=True)
+    if RT:
+        # pass i's relayed blocks [c_lo, nch) and a step's loaded blocks, in bytes (blocks times K and V^T)
+        lo = ()
+        n = ()
+        for i in tl.static_range(NLX):
+            if WB:
+                lo = lo + (cl[i] * (2 * QW),)
+                n = n + (nr[i] * (2 * QW),)
+            else:
+                lo = lo + (0,)
+                n = n + ((((lx0 + i) // 2 + 1) * 2) * (2 * QW),)
+        load = kc * (2 * QW)
+    # K|V: a kv-head step's blocks of stage s loaded once, relayed per q pass
+    for s in tl.static_range(4):
+        if STREAM:
+            # per step and q pass the same windows of blocks [CL, CH), each loaded and relayed whole
+            for _i in range(NG * (LX1 - LX0) * NWIN // NL2):
+                for b in tl.static_range(NL2):
+                    air.ChannelGet(
+                        _kvin(s),
+                        kv_l2[s * NL2 + b],
+                        indices=[seg_x],
+                        offsets=[0],
+                        sizes=[2 * KW * QW],
+                    )
+                    air.ChannelPut(
+                        _kv2l1(s),
+                        kv_l2[s * NL2 + b],
+                        indices=[seg_x, 0, 0],
+                        offsets=[0],
+                        sizes=[2 * KW * QW],
+                    )
+        elif RT:
+            for _g in range(NG // NBUF):
+                for b in tl.static_range(NBUF):
+                    air.ChannelGet(
+                        _kvin(s),
+                        kv_l2[s * NBUF + b],
+                        indices=[seg_x],
+                        offsets=[0],
+                        sizes=[load],
+                    )
+                    for i in tl.static_range(NLX):
+                        air.ChannelPut(
+                            _kv2l1(s),
+                            kv_l2[s * NBUF + b],
+                            indices=[seg_x, 0, 0],
+                            offsets=[lo[i]],
+                            sizes=[n[i]],
+                            strides=[1],
+                        )
+        elif NBUF == 1:
+            for _g in range(NG):
+                air.ChannelGet(
+                    _kvin(s),
+                    kv_l2[s],
+                    indices=[seg_x],
+                    offsets=[0],
+                    sizes=[NB * QW],
+                )
+                _relay(s, kv_l2[s], seg_x, LX0, LX1, WB)
+        else:
+            for _g2 in range(NG // 2):
+                for b in tl.static_range(2):
+                    air.ChannelGet(
+                        _kvin(s),
+                        kv_l2[s * 2 + b],
+                        indices=[seg_x],
+                        offsets=[0],
+                        sizes=[NB * QW],
+                    )
+                    _relay(s, kv_l2[s * 2 + b], seg_x, LX0, LX1, WB)
+    for x in tl.static_range(4):
+        for _ in range(NG * NP):
+            air.ChannelGet(_qin(x), q_l2[x], indices=[seg_x], offsets=[0], sizes=[QW])
+            air.ChannelPut(
+                "Q2L1", q_l2[x], indices=[seg_x, 0, x], offsets=[0], sizes=[QW]
+            )
+    air.herd(
+        core,
+        (
+            seg_x,
+            qs,
+            kb,
+            vb0,
+            vb1,
+            NG,
+            LX0,
+            LX1,
+            CPS,
+            WB,
+            FILL,
+            STREAM,
+            CL,
+            CH,
+            lx0,
+            RT,
+            NLX,
+            SFX,
+        ),
+        (4, 4),
+        S,
+        name=HERD,
+    )
+    for x in tl.static_range(4):
+        for _ in range(NG * NP):
+            for j in tl.static_range(2):
+                air.ChannelGet(
+                    _chan("Gp2L2", SFX),
+                    gp_l2[x],
+                    indices=[x, 0],
+                    offsets=[j, 0],
+                    sizes=[1, 4608],
+                    strides=[4608, 1],
+                )
+            air.ChannelPut(
+                _gpout(x),
+                gp_l2[x],
+                indices=[seg_x],
+                offsets=[0, 0],
+                sizes=[2, 4608],
+                strides=[4608, 1],
+            )
+
+
+@triton.jit
+def _attn(
     qp,
     kvp,
     pa,
+    lx0,
+    kc,
+    cl,
+    nr,
     G: tl.constexpr,
     GQA: tl.constexpr,
     NLXA: tl.constexpr,
@@ -689,9 +1143,13 @@ def flash_attn(
     NWIN: tl.constexpr,
     PING: tl.constexpr,
     S: tl.constexpr,
+    RT: tl.constexpr,
+    NLX: tl.constexpr,
 ):
     """flash_attn_bfp16.bodies at head dim 128, causal: qp [heads in q_order][q block][9216], kvp [kv head][block]
-    [K | V^T][9216] (bfp16 bytes), pa [q block][head (q_order)][2 x 4608]."""
+    [K | V^T][9216] (bfp16 bytes), pa [q block][head (q_order)][2 x 4608]. With RT, its run-time mode: NLX q passes
+    from lx0 over the keys up to their last row (kc, cl, nr: `runtime_args`'), the two instances two herds of one
+    segment, the transfers a step at a time."""
     # rt_attn.build's XRTBackend: no L2 ping-pong (the memtile buffers are the design's), the feeds as written
     air.backend(
         omit_pingpong="L2",
@@ -701,8 +1159,9 @@ def flash_attn(
     )
     QW: tl.constexpr = 9216
     NG: tl.constexpr = G * GQA
-    NB: tl.constexpr = 2 * CPS
-    air.segment([2, 1])
+    NP: tl.constexpr = NLX if RT else LX1 - LX0
+    if not RT:
+        air.segment([2, 1])
     for s in tl.static_range(4):
         air.Channel(_kv2l1(s), size=[2, 1, 1], broadcast_shape=[2, 1, 4])
     for s in tl.static_range(4):
@@ -710,41 +1169,30 @@ def flash_attn(
     air.Channel("Q2L1", size=[2, 1, 4], broadcast_shape=[2, 4, 4])
     for x in tl.static_range(4):
         air.Channel(_qin(x), size=[2])
-    air.Channel("cascade_up", size=[4, 3], channel_type="npu_cascade")
-    air.Channel("cascade_sp", size=[4, 3], channel_type="npu_cascade")
-    air.Channel("Gp2L2", size=[4, 1])
+    if RT:
+        for u in tl.static_range(2):
+            air.Channel(
+                _chan("cascade_up", _sfx(u)), size=[4, 3], channel_type="npu_cascade"
+            )
+            air.Channel(
+                _chan("cascade_sp", _sfx(u)), size=[4, 3], channel_type="npu_cascade"
+            )
+            air.Channel(_chan("Gp2L2", _sfx(u)), size=[4, 1])
+    else:
+        air.Channel("cascade_up", size=[4, 3], channel_type="npu_cascade")
+        air.Channel("cascade_sp", size=[4, 3], channel_type="npu_cascade")
+        air.Channel("Gp2L2", size=[4, 1])
     for x in tl.static_range(4):
         air.Channel(_gpout(x), size=[2])
     for wave in range(1):
-        if SPLIT + STREAM:
+        if SPLIT + STREAM + RT:
             # the host's feeds a step (j * G + g) at a time across the channels: per step, instance u's q head of
-            # column x, and its kv head's K|V blocks of stage s ([CL, CH) once per q pass under STREAM)
+            # column x, and its kv head's K|V blocks of stage s ([CL, CH) once per q pass under STREAM; a run-time
+            # build's the KC blocks up to its last pass's diagonal)
             for g in tl.static_range(NG):
                 for u in tl.static_range(2):
                     for x in tl.static_range(4):
-                        air.ChannelPut(
-                            _qin(x),
-                            qp,
-                            indices=[u],
-                            offsets=v_off(
-                                (2, G, GQA, NLXA, 4, QW),
-                                (u, g % G, g // G, LX0, x, 0),
-                                (1, 1, 1, LX1 - LX0, 1, QW),
-                                (2, 1, 0, 3, 4, 5),
-                            ),
-                            sizes=v_size(
-                                (2, G, GQA, NLXA, 4, QW),
-                                (u, g % G, g // G, LX0, x, 0),
-                                (1, 1, 1, LX1 - LX0, 1, QW),
-                                (2, 1, 0, 3, 4, 5),
-                            ),
-                            strides=v_stride(
-                                (2, G, GQA, NLXA, 4, QW),
-                                (u, g % G, g // G, LX0, x, 0),
-                                (1, 1, 1, LX1 - LX0, 1, QW),
-                                (2, 1, 0, 3, 4, 5),
-                            ),
-                        )
+                        _q_feed(qp, u, x, g, lx0, G, GQA, NLXA, LX0, NP, RT)
                     for s in tl.static_range(4):
                         if STREAM:
                             air.ChannelPut(
@@ -772,6 +1220,17 @@ def flash_attn(
                                     (1, 1, CH - CL, 1, 2, QW),
                                     (0, 1, 2, 3, 4, 5),
                                 ),
+                            )
+                        elif RT:
+                            # kv head (g % G) * 2 + u's blocks [0, KC) of stage s, K | V^T: the run-time size the
+                            # outermost non-unit axis
+                            air.ChannelPut(
+                                _kvin(s),
+                                kvp,
+                                indices=[u],
+                                offsets=[(g % G) * 2 + u, 0, 3 - s, 0],
+                                sizes=[1, kc, 1, 2 * QW],
+                                strides=[CPSA * 4 * 2 * QW, 4 * 2 * QW, 2 * QW, 1],
                             )
                         else:
                             air.ChannelPut(
@@ -849,130 +1308,204 @@ def flash_attn(
                                 (0, 1, 2, 3, 4, 5),
                             ),
                         )
-        seg_x = air.segment_id(0)
-        # a stage's K|V blocks, or under STREAM a window of them (two buffers when they alternate)
-        NL2: tl.constexpr = (1 + PING) if STREAM else NBUF
-        kv_l2 = ()
-        for s in tl.static_range(4):
-            for b in tl.static_range(NL2):
-                kv_l2 = kv_l2 + (
-                    air.alloc(
-                        [2 * KW * QW if STREAM else NB * QW],
-                        tl.int8,
-                        memory_space=air.L2,
-                    ),
+        if RT:
+            # the two instances: two herds of one segment, one after the other in its code
+            for u in tl.static_range(2):
+                _instance(
+                    u,
+                    lx0,
+                    kc,
+                    cl,
+                    nr,
+                    NG,
+                    CPS,
+                    LX0,
+                    LX1,
+                    NBUF,
+                    WB,
+                    FILL,
+                    STREAM,
+                    CL,
+                    CH,
+                    KW,
+                    NWIN,
+                    PING,
+                    S,
+                    RT,
+                    NLX,
+                    _sfx(u),
+                    _herd(u),
                 )
-        q_l2 = ()
-        for x in tl.static_range(4):
-            q_l2 = q_l2 + (air.alloc([QW], tl.int8, memory_space=air.L2),)
-        gp_l2 = ()
-        for x in tl.static_range(4):
-            gp_l2 = gp_l2 + (air.alloc([2, 4608], tl.int8, memory_space=air.L2),)
-        qs = air.alloc([QW], tl.int8, memory_space=air.L1, per_core=True)
-        kb = air.alloc([QW], tl.int8, memory_space=air.L1, per_core=True)
-        vb0 = air.alloc([BW], tl.int8, memory_space=air.L1, per_core=True)
-        vb1 = air.alloc([BW], tl.int8, memory_space=air.L1, per_core=True)
-        # K|V: a kv-head step's blocks of stage s loaded once, relayed per q pass
-        for s in tl.static_range(4):
-            if STREAM:
-                # per step and q pass the same windows of blocks [CL, CH), each loaded and relayed whole
-                for _i in range(NG * (LX1 - LX0) * NWIN // NL2):
-                    for b in tl.static_range(NL2):
-                        air.ChannelGet(
-                            _kvin(s),
-                            kv_l2[s * NL2 + b],
-                            indices=[seg_x],
-                            offsets=[0],
-                            sizes=[2 * KW * QW],
-                        )
-                        air.ChannelPut(
-                            _kv2l1(s),
-                            kv_l2[s * NL2 + b],
-                            indices=[seg_x, 0, 0],
-                            offsets=[0],
-                            sizes=[2 * KW * QW],
-                        )
-            elif NBUF == 1:
-                for _g in range(NG):
-                    air.ChannelGet(
-                        _kvin(s),
-                        kv_l2[s],
-                        indices=[seg_x],
-                        offsets=[0],
-                        sizes=[NB * QW],
-                    )
-                    _relay(s, kv_l2[s], seg_x, LX0, LX1, WB)
-            else:
-                for _g2 in range(NG // 2):
-                    for b in tl.static_range(2):
-                        air.ChannelGet(
-                            _kvin(s),
-                            kv_l2[s * 2 + b],
-                            indices=[seg_x],
-                            offsets=[0],
-                            sizes=[NB * QW],
-                        )
-                        _relay(s, kv_l2[s * 2 + b], seg_x, LX0, LX1, WB)
-        for x in tl.static_range(4):
-            for _ in range(NG * (LX1 - LX0)):
-                air.ChannelGet(
-                    _qin(x), q_l2[x], indices=[seg_x], offsets=[0], sizes=[QW]
-                )
-                air.ChannelPut(
-                    "Q2L1", q_l2[x], indices=[seg_x, 0, x], offsets=[0], sizes=[QW]
-                )
-        air.herd(
-            core,
-            (seg_x, qs, kb, vb0, vb1, NG, LX0, LX1, CPS, WB, FILL, STREAM, CL, CH),
-            (4, 4),
-            S,
-            name="herd_0",
-        )
-        for x in tl.static_range(4):
-            for _ in range(NG * (LX1 - LX0)):
-                for j in tl.static_range(2):
-                    air.ChannelGet(
-                        "Gp2L2",
-                        gp_l2[x],
-                        indices=[x, 0],
-                        offsets=[j, 0],
-                        sizes=[1, 4608],
-                        strides=[4608, 1],
-                    )
-                air.ChannelPut(
-                    _gpout(x),
-                    gp_l2[x],
-                    indices=[seg_x],
-                    offsets=[0, 0],
-                    sizes=[2, 4608],
-                    strides=[4608, 1],
-                )
+        else:
+            _instance(
+                air.segment_id(0),
+                lx0,
+                kc,
+                cl,
+                nr,
+                NG,
+                CPS,
+                LX0,
+                LX1,
+                NBUF,
+                WB,
+                FILL,
+                STREAM,
+                CL,
+                CH,
+                KW,
+                NWIN,
+                PING,
+                S,
+                RT,
+                NLX,
+                "",
+                "herd_0",
+            )
         # the host's drains (the launch, after the segment)
         for u in tl.static_range(2):
             for x in tl.static_range(4):
-                air.ChannelGet(
-                    _gpout(x),
-                    pa,
-                    indices=[u],
-                    offsets=v_off(
-                        (NLXA, 4, 2, G, GQA, 2 * 4608),
-                        (LX0, x, u, 0, 0, 0),
-                        (LX1 - LX0, 1, 1, G, GQA, 2 * 4608),
-                        (4, 3, 0, 1, 2, 5),
-                    ),
-                    sizes=v_size(
-                        (NLXA, 4, 2, G, GQA, 2 * 4608),
-                        (LX0, x, u, 0, 0, 0),
-                        (LX1 - LX0, 1, 1, G, GQA, 2 * 4608),
-                        (4, 3, 0, 1, 2, 5),
-                    ),
-                    strides=v_stride(
-                        (NLXA, 4, 2, G, GQA, 2 * 4608),
-                        (LX0, x, u, 0, 0, 0),
-                        (LX1 - LX0, 1, 1, G, GQA, 2 * 4608),
-                        (4, 3, 0, 1, 2, 5),
-                    ),
-                )
+                _pa_drain(pa, u, x, lx0, G, GQA, NLXA, LX0, NP, RT)
+
+
+@triton.constexpr_function
+def _sfx(u):
+    return f"_{u}"
+
+
+@triton.constexpr_function
+def _herd(u):
+    return f"herd_{u}"
+
+
+@triton.jit
+def flash_attn(
+    qp,
+    kvp,
+    pa,
+    G: tl.constexpr,
+    GQA: tl.constexpr,
+    NLXA: tl.constexpr,
+    CPSA: tl.constexpr,
+    CPS: tl.constexpr,
+    LX0: tl.constexpr,
+    LX1: tl.constexpr,
+    NBUF: tl.constexpr,
+    WB: tl.constexpr,
+    FILL: tl.constexpr,
+    STREAM: tl.constexpr,
+    SPLIT: tl.constexpr,
+    CL: tl.constexpr,
+    CH: tl.constexpr,
+    KW: tl.constexpr,
+    NWIN: tl.constexpr,
+    PING: tl.constexpr,
+    S: tl.constexpr,
+):
+    """A fixed build: q passes [LX0, LX1) over the keys up to the last one's row (`_attn`)."""
+    _attn(
+        qp,
+        kvp,
+        pa,
+        0,
+        0,
+        (0,),
+        (0,),
+        G,
+        GQA,
+        NLXA,
+        CPSA,
+        CPS,
+        LX0,
+        LX1,
+        NBUF,
+        WB,
+        FILL,
+        STREAM,
+        SPLIT,
+        CL,
+        CH,
+        KW,
+        NWIN,
+        PING,
+        S,
+        0,
+        0,
+    )
+
+
+@triton.jit(
+    do_not_specialize=[
+        "lx0",
+        "kc",
+        *[f"cl{i}" for i in range(8)],
+        *[f"nr{i}" for i in range(8)],
+    ]
+)
+def flash_attn_rt(
+    qp,
+    kvp,
+    pa,
+    lx0,
+    kc,
+    cl0,
+    cl1,
+    cl2,
+    cl3,
+    cl4,
+    cl5,
+    cl6,
+    cl7,
+    nr0,
+    nr1,
+    nr2,
+    nr3,
+    nr4,
+    nr5,
+    nr6,
+    nr7,
+    G: tl.constexpr,
+    GQA: tl.constexpr,
+    NLXA: tl.constexpr,
+    CPSA: tl.constexpr,
+    CPS: tl.constexpr,
+    NBUF: tl.constexpr,
+    WB: tl.constexpr,
+    FILL: tl.constexpr,
+    NLX: tl.constexpr,
+    S: tl.constexpr,
+):
+    """A run-time build: NLX q passes from the scalar lx0, keys up to CPS * 256 (`_attn` with RT); the scalars
+    are `runtime_args`' (cl / nr: the first NLX, with a window)."""
+    _attn(
+        qp,
+        kvp,
+        pa,
+        lx0,
+        kc,
+        (cl0, cl1, cl2, cl3, cl4, cl5, cl6, cl7),
+        (nr0, nr1, nr2, nr3, nr4, nr5, nr6, nr7),
+        G,
+        GQA,
+        NLXA,
+        CPSA,
+        CPS,
+        0,
+        0,
+        NBUF,
+        WB,
+        FILL,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        S,
+        1,
+        NLX,
+    )
 
 
 def config(seq, n_heads, n_kv, hd, window, q0, q1, rows):
@@ -1035,42 +1568,89 @@ def config(seq, n_heads, n_kv, hd, window, q0, q1, rows):
 SCHEDULE = str(Path(__file__).with_name("core_vector.mlir"))
 
 
-def superkernel(seq, window, q0, q1, rows, proj):
-    """The superkernel `flash_attn` of one variant (seq, window, q0, q1, rows) read into a Superkernel in `proj`."""
+def config_rt(nlx, window, cap, rows):
+    """`flash_attn_rt`'s constexprs for a run-time build of nlx q passes over keys up to cap (a number of keys
+    whose K | V blocks a stage's memtile holds), on operands laid out for `rows` rows.
+    """
+    kw = config(cap, M.NQ, M.NKV, M.DH, window, 0, cap, rows)
+    assert not kw[
+        "STREAM"
+    ], f"a run-time build holds its keys in the memtiles, not {cap}"
+    QW = 2 * BW.value
+    nbuf = 2 if 2 * 2 * kw["CPS"] * QW <= 7 * 64 * 1024 and 2 * (nlx + 1) <= 24 else 1
+    keep = ("G", "GQA", "NLXA", "CPSA", "CPS", "WB", "FILL")
+    return dict({k: kw[k] for k in keep}, NBUF=nbuf, NLX=nlx)
+
+
+def runtime_args(lx0, nlx, window):
+    """A run-time build's scalars for q passes [lx0, lx0 + nlx), as `flash_attn_rt` takes them: lx0, kc (the key
+    blocks a stage loads: the last pass's pairs up to its diagonal), then with a window each pass's first relayed
+    block (c_lo) and its blocks from there to its diagonal, eight each (the passes past nlx zero).
+    """
+    kc = nch(lx0 + nlx - 1)
+    wb = window // 64 if window else 0
+    clo = [c_lo(lx0 + i, wb) if window else 0 for i in range(nlx)]
+    nr = [nch(lx0 + i) - c if window else 0 for i, c in enumerate(clo)]
+    pad = [0] * (8 - nlx)
+    return [lx0, kc] + clo + pad + nr + pad
+
+
+def call(v):
+    """The kernel of variant v, its scalar arguments and its constexprs: a fixed one (seq, window, q0, q1, rows)
+    takes no scalars; a run-time build ("rt", nlx, window, cap, rows) placeholders (its ops' calls give theirs).
+    """
+    if v[0] == "rt":
+        _, nlx, window, cap, rows = v
+        return flash_attn_rt, [0] * 18, config_rt(nlx, window, cap, rows)
+    return flash_attn, [], config(v[0], M.NQ, M.NKV, M.DH, *v[1:])
+
+
+def superkernel(v, proj):
+    """The superkernel of variant v (`call`) read into a Superkernel in `proj`."""
     import torch
     from triton.backends.amd_triton_npu.config import config_context
     from triton.backends.amd_triton_npu.driver_scope import driver_scope
     from triton.backends.amd_triton_npu.superkernel_jit import read
 
-    r = rows or seq
+    r = v[4] or v[0]
     QW, NBLK = 2 * BW.value, r // 64
     qp = torch.empty(M.NQ * NBLK * QW, dtype=torch.int8)
     kvp = torch.empty(M.NKV * NBLK * 2 * QW, dtype=torch.int8)
     pa = torch.empty(r * M.NQ * M.DH * 9 // 8, dtype=torch.int8)
-    kw = config(seq, M.NQ, M.NKV, M.DH, window, q0, q1, rows)
+    kernel, scalars, kw = call(v)
     with config_context(bf16_emulation=False):
         with driver_scope("npu"), config_context(compile_only=True):
             # (no contraction: air.api multiplies and adds apart)
-            ck = flash_attn.warmup(
-                qp, kvp, pa, grid=(1,), S=SCHEDULE, enable_fp_fusion=False, **kw
+            ck = kernel.warmup(
+                qp,
+                kvp,
+                pa,
+                *scalars,
+                grid=(1,),
+                S=SCHEDULE,
+                enable_fp_fusion=False,
+                **kw,
             )
         ttir = ck.asm["ttsharedir"]
         ttir = ttir.decode() if isinstance(ttir, bytes) else ttir
-        return read(ttir, str(proj), ck.metadata.enable_fp_fusion)[0]
+        # (the buffers' sizes: a run-time build's K | V loads have a run-time size)
+        numels = [qp.numel(), kvp.numel(), pa.numel()]
+        return read(ttir, str(proj), ck.metadata.enable_fp_fusion, numels)[0]
 
 
-def build(out_dir, seq, window, q0, q1, rows):
-    """Variant (seq, window, q0, q1, rows) from the Triton superkernel: out_dir / <name>.elf and <name>.kernel (its
-    kernel's name), configured by control packets."""
+def build(out_dir, *v):
+    """Variant v (`call`) from the Triton superkernel: out_dir / <name>.elf and <name>.kernel (its kernel's name),
+    configured by control packets; a run-time build's scratchpad layout and parameter rules stay in its work
+    directory (work_<name>: params.txt, air_project/host)."""
     import shutil
 
     from triton.backends.amd_triton_npu.superkernel_jit import _aircc_options
 
     out = Path(out_dir).resolve()
-    nm = name(seq, window, q0, q1, rows)
+    nm = name(*v)
     work = out / f"work_{nm}"
     shutil.rmtree(work, ignore_errors=True)
-    sk = superkernel(seq, window, q0, q1, rows, work)
+    sk = superkernel(v, work)
     opts = _aircc_options(sk.backend)
     elf, _ = sk.compile(
         runtime_loop_tiling_sizes=(2, 2),
@@ -1114,20 +1694,47 @@ def blocks(n, start=0):
     return [(r0, min(r0 + blk, n)) for r0 in range(start, n, blk)]
 
 
-def runs(r0, r1, gm):
-    """The kernels (seq, window, q0, q1, rows) of block [r0, r1) in halves of gm rows: [half][causal, windowed].
-    A half's queries are its rows, its keys every row up to its end; the operands are laid out for the longest
-    prompt. A sliding layer takes the windowed kernel of a half whose keys reach past the window, the causal one
-    otherwise."""
+# the bytes of a stage's memtile K | V buffers (flash_attn_bfp16's)
+MT_BYTES = 7 * 64 * 1024
 
-    def win(keys):
-        return M.WINDOW if keys > M.WINDOW else None
 
+def caps():
+    """(two-buffer cap, held cap): the most keys (whole STEPs) whose K | V blocks a stage's memtile holds in two
+    buffers, and in one; past the second the kernel streams them, and a continuation takes a fixed kernel.
+    """
+    qw = 2 * BW.value
+
+    def fit(nbuf):
+        return min(padded(MAX_LEN), MT_BYTES // (nbuf * 2 * qw) * 256 // STEP * STEP)
+
+    return fit(2), fit(1)
+
+
+def kernel(s, e, windowed, rt=False):
+    """The kernel of a half [s, e) (rows, whole STEPs): the fixed one (seq e, window, q0 s, q1 e, rows); with rt
+    (a continuation's half), where its keys are held, the run-time build ("rt", q passes, window, key cap, rows)
+    of the smallest cap that holds them. A sliding layer's half whose keys reach past the window takes the
+    windowed kernel, the causal one otherwise. A prompt from its first row keeps the fixed kernels, which run a
+    little faster than a run-time build of the same rows."""
     rows = padded(MAX_LEN)
+    w = M.WINDOW if windowed and e > M.WINDOW else None
+    two, held = caps()
+    cap = two if e <= two else held if e <= held else None
+    if cap is None or not rt:
+        return (e, w, s, e, rows)
+    return ("rt", (e - s) // 256, w, cap, rows)
+
+
+def runs(r0, r1, gm, rt=False):
+    """The halves of block [r0, r1) in halves of gm rows: [(s, e, [causal kernel, windowed kernel])]. A half's
+    queries are its rows, its keys every row up to its end; the operands are laid out for the longest prompt.
+    With rt, a continuation's block: `kernel`'s run-time builds where they hold the keys.
+    """
     ends = [r0 + gm, padded(r1)] if r1 - r0 > gm else [padded(r1)]
     starts = [r0] + ends[:-1]
     return [
-        [(e, None, s, e, rows), (e, win(e), s, e, rows)] for s, e in zip(starts, ends)
+        (s, e, [kernel(s, e, False, rt), kernel(s, e, True, rt)])
+        for s, e in zip(starts, ends)
     ]
 
 
@@ -1141,13 +1748,17 @@ def variants():
         for n in range(s + STEP, padded(MAX_LEN) + 1, STEP)
     ):
         for r0, r1 in blocks(n, start):
-            for v in (v for half in runs(r0, r1, half_rows(r1 - r0)) for v in half):
-                if v not in out:
-                    out.append(v)
+            for _, _, ks in runs(r0, r1, half_rows(r1 - r0), start > 0):
+                for v in ks:
+                    if v not in out:
+                        out.append(v)
     return out
 
 
 def name(seq, window, q0, q1, rows):
+    if seq == "rt":  # ("rt", nlx, window, cap, rows)
+        nlx, window, cap, rows = window, q0, q1, rows
+        return f"fa_rt{nlx}" + (f"_w{window}" if window else "") + f"_c{cap}_a{rows}"
     return (
         f"fa_s{seq}"
         + (f"_w{window}" if window else "")

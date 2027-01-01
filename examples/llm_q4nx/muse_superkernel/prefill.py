@@ -103,8 +103,14 @@ class Prefill:
 
     eps, post_eps = W.EPS, W.POST_EPS
 
+    #: the rows `tapped` keeps: the drafter's window (igpu_prefill.IgpuPrefill's)
+    TAPPED = 2048
+
     def __init__(self, build_dir, w, layers=None, kv=None):
         self.w = w
+        # with `taps` (indices into `layers`), `tapped` then holds the prompt's last TAPPED rows after those
+        # layers, side by side (as a speculative decode's drafter takes them), on the iGPU
+        self.taps, self.tapped, self.kept = (), None, {}
         self.max_len = TA.MAX_LEN
         self.layers = list(range(W.N_LAYERS)) if layers is None else list(layers)
         self.kv = HostKV(len(self.layers), self.max_len) if kv is None else kv
@@ -310,11 +316,24 @@ class Prefill:
         x = np.empty((n, W.D), np.float32)  # rows [0, start) unused
         x[start:] = H.rms(np.asarray(self.w.embed(ids), np.float32), None, W.EPS)
         chunks = [(r0, min(CHUNK, n - r0)) for r0 in range(start, n, CHUNK)]
+        self.rt = (
+            start > 0
+        )  # a continuation: run-time attention builds where they hold the keys
+        # the tapped layers' rows, of the prompt's last TAPPED rows (copied as each layer finishes a half)
+        self.tap0 = max(start, n - self.TAPPED)
+        self.kept = {j: np.empty((n - self.tap0, W.D), np.float32) for j in self.taps}
         with self.prog:
             self._pack_cached(start)
             for r0, r1 in TA.blocks(n, start):
                 self._run(x, r0, r1, chunks)
         self.n = self.valid = n
+        self.tapped = None
+        if self.taps:
+            import torch
+
+            rows = np.concatenate([self.kept[j] for j in self.taps], 1)
+            self.tapped = torch.from_numpy(rows).to("cuda")
+        self.kept = {}
         return x[start:]
 
     def invalidate(self, row):
@@ -373,7 +392,7 @@ class Prefill:
     def _prepare(self, r0, r1, gm):
         """The block's kernels, and its padding rows' 64-row blocks (past r1, below the padded end) of qp and
         every layer's kvp zeroed."""
-        self.fa_runs = TA.runs(r0, r1, gm)
+        self.fa_runs = TA.runs(r0, r1, gm, self.rt)
         b0, b1 = -(-r1 // 64), TA.padded(r1) // 64
         if b1 > b0:
             q = self.qp.region(
@@ -415,12 +434,13 @@ class Prefill:
             r0, tc = self.chunks[c]
             self._attention_pre(j, cs, r0 - R0, r0, tc)
         self._t("attn_pre", t0)
-        v = self.fa_runs[h][0 if W.is_full(self.layers[j]) else 1]
+        s, e, ks = self.fa_runs[h]
+        v = ks[0 if W.is_full(self.layers[j]) else 1]
         blk = W.NQ * W.DH * 64 * 9 // 8  # pa's bytes a 64-row block
         pa = self.pa.region([(R0 // 64 * blk, -(-(R0 + t) // 64) * blk)])
         # what it reads: its rows' queries [q0, q1) of every head, the keys [0, q1) of every kv head (so that the
         # host fills the next half's rows while it runs)
-        q0, q1 = v[2] // 64, v[3] // 64
+        q0, q1 = s // 64, e // 64
         nb = self.nb
         qp = self.qp.region(
             [((h * nb + q0) * OP, (h * nb + q1) * OP) for h in range(W.NQ)]
@@ -428,7 +448,10 @@ class Prefill:
         kvp = self.kvp[j].region(
             [(h * nb * 2 * OP, (h * nb + q1) * 2 * OP) for h in range(W.NKV)]
         )
-        TA.flash_attn[(1,)](qp, kvp, pa, enable_fp_fusion=False, **B.attn_call(v))
+        kernel = TA.call(v)[0]
+        # a run-time build's scalars: its first q pass, the half's
+        args = TA.runtime_args(s // 256, v[1], v[2]) if v[0] == "rt" else []
+        kernel[(1,)](qp, kvp, pa, *args, enable_fp_fusion=False, **B.attn_call(v))
         self.pend[("att", h)] = pa
 
     def _attention_pre(self, j, cs, rc, r0, t):
@@ -558,6 +581,10 @@ class Prefill:
             *((self.A[h]["x"], self.norms[j + 1]["attn"]) if nxt else ()),
         )
         self.packed[h] = nxt
+        if j in self.kept:
+            a, b = max(r0, self.tap0), r0 + t
+            if b > a:
+                self.kept[j][a - self.tap0 : b - self.tap0] = x[a:b]
 
     def _post_add(self, cs, xh, t, w, A=None, wn=None):
         t0 = time.perf_counter()

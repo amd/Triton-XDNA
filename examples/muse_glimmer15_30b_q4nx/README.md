@@ -69,7 +69,9 @@ python -m muse_superkernel.dflash bench --drafts 3,4,6,7   # tokens/s on a code 
 `muse-glimmer-1.5`): `/v1/chat/completions`, streamed or not, with tool calls (`serve.py`,
 `../llm_q4nx/muse_superkernel/chat.py`). The conversation is rendered with the model's chat template; a new
 conversation is prefilled on the NPU, and a request that continues the one in the KV cache prefills only its new
-tokens, on the iGPU; the reply is sampled on the iGPU. One request runs at a time.
+tokens, on the iGPU; the reply is sampled on the iGPU. One request runs at a time. A second, shorter cache
+holds the agent's side requests (OpenCode's session title, with `small_model` at low reasoning effort), so that
+they do not evict the conversation.
 
 OpenCode takes it as a custom provider, in the project's `opencode.json`:
 
@@ -81,10 +83,14 @@ OpenCode takes it as a custom provider, in the project's `opencode.json`:
       "npm": "@ai-sdk/openai-compatible",
       "name": "Muse Glimmer on Ryzen AI (NPU + iGPU)",
       "options": { "baseURL": "http://127.0.0.1:8000/v1" },
-      "models": { "muse-glimmer-1.5": { "name": "Muse Glimmer 1.5 30B" } }
+      "models": {
+        "muse-glimmer-1.5": { "name": "Muse Glimmer 1.5 30B" },
+        "muse-glimmer-1.5-fast": { "name": "Muse Glimmer 1.5 30B (low reasoning)" }
+      }
     }
   },
-  "model": "muse/muse-glimmer-1.5"
+  "model": "muse/muse-glimmer-1.5",
+  "small_model": "muse/muse-glimmer-1.5-fast"
 }
 ```
 
