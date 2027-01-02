@@ -12,6 +12,7 @@ Sampling defaults to the model's (temperature 1.0, top_p 0.95, top_k 64); a requ
 `top_k`, `seed`, `max_tokens` and `reasoning_effort` (low, medium, high, xhigh) take precedence.
 """
 
+import itertools
 import json
 import os
 import sys
@@ -117,6 +118,10 @@ class Handler(BaseHTTPRequestHandler):
             req = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         except (TypeError, ValueError) as err:
             return self._json(400, {"error": {"message": f"bad request: {err}"}})
+        if not isinstance(req, dict) or not isinstance(req.get("messages"), list):
+            return self._json(400, {"error": {"message": "bad request: no messages"}})
+        if not req["messages"]:
+            return self._json(400, {"error": {"message": "bad request: no messages"}})
         srv = self.server.app
         cid, created = f"chatcmpl-{uuid.uuid4().hex[:24]}", int(time.time())
         with srv.lock:
@@ -161,6 +166,10 @@ class Handler(BaseHTTPRequestHandler):
         )
 
     def _stream(self, srv, req, cid, created):
+        # the prompt is rendered and prefilled at the first delta, so a request it rejects gets its 400 before
+        # any of the stream is sent
+        deltas = srv.completion(req)
+        first = next(deltas)
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream")
         self.send_header("Cache-Control", "no-cache")
@@ -179,11 +188,19 @@ class Handler(BaseHTTPRequestHandler):
             self.wfile.flush()
 
         send({"role": "assistant", "content": ""})
-        for d in srv.completion(req):
-            if isinstance(d, str):
-                send({}, d)
-            else:
-                send(d)
+        try:
+            for d in itertools.chain([first], deltas):
+                if isinstance(d, str):
+                    send({}, d)
+                else:
+                    send(d)
+        except ValueError as err:
+            # the stream has begun: the error is its last event, not a second response
+            body = json.dumps({"error": {"message": str(err)}})
+            self.wfile.write(f"data: {body}\n\n".encode())
+            self.wfile.write(b"data: [DONE]\n\n")
+            self.wfile.flush()
+            return
         if (req.get("stream_options") or {}).get("include_usage"):
             chunk = {
                 "id": cid,
