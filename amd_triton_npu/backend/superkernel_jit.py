@@ -690,10 +690,12 @@ def _walk(op):
     return out
 
 
-def read(ttir, air_project_path, fp_fusion=False):
+def read(ttir, air_project_path, fp_fusion=False, numels=None):
     """The `Superkernel` of the superkernel whose TTIR is `ttir`, and the
     kind of each argument of its function: "buffer" or "scalar". Its kernels
-    are compiled with contraction if `fp_fusion`."""
+    are compiled with contraction if `fp_fusion`. `numels`, the element count
+    of each buffer argument in order, sizes the host's transfers of a
+    run-time size (AIR bounds them by their buffer)."""
     from air.ir import Context, Location, Module
 
     with Context() as ctx, Location.unknown():
@@ -761,6 +763,7 @@ def read(ttir, air_project_path, fp_fusion=False):
                 )
             waves = list(range(lb, ub, step))
         sk = Superkernel(name, air_project_path, len(waves), fp_fusion)
+        sk.numels = None if numels is None else list(numels)
         if "air.backend" in funcs:
             f = funcs["air.backend"]
             prefix = "air.backend."

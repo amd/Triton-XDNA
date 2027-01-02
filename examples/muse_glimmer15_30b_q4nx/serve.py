@@ -9,7 +9,8 @@ model's chat template and prefilled on the NPU, or on the iGPU when it continues
 KV cache; the reply is sampled on the iGPU (`../llm_q4nx/muse_superkernel/chat.py`). One request runs at a time.
 
 Sampling defaults to the model's (temperature 1.0, top_p 0.95, top_k 64); a request's `temperature`, `top_p`,
-`top_k`, `seed`, `max_tokens` and `reasoning_effort` (low, medium, high, xhigh) take precedence.
+`top_k`, `seed`, `max_tokens` and `reasoning_effort` (low, medium, high, xhigh) take precedence. Model
+"muse-glimmer-1.5-fast" is the same model at low reasoning effort by default, for a coding agent's side requests.
 """
 
 import itertools
@@ -29,6 +30,9 @@ sys.path.insert(0, config._SHARED)
 
 HOST, PORT = "127.0.0.1", 8000
 MODEL_ID = "muse-glimmer-1.5"
+#: the same model at low reasoning effort (when a request names none): a coding agent's `small_model`, for its
+#: side requests (a session title, a summary)
+FAST_ID = "muse-glimmer-1.5-fast"
 MAX_TOKENS = 8192
 
 
@@ -47,7 +51,10 @@ class Server:
 
         e = self.engine
         tools = req.get("tools") or None
-        ids = e.fmt.render(req["messages"], tools, req.get("reasoning_effort"))
+        effort = req.get("reasoning_effort")
+        if effort is None and req.get("model") == FAST_ID:
+            effort = "low"
+        ids = e.fmt.render(req["messages"], tools, effort)
         sampling = {k: req.get(k, v) for k, v in SAMPLING.items()}
         max_tokens = int(
             req.get("max_completion_tokens") or req.get("max_tokens") or MAX_TOKENS
@@ -80,9 +87,9 @@ class Server:
         )
         s = e.stats
         print(
-            f"[serve] prompt {s['prompt']} ({s['cached']} cached, prefill on "
+            f"[serve] slot {s['slot']} prompt {s['prompt']} ({s['cached']} cached, prefill on "
             f"{s['prefill_on']} {s['prefill_s']:.2f}s), {s['tokens']} tokens in "
-            f"{s['decode_s']:.2f}s, {calls} tool calls",
+            f"{s['decode_s']:.2f}s ({s['kept']} of {s['drafted']} drafts kept), {calls} tool calls",
             flush=True,
         )
         yield "tool_calls" if calls else "stop" if turn.done else "length"
@@ -105,7 +112,10 @@ class Handler(BaseHTTPRequestHandler):
                 200,
                 {
                     "object": "list",
-                    "data": [{"id": MODEL_ID, "object": "model", "owned_by": "local"}],
+                    "data": [
+                        {"id": m, "object": "model", "owned_by": "local"}
+                        for m in (MODEL_ID, FAST_ID)
+                    ],
                 },
             )
         else:

@@ -43,6 +43,10 @@
   index loops     an i32 loop with run-time bounds is an index loop, its
                   bounds affine.apply of the ints; no unused arithmetic stays
   herd operands   a herd's operands in the order of the func's arguments
+  ddr sizes       a host transfer of a run-time size reads its buffer
+                  through a cast to the buffer's size; a transfer of
+                  constant sizes, and one on no buffer of the func, keep the
+                  unranked buffer
   helper types    a helper's parameter passed and read as a whole buffer
                   takes its type, one read through a part of it stays a
                   pointer; noalias when every call passes distinct buffers;
@@ -1235,6 +1239,49 @@ module {
     check(verifies(m), "herd operands: the module verifies")
 
 
+def ddr_sizes():
+    m = Module.parse("""
+module {
+  air.channel @c [1]
+  func.func @f(%a: memref<*xi8>, %b: memref<*xi8>, %n: i32) {
+    %c1 = arith.constant 1 : index
+    air.launch (%x) in (%sx=%c1) args(%p=%a, %q=%b, %m=%n) : memref<*xi8>, memref<*xi8>, i32 {
+      %c0 = arith.constant 0 : index
+      %one = arith.constant 1 : index
+      %c64 = arith.constant 64 : index
+      %k = arith.index_cast %m : i32 to index
+      air.channel.put @c[] (%p[%c0, %c0] [%k, %c64] [%c64, %one]) : (memref<*xi8>)
+      air.channel.put @c[] (%q[%c0] [%c64] [%one]) : (memref<*xi8>)
+      %t = memref.alloc() : memref<64xi8>
+      air.channel.get @c[] (%t[%c0] [%k] [%one]) : (memref<64xi8>)
+    }
+    return
+  }
+}
+""")
+    S._size_ddr_transfers(m, 2, [4096, 64])
+    ops = S._ops_named(m.operation, "air.channel.put")
+    src = [op.operands[0] for op in ops]
+    cast = getattr(src[0].owner, "operation", None)
+    check(
+        cast is not None
+        and cast.name == "memref.cast"
+        and str(cast.results[0].type) == "memref<4096xi8>",
+        "ddr sizes: a run-time size reads the buffer as memref<4096xi8>",
+    )
+    check(
+        str(src[1].type) == "memref<*xi8>",
+        "ddr sizes: constant sizes keep the unranked buffer",
+    )
+    got = S._ops_named(m.operation, "air.channel.get")[0]
+    check(
+        str(got.operands[0].type) == "memref<64xi8>"
+        and len(S._ops_named(m.operation, "memref.cast")) == 1,
+        "ddr sizes: a transfer on no buffer of the func is left alone",
+    )
+    check(m.operation.verify(), "ddr sizes: the module verifies")
+
+
 def helper_types():
     print("helper types")
     from air.ir import ArrayAttr, FunctionType, StringAttr, TypeAttr
@@ -1422,6 +1469,7 @@ def main():
         index_loops()
         herd_operands()
         helper_types()
+        ddr_sizes()
     herd_depth()
     tool_args()
     elf_parameters()

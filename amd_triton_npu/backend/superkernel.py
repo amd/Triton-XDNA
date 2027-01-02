@@ -233,6 +233,9 @@ class Superkernel:
         self.items = []  # ("call", _Call) and ("segment", _Segment), in order
         self.backend = None  # air.backend's options, if given
         self.seg_size = None  # air.segment's iteration space, if given
+        # the element count of each buffer argument, in order, when the
+        # caller knows it (`_size_ddr_transfers`)
+        self.numels = None
 
     def scalar(self, name):
         """A new int argument of the func, set by the host at each dispatch."""
@@ -598,6 +601,8 @@ class Superkernel:
             if stack_size:
                 for h in _ops_named(seg, "air.herd"):
                     h.attributes["stack_size"] = IntegerAttr.get(i32, stack_size)
+            if self.numels is not None:
+                _size_ddr_transfers(top, len(bufs), self.numels)
             return str(top)
 
     def _add_phase_group(self, top, g, end, value, wave, phased, loops):
@@ -845,6 +850,60 @@ module {{
             return out["elf_path"], None
         header = os.path.join(self.proj, "air_project", f"npu.{self.name}.air.txn.h")
         return out["bin_path"], header
+
+
+def _defined_by(v, name):
+    """Whether value `v` is the result of an op named `name` (a block
+    argument is not)."""
+    op = getattr(v.owner, "operation", None)
+    return op is not None and op.name == name
+
+
+def _size_ddr_transfers(top, nbuf, numels):
+    """Give the host's transfers of a run-time size their buffer's size: each
+    air.channel.put / get of the launch (outside its segment) on one of the
+    first `nbuf` kernel operands (the buffers, unranked) with a size that is
+    not a constant reads the buffer through a memref.cast to
+    memref<numels[i] x T>. AIR bounds the iterations of such a transfer by
+    the buffer it steps through, so it needs the buffer's size; the other
+    transfers keep the unranked buffer."""
+    from air.dialects import memref
+    from air.ir import InsertionPoint, MemRefType, UnrankedMemRefType
+
+    if len(numels) != nbuf:
+        raise ValueError(f"{nbuf} buffers, {len(numels)} element counts")
+    # operand segments: async deps, indices, memref, offsets, sizes, strides
+    for launch in _ops_named(top.operation, "air.launch"):
+        segs = list(launch.attributes["operandSegmentSizes"])
+        rank = segs[1]
+        args = list(launch.regions[0].blocks[0].arguments)[2 * rank :][:nbuf]
+
+        def walk(op):
+            for region in op.regions:
+                for block in region:
+                    for o in block.operations:
+                        o = o.operation
+                        if o.name == "air.segment":
+                            continue
+                        if o.name in ("air.channel.put", "air.channel.get"):
+                            yield o
+                        yield from walk(o)
+
+        for op in list(walk(launch)):
+            seg = list(op.attributes["operandSegmentSizes"])
+            at = seg[0] + seg[1]  # the memref
+            first = at + 1 + seg[3]  # the sizes
+            sizes = list(op.operands)[first : first + seg[4]]
+            if all(_defined_by(v, "arith.constant") for v in sizes):
+                continue
+            buf = op.operands[at]
+            i = next((k for k, a in enumerate(args) if a == buf), None)
+            if i is None or not isinstance(buf.type, UnrankedMemRefType):
+                continue
+            elt = UnrankedMemRefType(buf.type).element_type
+            with InsertionPoint(op):
+                cast = memref.CastOp(MemRefType.get([numels[i]], elt), buf)
+            op.operands[at] = cast.result
 
 
 # In the herds, after merging: a vector a core writes to a buffer and reads
