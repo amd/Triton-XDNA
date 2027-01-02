@@ -244,12 +244,16 @@ class _Slot:
 class Engine:
     """The weights on the iGPU, the NPU prefill (`npu`), and two conversations' caches (slots): the main one,
     which the NPU prefill writes, and a shorter one the iGPU alone runs, so that a coding agent's side requests
-    (a session title, a summary) do not evict its conversation. A prefill of at least NPU_ROWS rows on the main
-    slot runs on the NPU, a shorter one on the iGPU.
+    (a session title, a summary) do not evict its conversation. A prefill of at least NPU_ROWS new rows on the
+    main slot runs on the NPU, a shorter one on the iGPU.
     """
 
-    #: below this many rows the NPU prefill's fixed cost (its GEMMs take 1024 rows at least) outweighs its speed
-    NPU_ROWS = 1024
+    #: below this many new rows the NPU prefill's fixed cost outweighs its speed: it takes at least 1024 rows and
+    #: recomputes from a multiple of its step, so its time hardly grows up to 512 new rows, where the iGPU's
+    #: grows with each row
+    NPU_ROWS = 192
+    #: a prompt goes to the side slot only if it has fewer new rows than this: the iGPU prefills them
+    SIDE_ROWS = 1024
     #: the side slot's length
     SIDE_LEN = 8192
 
@@ -306,7 +310,7 @@ class Engine:
             sl
             for sl in self.slots
             if len(ids) < sl.max_len
-            and (sl.npu or self.npu is None or len(ids) - sl.hit(ids) < self.NPU_ROWS)
+            and (sl.npu or self.npu is None or len(ids) - sl.hit(ids) < self.SIDE_ROWS)
         ]
         if not fit:
             raise ValueError(
@@ -325,7 +329,7 @@ class Engine:
         s = p // TA.STEP * TA.STEP
         # the drafter reads the main slot's rows after its target layers
         taps = self.drafter.taps if sl.npu and self.drafter is not None else ()
-        if sl.npu and self.npu is not None and len(ids) - s >= self.NPU_ROWS:
+        if sl.npu and self.npu is not None and len(ids) - p >= self.NPU_ROWS:
             pf, where = self.npu, "npu"
             pf.taps = taps
             try:
