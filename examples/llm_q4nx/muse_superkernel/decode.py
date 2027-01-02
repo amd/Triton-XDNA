@@ -248,4 +248,6 @@ class Decode:
             )
             if j in taps:
                 kept.append(x)
-        return self.head.normed(h), torch.cat(kept, 1) if kept else None
+        # (one row's logits keep their row: Head.normed returns a single row flat)
+        logits = self.head.normed(h).reshape(M, -1)
+        return logits, torch.cat(kept, 1) if kept else None

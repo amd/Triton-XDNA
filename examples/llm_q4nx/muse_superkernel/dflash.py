@@ -283,24 +283,30 @@ class Speculative:
         return self.sample(self.dec.head.normed(self.pf.normed[-1:]).reshape(-1))
 
     def generate(self, ids, max_tokens, n, stop=()):
-        """Yields (tokens, accepted) per pass: the tokens it produced and how many drafts were kept."""
+        """Yields (tokens, accepted) per pass: the tokens it produced and how many drafts were kept. At most
+        `max_tokens` tokens; a pass drafts no more than the token budget and the cache have room for, and the
+        decode stops when the cache is full."""
+        if max_tokens <= 0:
+            return
         t = self.start(ids)
         yield [t], 0
-        done = 1
-        while done < max_tokens and t not in stop:
-            drafts = self.d.draft(t, self.pos, n)
+        done, cap = 1, self.dec.max_len
+        while done < max_tokens and t not in stop and self.pos < cap:
+            # a pass writes rows [pos, pos + k] and yields up to k + 1 tokens
+            k = min(n, max_tokens - done - 1, cap - self.pos - 1)
+            drafts = self.d.draft(t, self.pos, k) if k else []
             logits, rows = self.dec.verify([t] + drafts, self.pos, self.d.taps)
             out = []
-            for i in range(n + 1):
+            for i in range(k + 1):
                 out.append(self.sample(logits[i]))
-                if i == n or out[-1] != drafts[i] or out[-1] in stop:
+                if i == k or out[-1] != drafts[i] or out[-1] in stop:
                     break
             a = len(out) - 1
             self.d.inject(rows[: a + 1], self.pos)
             self.pos += a + 1
             t = out[-1]
             done += len(out)
-            yield out, min(a, n)
+            yield out, a
 
 
 def main():
@@ -365,10 +371,14 @@ def main():
             ids, args.tokens, int(args.drafts.split(",")[0]), fmt.stop
         ):
             got += out
-        got = got[: len(want)]
-        n = next((i for i, (a, b) in enumerate(zip(got, want)) if a != b), len(want))
-        print(f"speculative vs greedy: first {n} of {len(want)} tokens the same")
-        ok &= n >= min(len(want), 32)
+        n = next(
+            (i for i, (a, b) in enumerate(zip(got, want)) if a != b),
+            min(len(got), len(want)),
+        )
+        print(
+            f"speculative vs greedy: first {n} of {len(want)} tokens the same ({len(got)} speculative)"
+        )
+        ok &= got == want
         print("PASS!" if ok else "failed.")
         return 0 if ok else 1
 
