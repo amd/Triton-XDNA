@@ -4,9 +4,10 @@
 """Checks for the matmul schedule the NPU backend generates from a detected
 matmul (amd_triton_npu/backend/driver.py, matmul_transform.py): what
 `_detect_matmul` accepts, the parameters it leads to, the K-tail parts of the
-schedule, and the schedule run on tutorial 03's kernel, normalized for
+schedule, the schedule run on tutorial 03's kernel, normalized for
 boundary tiles and K tails (scripts/test_boundary.py), through the transform
-interpreter.
+interpreter, and the driver's per-core slicing of the L1 tiles a K loop's herd
+shares with its tail's.
 
 Runs on the air Python bindings; no NPU. Exits 77 when air is not installed.
 """
@@ -263,6 +264,82 @@ def check_on_tutorial(driver):
             check(False, f"{shape}: {type(e).__name__}: {str(e)[:200]}")
 
 
+# A K loop's herd and its tail's sharing an L1 tile (%a) that each core uses
+# whole, and an accumulator (%acc) each core accesses at its own tile; %one
+# goes to a single core, %other is also written outside the herds.
+L1_TILES = """
+module {
+  func.func @f() {
+    %c1 = arith.constant 1 : index
+    %c2 = arith.constant 2 : index
+    %c0 = arith.constant 0 : index
+    %z = arith.constant 0.0 : bf16
+    %a = memref.alloc() : memref<8x8xbf16, 2 : i32>
+    %acc = memref.alloc() : memref<2x2x8x8xbf16, 2 : i32>
+    %one = memref.alloc() : memref<8x8xbf16, 2 : i32>
+    %other = memref.alloc() : memref<8x8xbf16, 2 : i32>
+    memref.store %z, %other[%c0, %c0] : memref<8x8xbf16, 2 : i32>
+    air.herd @loop tile (%tx, %ty) in (%sx=%c2, %sy=%c2) args(%x=%a, %y=%acc, %w=%other) : memref<8x8xbf16, 2 : i32>, memref<2x2x8x8xbf16, 2 : i32>, memref<8x8xbf16, 2 : i32> {
+      %i = arith.constant 0 : index
+      %zero = arith.constant 0.0 : bf16
+      linalg.fill ins(%zero : bf16) outs(%x : memref<8x8xbf16, 2 : i32>)
+      %v = memref.load %x[%i, %i] : memref<8x8xbf16, 2 : i32>
+      memref.store %v, %y[%tx, %ty, %i, %i] : memref<2x2x8x8xbf16, 2 : i32>
+      linalg.fill ins(%zero : bf16) outs(%w : memref<8x8xbf16, 2 : i32>)
+    }
+    air.herd @tail tile (%tx, %ty) in (%sx=%c2, %sy=%c2) args(%x=%a, %y=%acc) : memref<8x8xbf16, 2 : i32>, memref<2x2x8x8xbf16, 2 : i32> {
+      %i = arith.constant 0 : index
+      %v = memref.load %x[%i, %i] : memref<8x8xbf16, 2 : i32>
+      memref.store %v, %y[%tx, %ty, %i, %i] : memref<2x2x8x8xbf16, 2 : i32>
+    }
+    air.herd @single tile (%tx, %ty) in (%sx=%c1, %sy=%c1) args(%x=%one) : memref<8x8xbf16, 2 : i32> {
+      %zero = arith.constant 0.0 : bf16
+      linalg.fill ins(%zero : bf16) outs(%x : memref<8x8xbf16, 2 : i32>)
+    }
+    memref.dealloc %a : memref<8x8xbf16, 2 : i32>
+    return
+  }
+}
+"""
+
+
+def check_l1_tiles_per_core(driver):
+    import air.ir
+    from air.ir import Module
+
+    print("L1 tiles shared by a K loop's herd and its tail's:")
+    m = Module.parse(L1_TILES, context=air.ir.Context())
+    driver._l1_tiles_per_core(m)
+    text = str(m)
+    herds = text.split("air.herd @")[1:]
+    check(m.operation.verify(), "the module verifies")
+    check(
+        text.count("memref.alloc() : memref<2x2x8x8xbf16, 2 : i32>") == 2
+        and text.count("memref.alloc() : memref<8x8xbf16, 2 : i32>") == 2,
+        "the tile gets the herd sizes as leading dims; the others keep their shape",
+    )
+    check(
+        all(
+            "memref.subview %arg4[%arg0, %arg1, 0, 0] [1, 1, 8, 8]" in h
+            for h in herds[:2]
+        ),
+        "the loop's herd and the tail's each use the slice of their tile",
+    )
+    check(
+        text.count("memref.subview") == 2
+        and all(
+            "%arg5[%arg0, %arg1, %c0_3, %c0_3] : memref<2x2x8x8xbf16" in h
+            for h in herds[:2]
+        ),
+        "the accumulator, at tile offsets, is left as it is",
+    )
+    check(
+        "memref.subview" not in herds[2]
+        and "outs(%arg6 : memref<8x8xbf16, 2 : i32>)" in herds[0],
+        "a single core's tile and a tile used outside the herds are left as they are",
+    )
+
+
 def check_options():
     from triton.backends.amd_triton_npu.compiler import NPUOptions
 
@@ -291,6 +368,7 @@ def main():
     check_detection(driver)
     check_generation(mt)
     check_on_tutorial(driver)
+    check_l1_tiles_per_core(driver)
     check_options()
     if failures:
         print(f"{len(failures)} check(s) failed")
