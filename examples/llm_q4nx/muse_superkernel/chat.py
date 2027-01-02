@@ -278,9 +278,10 @@ class Engine:
             from .dflash import Drafter
 
             self.drafter = Drafter(self.dec)
+        side = min(max_len, self.SIDE_LEN)
         self.slots = [
             _Slot(self.kv, max_len, True),
-            _Slot(D.KVCache(W.N_LAYERS, self.SIDE_LEN), self.SIDE_LEN, False),
+            _Slot(D.KVCache(W.N_LAYERS, side), side, False),
         ]
         self.slot = self.slots[0]
 
@@ -355,7 +356,7 @@ class Engine:
         prefill's and decode's times and the drafts kept.
         """
         if max_tokens <= 0:
-            return
+            raise ValueError(f"max_tokens {max_tokens}: must be positive")
         gen = None
         if seed is not None:
             gen = torch.Generator(device=D.DEV)
@@ -394,15 +395,17 @@ class Engine:
         self.stats["decode_s"] = time.perf_counter() - t1
 
     def _step(self, t, pos, k, gen, sampling):
-        """The tokens after token `t` at `pos`: one decode step, or with k drafts a verified pass. The cache then
-        holds t and the kept drafts; the last token returned is the next pass's to verify.
+        """The tokens after token `t` at `pos`: on the main slot with a drafter, a verified pass of t and k
+        drafts (k may be 0), whose rows the drafter keeps; elsewhere one decode step. The cache then holds t and
+        the kept drafts; the last token returned is the next pass's to verify.
         """
-        if not k:
+        if not (self.slot.npu and self.drafter is not None):
             logits = self.dec.step(t, pos)
             out = [sample(logits, gen=gen, **sampling)]
             rows = None
         else:
-            drafts = self.drafter.draft(t, pos, k)
+            # a pass without drafts still verifies t with the taps, so the drafter holds t's row
+            drafts = self.drafter.draft(t, pos, k) if k else []
             logits, rows = self.dec.verify([t] + drafts, pos, self.drafter.taps)
             out = []
             for i in range(k + 1):
