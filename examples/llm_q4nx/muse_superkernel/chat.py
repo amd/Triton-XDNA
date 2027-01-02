@@ -354,6 +354,8 @@ class Engine:
         draft while they agree, so the tokens are distributed as plain sampling's). `stats` then has the
         prefill's and decode's times and the drafts kept.
         """
+        if max_tokens <= 0:
+            return
         gen = None
         if seed is not None:
             gen = torch.Generator(device=D.DEV)
@@ -381,11 +383,10 @@ class Engine:
                     break
             else:
                 pos = len(self.cached)
-                k = self.DRAFTS if spec else 0
-                if pos + k + 1 >= self.max_len:
-                    k = 0
                 if pos + 1 >= self.max_len:
                     break
+                k = min(self.DRAFTS, max_tokens - n - 1, self.max_len - pos - 1)
+                k = k if spec else 0
                 out = self._step(t, pos, k, gen, sampling)
                 continue
             break
