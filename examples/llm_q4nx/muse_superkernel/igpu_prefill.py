@@ -19,44 +19,76 @@ import numpy as np
 import torch
 
 import gpu_kernels as gk
+from dense_kv_layout import K_REGION, V_REGION
 
 from . import model as W
 from .decode import DEV, DK, DQ
 
 
 class IgpuPrefill:
-    """prefill(ids) -> the hidden rows after the last layer, float32 [n, D] on the iGPU, with the layers' K and
-    V rows [0, n) written into `dec`'s cache (`dec` a decode.Decode, whose weights it runs on). `normed` then
-    holds the rows through the final norm, which `dec.head.normed` takes."""
+    """prefill(ids, start) -> the hidden rows after the last layer of the tokens `ids` at positions [start,
+    start + len(ids)), float32 on the iGPU, their K and V rows written into `dec`'s cache (`dec` a
+    decode.Decode, whose weights it runs on), whose rows [0, start) already hold the earlier tokens'. `normed`
+    then holds the rows through the final norm, which `dec.head.normed` takes. A prompt runs CHUNK rows at a
+    time. With `taps` (indices into `dec.layers`), `tapped` then holds the last TAPPED rows after those layers,
+    side by side, as `Decode.verify` gives them (a speculative decode's drafter reads them).
+    """
+
+    CHUNK = 4096
+    #: the rows `tapped` keeps: the drafter's window
+    TAPPED = 2048
 
     def __init__(self, dec):
         self.dec = dec
+        self.taps, self.tapped = (), None
 
-    def prefill(self, ids):
+    def prefill(self, ids, start=0):
+        dec = self.dec
+        if start + len(ids) > dec.max_len:
+            raise ValueError(
+                f"rows {start}..{start + len(ids)} past the cache's {dec.max_len}"
+            )
+        self.tapped = None
+        for c in range(0, len(ids), self.CHUNK):
+            x = self._rows(ids[c : c + self.CHUNK], start + c)
+        return x
+
+    def _rows(self, ids, start):
         dec, n = self.dec, len(ids)
-        if n > dec.max_len:
-            raise ValueError(f"a prompt of {n} past the cache's {dec.max_len} rows")
+        end = start + n
+        geom = dec.kv.geom
         x = torch.from_numpy(np.ascontiguousarray(dec.w.embed(ids))).to(DEV)
         x = gk.rmsnorm(x, None, W.EPS)
         h = gk.rmsnorm(x, dec.p[0]["n_in"], W.EPS)
         ident = dec.ident.view(1, -1).expand(n, -1)
         nl = len(dec.layers)
+        kept = []
         for j, L in enumerate(dec.layers):
             p = dec.p[j]
+            slab = dec.kv.layer(j)
             y = gk.gemm_w4a8(h, p["qkvg"])
             full = W.is_full(L)
             q, k, v = gk.qkv_post_gqa(
                 y[:, : DQ + 2 * DK],
-                ident if full else dec.lut[:n],
+                ident if full else dec.lut[start:end],
                 W.NQ,
                 W.NKV,
                 W.DH,
                 eps=W.EPS,
                 q_norm=p["qn"],
                 k_norm=p["kn"],
-                kv=(dec.kv.layer(j), 0, dec.kv.geom),
+                kv=(slab, start, geom),
                 dense_kv=True,
             )
+            if start:
+                # the keys and values of every row so far, from the cache
+                k, v = (
+                    slab[o : o + geom.region_stride].view(-1, DK)[:end]
+                    for o in (
+                        geom.region_offset(K_REGION, 0),
+                        geom.region_offset(V_REGION, 0),
+                    )
+                )
             a = gk.attn_prefill_fa(
                 q, k, v, W.NQ, W.DH, window=None if full else W.WINDOW, n_kv=W.NKV
             )
@@ -69,12 +101,19 @@ class IgpuPrefill:
             x, h = gk.rmsnorm_residual(
                 d, p["n_po"], W.POST_EPS, x, next_norm=nxt, next_eps=W.EPS
             )
+            if j in self.taps:
+                kept.append(x[-self.TAPPED :])
+        if kept:
+            rows = torch.cat(kept, 1)
+            if self.tapped is not None:
+                rows = torch.cat([self.tapped, rows])[-self.TAPPED :]
+            self.tapped = rows
         self.normed = h
         return x
 
-    def logits(self, ids):
-        """The prompt's last position's logits [VOCAB] (float32, softcapped, on the iGPU)."""
-        self.prefill(ids)
+    def logits(self, ids, start=0):
+        """The last token's logits [VOCAB] (float32, softcapped, on the iGPU)."""
+        self.prefill(ids, start)
         return self.dec.head.normed(self.normed[-1:])
 
 
@@ -128,6 +167,12 @@ def main():
     x = pf.prefill(ids)
     torch.cuda.synchronize()
     print(f"{len(ids)} tokens: {time.perf_counter() - t0:.3f} s")
+    # the same prompt continued from the cache: its first two thirds, then the rest
+    s = len(ids) * 2 // 3
+    pf.prefill(ids[:s])
+    y = pf.prefill(ids[s:], start=s)
+    cont = float(torch.nn.functional.cosine_similarity(x[-1], y[-1], dim=0))
+    print(f"{len(ids)} tokens as {s} + {len(ids) - s}: last row cos {cont:.5f}")
 
     from .reference import Reference
 
@@ -137,7 +182,7 @@ def main():
     cos = float(torch.nn.functional.cosine_similarity(got, want, dim=0))
     a, b = int(got.argmax()), int(want.argmax())
     print(f"{len(ids)} tokens: logits cos {cos:.5f}; next token {a} vs ref {b}")
-    ok = a == b and cos > 0.98
+    ok = a == b and cos > 0.98 and cont > 0.999
     print("PASS!" if ok else "failed.")
     return 0 if ok else 1
 

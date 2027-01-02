@@ -420,6 +420,9 @@ def core(
     CPS: tl.constexpr,
     WB: tl.constexpr,
     FILL: tl.constexpr,
+    STREAM: tl.constexpr,
+    CL: tl.constexpr,
+    CH: tl.constexpr,
 ):
     """A core of herd_0 (column tx: a q block, row ty: a cascade stage)."""
     tx = air.herd_id(0)
@@ -463,11 +466,60 @@ def core(
             tl.store(sp + r, tl.full([64], 0.0, tl.bfloat16))
             tl.store(up + r, tl.full([64], FILL, tl.bfloat16))
             air.ChannelGet("Q2L1", qs, indices=[seg_x, ty, tx], sizes=[9216])
-            for c2 in range(CPS // 2):
-                # the pairs the memtile relays in this pass (c_lo, nch): nested branches
-                if c2 * 2 <= lx:
-                    if WB:
-                        if c2 * 2 + 1 + WB // 4 >= lx:
+            if STREAM:
+                # every pair of [CL, CH); _chunk skips the blocks out of the q block's view
+                for c2 in range(CL // 2, CH // 2):
+                    _pair(
+                        c2,
+                        lx,
+                        seg_x,
+                        tx,
+                        ty,
+                        qs,
+                        kb,
+                        vb0,
+                        vb1,
+                        g_t,
+                        gp0,
+                        gp1,
+                        up,
+                        sp,
+                        ka,
+                        rep,
+                        mt,
+                        rsb,
+                        cst,
+                        WB,
+                    )
+            else:
+                for c2 in range(CPS // 2):
+                    # the pairs the memtile relays in this pass (c_lo, nch): nested branches
+                    if c2 * 2 <= lx:
+                        if WB:
+                            if c2 * 2 + 1 + WB // 4 >= lx:
+                                _pair(
+                                    c2,
+                                    lx,
+                                    seg_x,
+                                    tx,
+                                    ty,
+                                    qs,
+                                    kb,
+                                    vb0,
+                                    vb1,
+                                    g_t,
+                                    gp0,
+                                    gp1,
+                                    up,
+                                    sp,
+                                    ka,
+                                    rep,
+                                    mt,
+                                    rsb,
+                                    cst,
+                                    WB,
+                                )
+                        else:
                             _pair(
                                 c2,
                                 lx,
@@ -490,29 +542,6 @@ def core(
                                 cst,
                                 WB,
                             )
-                    else:
-                        _pair(
-                            c2,
-                            lx,
-                            seg_x,
-                            tx,
-                            ty,
-                            qs,
-                            kb,
-                            vb0,
-                            vb1,
-                            g_t,
-                            gp0,
-                            gp1,
-                            up,
-                            sp,
-                            ka,
-                            rep,
-                            mt,
-                            rsb,
-                            cst,
-                            WB,
-                        )
             # the cascade: the north stage sends (max, sum, O halves); the others merge, stage 0 finishing
             if ty == 3:
                 air.ChannelPut("cascade_up", up, indices=[tx, ty - 1], sizes=[64])
@@ -571,6 +600,23 @@ def v_size(shape, starts, sizes, perm):
 @triton.constexpr_function
 def v_stride(shape, starts, sizes, perm):
     return _view(shape, starts, sizes, perm)[2]
+
+
+@triton.constexpr_function
+def rep_off(n, shape, starts, sizes, perm):
+    """v_off's view under a leading axis of n repeats (air.api's broadcast_to: stride 0); rep_size, rep_stride
+    likewise."""
+    return (0,) + _view(shape, starts, sizes, perm)[0]
+
+
+@triton.constexpr_function
+def rep_size(n, shape, starts, sizes, perm):
+    return (n,) + _view(shape, starts, sizes, perm)[1]
+
+
+@triton.constexpr_function
+def rep_stride(n, shape, starts, sizes, perm):
+    return (0,) + _view(shape, starts, sizes, perm)[2]
 
 
 @triton.constexpr_function
@@ -635,6 +681,13 @@ def flash_attn(
     NBUF: tl.constexpr,
     WB: tl.constexpr,
     FILL: tl.constexpr,
+    STREAM: tl.constexpr,
+    SPLIT: tl.constexpr,
+    CL: tl.constexpr,
+    CH: tl.constexpr,
+    KW: tl.constexpr,
+    NWIN: tl.constexpr,
+    PING: tl.constexpr,
     S: tl.constexpr,
 ):
     """flash_attn_bfp16.bodies at head dim 128, causal: qp [heads in q_order][q block][9216], kvp [kv head][block]
@@ -663,62 +716,152 @@ def flash_attn(
     for x in tl.static_range(4):
         air.Channel(_gpout(x), size=[2])
     for wave in range(1):
-        # the host's feeds (the launch, before the segment)
-        for u in tl.static_range(2):
-            for x in tl.static_range(4):
-                air.ChannelPut(
-                    _qin(x),
-                    qp,
-                    indices=[u],
-                    offsets=v_off(
-                        (2, G, GQA, NLXA, 4, QW),
-                        (u, 0, 0, LX0, x, 0),
-                        (1, G, GQA, LX1 - LX0, 1, QW),
-                        (2, 1, 0, 3, 4, 5),
-                    ),
-                    sizes=v_size(
-                        (2, G, GQA, NLXA, 4, QW),
-                        (u, 0, 0, LX0, x, 0),
-                        (1, G, GQA, LX1 - LX0, 1, QW),
-                        (2, 1, 0, 3, 4, 5),
-                    ),
-                    strides=v_stride(
-                        (2, G, GQA, NLXA, 4, QW),
-                        (u, 0, 0, LX0, x, 0),
-                        (1, G, GQA, LX1 - LX0, 1, QW),
-                        (2, 1, 0, 3, 4, 5),
-                    ),
-                )
-            for s in tl.static_range(4):
-                for _j in tl.static_range(GQA):
+        if SPLIT + STREAM:
+            # the host's feeds a step (j * G + g) at a time across the channels: per step, instance u's q head of
+            # column x, and its kv head's K|V blocks of stage s ([CL, CH) once per q pass under STREAM)
+            for g in tl.static_range(NG):
+                for u in tl.static_range(2):
+                    for x in tl.static_range(4):
+                        air.ChannelPut(
+                            _qin(x),
+                            qp,
+                            indices=[u],
+                            offsets=v_off(
+                                (2, G, GQA, NLXA, 4, QW),
+                                (u, g % G, g // G, LX0, x, 0),
+                                (1, 1, 1, LX1 - LX0, 1, QW),
+                                (2, 1, 0, 3, 4, 5),
+                            ),
+                            sizes=v_size(
+                                (2, G, GQA, NLXA, 4, QW),
+                                (u, g % G, g // G, LX0, x, 0),
+                                (1, 1, 1, LX1 - LX0, 1, QW),
+                                (2, 1, 0, 3, 4, 5),
+                            ),
+                            strides=v_stride(
+                                (2, G, GQA, NLXA, 4, QW),
+                                (u, g % G, g // G, LX0, x, 0),
+                                (1, 1, 1, LX1 - LX0, 1, QW),
+                                (2, 1, 0, 3, 4, 5),
+                            ),
+                        )
+                    for s in tl.static_range(4):
+                        if STREAM:
+                            air.ChannelPut(
+                                _kvin(s),
+                                kvp,
+                                indices=[u],
+                                offsets=rep_off(
+                                    LX1 - LX0,
+                                    (G, 2, CPSA, 4, 2, QW),
+                                    (g % G, u, CL, 3 - s, 0, 0),
+                                    (1, 1, CH - CL, 1, 2, QW),
+                                    (0, 1, 2, 3, 4, 5),
+                                ),
+                                sizes=rep_size(
+                                    LX1 - LX0,
+                                    (G, 2, CPSA, 4, 2, QW),
+                                    (g % G, u, CL, 3 - s, 0, 0),
+                                    (1, 1, CH - CL, 1, 2, QW),
+                                    (0, 1, 2, 3, 4, 5),
+                                ),
+                                strides=rep_stride(
+                                    LX1 - LX0,
+                                    (G, 2, CPSA, 4, 2, QW),
+                                    (g % G, u, CL, 3 - s, 0, 0),
+                                    (1, 1, CH - CL, 1, 2, QW),
+                                    (0, 1, 2, 3, 4, 5),
+                                ),
+                            )
+                        else:
+                            air.ChannelPut(
+                                _kvin(s),
+                                kvp,
+                                indices=[u],
+                                offsets=v_off(
+                                    (G, 2, CPSA, 4, 2, QW),
+                                    (g % G, u, 0, 3 - s, 0, 0),
+                                    (1, 1, CPS, 1, 2, QW),
+                                    (0, 1, 2, 3, 4, 5),
+                                ),
+                                sizes=v_size(
+                                    (G, 2, CPSA, 4, 2, QW),
+                                    (g % G, u, 0, 3 - s, 0, 0),
+                                    (1, 1, CPS, 1, 2, QW),
+                                    (0, 1, 2, 3, 4, 5),
+                                ),
+                                strides=v_stride(
+                                    (G, 2, CPSA, 4, 2, QW),
+                                    (g % G, u, 0, 3 - s, 0, 0),
+                                    (1, 1, CPS, 1, 2, QW),
+                                    (0, 1, 2, 3, 4, 5),
+                                ),
+                            )
+        else:
+            # the host's feeds (the launch, before the segment)
+            for u in tl.static_range(2):
+                for x in tl.static_range(4):
                     air.ChannelPut(
-                        _kvin(s),
-                        kvp,
+                        _qin(x),
+                        qp,
                         indices=[u],
                         offsets=v_off(
-                            (G, 2, CPSA, 4, 2, QW),
-                            (0, u, 0, 3 - s, 0, 0),
-                            (G, 1, CPS, 1, 2, QW),
-                            (0, 1, 2, 3, 4, 5),
+                            (2, G, GQA, NLXA, 4, QW),
+                            (u, 0, 0, LX0, x, 0),
+                            (1, G, GQA, LX1 - LX0, 1, QW),
+                            (2, 1, 0, 3, 4, 5),
                         ),
                         sizes=v_size(
-                            (G, 2, CPSA, 4, 2, QW),
-                            (0, u, 0, 3 - s, 0, 0),
-                            (G, 1, CPS, 1, 2, QW),
-                            (0, 1, 2, 3, 4, 5),
+                            (2, G, GQA, NLXA, 4, QW),
+                            (u, 0, 0, LX0, x, 0),
+                            (1, G, GQA, LX1 - LX0, 1, QW),
+                            (2, 1, 0, 3, 4, 5),
                         ),
                         strides=v_stride(
-                            (G, 2, CPSA, 4, 2, QW),
-                            (0, u, 0, 3 - s, 0, 0),
-                            (G, 1, CPS, 1, 2, QW),
-                            (0, 1, 2, 3, 4, 5),
+                            (2, G, GQA, NLXA, 4, QW),
+                            (u, 0, 0, LX0, x, 0),
+                            (1, G, GQA, LX1 - LX0, 1, QW),
+                            (2, 1, 0, 3, 4, 5),
                         ),
                     )
+                for s in tl.static_range(4):
+                    for _j in tl.static_range(GQA):
+                        air.ChannelPut(
+                            _kvin(s),
+                            kvp,
+                            indices=[u],
+                            offsets=v_off(
+                                (G, 2, CPSA, 4, 2, QW),
+                                (0, u, 0, 3 - s, 0, 0),
+                                (G, 1, CPS, 1, 2, QW),
+                                (0, 1, 2, 3, 4, 5),
+                            ),
+                            sizes=v_size(
+                                (G, 2, CPSA, 4, 2, QW),
+                                (0, u, 0, 3 - s, 0, 0),
+                                (G, 1, CPS, 1, 2, QW),
+                                (0, 1, 2, 3, 4, 5),
+                            ),
+                            strides=v_stride(
+                                (G, 2, CPSA, 4, 2, QW),
+                                (0, u, 0, 3 - s, 0, 0),
+                                (G, 1, CPS, 1, 2, QW),
+                                (0, 1, 2, 3, 4, 5),
+                            ),
+                        )
         seg_x = air.segment_id(0)
+        # a stage's K|V blocks, or under STREAM a window of them (two buffers when they alternate)
+        NL2: tl.constexpr = (1 + PING) if STREAM else NBUF
         kv_l2 = ()
         for s in tl.static_range(4):
-            for b in tl.static_range(NBUF):
-                kv_l2 = kv_l2 + (air.alloc([NB * QW], tl.int8, memory_space=air.L2),)
+            for b in tl.static_range(NL2):
+                kv_l2 = kv_l2 + (
+                    air.alloc(
+                        [2 * KW * QW if STREAM else NB * QW],
+                        tl.int8,
+                        memory_space=air.L2,
+                    ),
+                )
         q_l2 = ()
         for x in tl.static_range(4):
             q_l2 = q_l2 + (air.alloc([QW], tl.int8, memory_space=air.L2),)
@@ -731,7 +874,25 @@ def flash_attn(
         vb1 = air.alloc([BW], tl.int8, memory_space=air.L1, per_core=True)
         # K|V: a kv-head step's blocks of stage s loaded once, relayed per q pass
         for s in tl.static_range(4):
-            if NBUF == 1:
+            if STREAM:
+                # per step and q pass the same windows of blocks [CL, CH), each loaded and relayed whole
+                for _i in range(NG * (LX1 - LX0) * NWIN // NL2):
+                    for b in tl.static_range(NL2):
+                        air.ChannelGet(
+                            _kvin(s),
+                            kv_l2[s * NL2 + b],
+                            indices=[seg_x],
+                            offsets=[0],
+                            sizes=[2 * KW * QW],
+                        )
+                        air.ChannelPut(
+                            _kv2l1(s),
+                            kv_l2[s * NL2 + b],
+                            indices=[seg_x, 0, 0],
+                            offsets=[0],
+                            sizes=[2 * KW * QW],
+                        )
+            elif NBUF == 1:
                 for _g in range(NG):
                     air.ChannelGet(
                         _kvin(s),
@@ -762,7 +923,7 @@ def flash_attn(
                 )
         air.herd(
             core,
-            (seg_x, qs, kb, vb0, vb1, NG, LX0, LX1, CPS, WB, FILL),
+            (seg_x, qs, kb, vb0, vb1, NG, LX0, LX1, CPS, WB, FILL, STREAM, CL, CH),
             (4, 4),
             S,
             name="herd_0",
@@ -831,17 +992,43 @@ def config(seq, n_heads, n_kv, hd, window, q0, q1, rows):
         else 1
     )
     WB = window // lkp if window else 0
+    CPS = lk // lkp // 4
+    # Past what a memtile buffer holds, each q pass streams the stage's K|V blocks [CL, CH) from DDR again, in
+    # windows of KW blocks through two memtile buffers (one when no even number of windows divides the span)
+    STREAM = 2 * CPS * QW > 7 * 64 * 1024
+    CL = CH = KW = NWIN = PING = 0
+    if STREAM:
+        CL = max(0, (LX0 - WB // 4) // 2 * 2) if WB else 0
+        CH = ((LX1 - 1) // 2 + 1) * 2
+        kw_max = (7 * 64 * 1024) // (2 * 2 * QW)
+        fits = [w for w in range(1, kw_max + 1) if (CH - CL) % w == 0]
+        even = [w for w in fits if (CH - CL) // w % 2 == 0]
+        KW = max(even or fits)
+        NWIN, PING = (CH - CL) // KW, int(bool(even))
+    # Past 7/8 of a shim buffer descriptor's stride range (2^20 words) a q head's blocks go in a transfer of
+    # their own, the transfers a step at a time across the channels
+    nbl = rows // lkp
+    strides = [nbl * QW] if gqa > 1 else []
+    strides += [gqa * nbl * QW, 2 * nbl * 2 * QW] if G > 1 else []
+    SPLIT = int(max(strides, default=0) > 7 * 2**19)
     return dict(
         G=G,
         GQA=gqa,
         NLXA=NLXA,
         CPSA=CPSA,
-        CPS=lk // lkp // 4,
+        CPS=CPS,
         LX0=LX0,
         LX1=LX1,
         NBUF=NBUF,
         WB=WB,
         FILL=NO_MAX if WB else LOWEST,
+        STREAM=int(STREAM),
+        SPLIT=SPLIT,
+        CL=CL,
+        CH=CH,
+        KW=KW,
+        NWIN=NWIN,
+        PING=PING,
     )
 
 
@@ -902,7 +1089,7 @@ def build(out_dir, seq, window, q0, q1, rows):
 STEP = 512  # the kernel's sequence step
 PA_QMAP = 0  # pa's rows are mapped as the O GEMM's A (m2 * 16 + m1 * 8), not as Q's
 GMS = (1024, 2048)  # a half's rows: the GEMMs' row counts
-MAX_LEN = 4096  # the longest prompt
+MAX_LEN = 32768  # the longest prompt
 # prompts up to this many rows run as one half: below it two halves' fixed costs outweigh their overlap
 ONE_HALF = 1024
 
@@ -919,10 +1106,12 @@ def half_rows(n):
     return next(m for m in GMS if 2 * m >= n)
 
 
-def blocks(n):
-    """The blocks [(r0, r1)] of a prompt of n rows: two halves of the largest half size each."""
+def blocks(n, start=0):
+    """The blocks [(r0, r1)] of rows [start, n) of a prompt: two halves of the largest half size each. `start`, a
+    multiple of STEP, continues a prompt whose earlier rows' keys are already in the attention's operands.
+    """
     blk = 2 * GMS[-1]
-    return [(r0, min(r0 + blk, n)) for r0 in range(0, n, blk)]
+    return [(r0, min(r0 + blk, n)) for r0 in range(start, n, blk)]
 
 
 def runs(r0, r1, gm):
@@ -943,10 +1132,15 @@ def runs(r0, r1, gm):
 
 
 def variants():
-    """Every kernel a prompt of up to MAX_LEN rows takes."""
+    """Every kernel a prompt of up to MAX_LEN rows takes, from its start or continued from any multiple of
+    STEP."""
     out = []
-    for n in range(STEP, padded(MAX_LEN) + 1, STEP):
-        for r0, r1 in blocks(n):
+    for start, n in (
+        (s, n)
+        for s in range(0, padded(MAX_LEN), STEP)
+        for n in range(s + STEP, padded(MAX_LEN) + 1, STEP)
+    ):
+        for r0, r1 in blocks(n, start):
             for v in (v for half in runs(r0, r1, half_rows(r1 - r0)) for v in half):
                 if v not in out:
                     out.append(v)

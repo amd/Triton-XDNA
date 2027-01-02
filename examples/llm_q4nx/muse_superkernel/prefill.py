@@ -3,7 +3,7 @@
 """Muse Glimmer 1.5 30B's prefill as a Triton program: the NPU kernels (`gemm.gemm`, `attention.flash_attn`)
 called on a `FusedProgram`'s buffers -- a call starts its device run and returns -- and the host steps between them
 as Triton kernels on triton-cpu (`host`), which wait for the runs whose output they read. The weights are read
-from the model's bundle (`model.Weights`) and packed here.
+through `model.Weights` and packed here.
 
 The schedule is mlir-air's run-time shape GEMM prefill's, call for call: a prompt runs in blocks
 (attention.blocks), each through every layer, in one or two halves (attention.half_rows); a
@@ -71,7 +71,7 @@ class _Gemm:
 
 
 def _gu_blocks(gate, up, units):
-    """The up | gate GEMM's weight: gate's and up's Q4_K block rows ([rows / 32, K / 256, 4736] each) in units of
+    """The up | gate GEMM's weight: gate's and up's Q4_K block rows ([rows / 32, K / 256, 4608] each) in units of
     GU_UNIT gate rows, then the same up rows; zero rows past theirs."""
     ub = B.GU_UNIT // 32
     ncb = gate.shape[1]
@@ -135,6 +135,9 @@ class Prefill:
         self.qg = np.zeros((self.max_len, self.gx["qgkv"].N), np.uint16)
         self.bufs = {}
         self.times = {}
+        self.valid = (
+            0  # rows of the cache whose keys and values the attention's operands hold
+        )
         self.load()
 
     # ---- the model ----
@@ -143,7 +146,7 @@ class Prefill:
         return self.w.blocks(W.name(L, part), k)
 
     def _weight(self, g, blocks):
-        """Q4_K blocks [N / 32, K / 256, 4736] -> GEMM g's B buffer (bfp16, as the cores' dq4k_bfp16)."""
+        """Q4_K blocks [N / 32, K / 256, 4608] -> GEMM g's B buffer (bfp16, as the cores' dq4k_bfp16)."""
         b = self.prog.empty(g.NP * g.K * 9 // 8, "int8")
         blocks = np.ascontiguousarray(blocks, np.uint8)
         H.q4k_pack_b(blocks, 0, g.K, 0, g.NP, TG.TN, b)
@@ -291,18 +294,51 @@ class Prefill:
 
     # ---- a prompt ----
 
-    def prefill(self, ids):
+    def prefill(self, ids, start=0):
+        """The hidden rows after the last layer of the tokens `ids` at positions [start, start + len(ids)),
+        float32 [len(ids), D]. `start`, a multiple of attention.STEP, continues the prompt whose rows [0, start)
+        are in the cache (`kv`): rows of it this prefill did not write itself, or that were written over since
+        (`invalidate`), are packed from the cache first."""
         ids = [int(t) for t in np.asarray(ids).reshape(-1)]
-        n = len(ids)
+        n = start + len(ids)
         if n > self.max_len:
             raise ValueError(f"prompt of {n} tokens exceeds max_len {self.max_len}")
-        x = H.rms(np.asarray(self.w.embed(ids), np.float32), None, W.EPS)
-        chunks = [(r0, min(CHUNK, n - r0)) for r0 in range(0, n, CHUNK)]
+        if start % TA.STEP:
+            raise ValueError(
+                f"a prompt continues at a multiple of {TA.STEP} rows, not {start}"
+            )
+        x = np.empty((n, W.D), np.float32)  # rows [0, start) unused
+        x[start:] = H.rms(np.asarray(self.w.embed(ids), np.float32), None, W.EPS)
+        chunks = [(r0, min(CHUNK, n - r0)) for r0 in range(start, n, CHUNK)]
         with self.prog:
-            for r0, r1 in TA.blocks(n):
+            self._pack_cached(start)
+            for r0, r1 in TA.blocks(n, start):
                 self._run(x, r0, r1, chunks)
-        self.n = n
-        return x
+        self.n = self.valid = n
+        return x[start:]
+
+    def invalidate(self, row):
+        """The cache's rows from `row` on were written by another (the decode, an iGPU prefill), which has
+        finished writing them before the next prefill."""
+        self.valid = min(self.valid, row)
+
+    def _pack_cached(self, start):
+        """Rows [valid, start) of every layer's keys and values, from the cache into the attention's operands."""
+        r0 = self.valid // 64 * 64
+        if start <= r0:
+            return
+        t0 = time.perf_counter()
+        b0, b1 = r0 // 64, -(-start // 64)
+        for j in range(len(self.layers)):
+            ks, vs = self.kv.host(j)
+            kvp = self.kvp[j].region(
+                [
+                    ((h * self.nb + b0) * 2 * OP, (h * self.nb + b1) * 2 * OP)
+                    for h in range(W.NKV)
+                ]
+            )
+            H.kv_pack(ks[r0:start], vs[r0:start], r0, start - r0, self.nb, W.NKV, kvp)
+        self._t("kv_pack", t0)
 
     def _run(self, x, b0, b1, chunks):
         """Every layer of block [b0, b1) of the prompt, x in place."""
@@ -561,14 +597,64 @@ def bench(pf, prompt, lengths, runs):
         )
 
 
+def _continue(build_dir, w, ids):
+    import torch
+
+    from . import decode as D
+    from .igpu_prefill import IgpuPrefill
+
+    n = len(ids)
+    s = n // 2 // TA.STEP * TA.STEP
+    if not s:
+        raise SystemExit(f"continue: a prompt of at least {2 * TA.STEP} tokens")
+    kv = D.KVCache(W.N_LAYERS, n)
+    dec = D.Decode(w, kv)
+    pf = Prefill(build_dir, w, kv=kv)
+
+    def last(x):
+        return torch.as_tensor(x[-1]).float().cpu()
+
+    def cos(a, b):
+        return float(torch.nn.functional.cosine_similarity(a, b, dim=0))
+
+    t0 = time.perf_counter()
+    whole = last(pf.prefill(ids))
+    print(f"{n} tokens: {time.perf_counter() - t0:.3f} s whole")
+    pf.prefill(ids[:s])
+    t0 = time.perf_counter()
+    own = last(pf.prefill(ids[s:], start=s))
+    print(f"{n - s} tokens after {s} (rows its own): {time.perf_counter() - t0:.3f} s")
+    ig = IgpuPrefill(dec)
+    ig.prefill(ids[:s])
+    torch.cuda.synchronize()  # the rows written before the NPU reads them
+    pf.invalidate(0)
+    t0 = time.perf_counter()
+    other = last(pf.prefill(ids[s:], start=s))
+    print(
+        f"{n - s} tokens after {s} (rows the iGPU's): {time.perf_counter() - t0:.3f} s"
+    )
+    gpu = last(ig.prefill(ids))
+    a, b = (int(dec.head.logits(r).argmax()) for r in (whole, gpu))
+    c = [cos(own, whole), cos(other, whole), cos(whole, gpu)]
+    print(
+        f"{n} tokens: last row cos own {c[0]:.5f}, iGPU's rows {c[1]:.5f}, "
+        f"against the iGPU prefill {c[2]:.5f}; next token {a} vs iGPU {b}"
+    )
+    ok = c[0] > 0.9999 and c[1] > 0.999 and c[2] > 0.99 and a == b
+    print("PASS!" if ok else "failed.")
+    return 0 if ok else 1
+
+
 def main():
     """build OUT: every device into OUT. check: a prompt's prefill against the PyTorch reference (the last
-    position's logits, by cosine and next token). bench: [bench] lines at --lengths. check and bench run on the
-    cached build (`build.fused_prefill`)."""
+    position's logits, by cosine and next token). continue: a prompt prefilled whole, then from its middle on over
+    the cache -- rows this prefill wrote, then rows the iGPU prefill wrote -- each against the whole, and the
+    whole against the iGPU prefill (the reference is too slow for a long prompt). bench: [bench] lines at
+    --lengths. All but build run on the cached build (`build.fused_prefill`)."""
     import argparse
 
     ap = argparse.ArgumentParser()
-    ap.add_argument("cmd", choices=["build", "check", "bench"])
+    ap.add_argument("cmd", choices=["build", "check", "continue", "bench"])
     ap.add_argument("out", nargs="?", help="build: the directory")
     ap.add_argument("--prompt", default="The capital of France is")
     ap.add_argument("--prompt-len", type=int, default=0, help="repeat to N tokens")
@@ -591,6 +677,8 @@ def main():
         bench(pf, prompt, [int(v) for v in args.lengths.split(",")], args.runs)
         return 0
     ids = prompt(args.prompt_len) if args.prompt_len else base
+    if args.cmd == "continue":
+        return _continue(build_dir, w, ids)
     layers = list(range(args.layers))
     pf = Prefill(build_dir, w, layers)
     t0 = time.perf_counter()

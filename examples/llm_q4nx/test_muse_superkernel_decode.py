@@ -52,12 +52,19 @@ def test_kv_cache_host_and_igpu_share_rows():
     assert torch.equal(got_v, want_v)
 
 
-def test_gate():
-    a = torch.randn(1, DQ, device=D.DEV)
-    gt = torch.randn(1, DQ, device=D.DEV)
-    o = torch.empty_like(a)
-    D._gate_kernel[(DQ // 1024,)](a, gt, o, BLOCK=1024)
-    torch.testing.assert_close(o, a * torch.sigmoid(gt))
+@pytest.mark.parametrize("S", [40, 2100])
+def test_gated_attention(S):
+    """The output gate taken where the attention stores (one split and several): the ungated result times
+    sigmoid(gate), the gate a strided slice of the projection's row as `Decode.step` passes it.
+    """
+    kv = D.KVCache(1, S + 8)
+    kv.gpu.normal_()
+    q = torch.randn(1, DQ, device=D.DEV)
+    y = torch.randn(1, 2 * DQ + 2 * DK, device=D.DEV)
+    gate = y[:, DQ + 2 * DK :]
+    plain = gk.attn_decode_gqa(q, kv.layer(0), kv.geom, W.NQ, W.NKV, W.DH, S)
+    got = gk.attn_decode_gqa(q, kv.layer(0), kv.geom, W.NQ, W.NKV, W.DH, S, gate=gate)
+    torch.testing.assert_close(got, plain * torch.sigmoid(gate))
 
 
 @pytest.mark.parametrize("full", [False, True])

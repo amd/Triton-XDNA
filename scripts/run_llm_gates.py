@@ -359,7 +359,8 @@ def plan(ex, spec, fused):
         )
     if ex == "muse_glimmer15_30b_q4nx":
         # The host steps and the decode's cache and attention against PyTorch;
-        # a 300-token prompt's prefill against the PyTorch reference.
+        # a 300-token prompt's prefill against the PyTorch reference; the
+        # server's chat handling; the speculative decode.
         cases += [
             Case(
                 "muse-host",
@@ -395,6 +396,28 @@ def plan(ex, spec, fused):
                     "check",
                     "--prompt-len",
                     "300",
+                ],
+                SHARED,
+                SHOW_IGPU,
+            ),
+            # the chat template, tool calls and sampling the server uses
+            Case(
+                "muse-chat",
+                [sys.executable, "test_muse_chat.py"],
+                SHARED,
+                SHOW_IGPU,
+            ),
+            # DFlash-2: the verification's rows against as many decode steps,
+            # and greedy speculative decoding against greedy decoding
+            Case(
+                "muse-dflash",
+                [
+                    sys.executable,
+                    "-m",
+                    "muse_superkernel.dflash",
+                    "check",
+                    "--tokens",
+                    "96",
                 ],
                 SHARED,
                 SHOW_IGPU,
